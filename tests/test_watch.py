@@ -559,3 +559,44 @@ def test_numbering_by_arrival_is_not_used_up_by_files_there_at_start(tmp_path):
     write(tmp_path / "b.raw", "2", mtime=100)
     write(tmp_path / "b.raw.done", "", mtime=101)
     assert [i.step for i in w.scan()] == [0]
+
+
+@pytest.mark.parametrize("mode", ["marker", "replay"])
+def test_a_rewrite_between_check_and_hand_off_is_not_handed_out_in_any_mode(tmp_path, monkeypatch,
+                                                                            mode):
+    """Marker and replay modes keep no settle signature: the hand-off must
+    still compare with what the check saw."""
+    from inshimtu2 import watch
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock,
+                marker="{path}.done" if mode == "marker" else None)
+    write(tmp_path / "a-1.vti", mtime=clock.t)
+    write(tmp_path / "a-1.vti.done", "", mtime=clock.t + 1)
+    check = "_is_ready" if mode == "marker" else "_complete_only"
+    real = getattr(w, check)
+
+    def then_rewrite(*args):
+        out = real(*args)
+        write(tmp_path / "a-1.vti", XML + "  ", mtime=clock.t + 2)   # after the check
+        write(tmp_path / "a-1.vti.done", "", mtime=clock.t + 3)
+        return out
+    monkeypatch.setattr(w, check, then_rewrite)
+    assert w.scan(force=mode == "replay") == []
+    monkeypatch.setattr(w, check, real)
+    items = w.scan(force=mode == "replay")
+    assert [it.step for it in items] == [1]
+    assert items[0].stats == watch.stats([str(tmp_path / "a-1.vti")])   # the new generation
+
+
+def test_a_header_rewritten_while_its_pieces_are_listed_is_not_ready(tmp_path, monkeypatch):
+    from inshimtu2 import watch
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=Clock())
+    write(tmp_path / "a-1.vti", mtime=1000)
+    real = watch.piece_files
+
+    def rewrite_after_listing(path, partial=False):
+        out = real(path, partial)
+        write(tmp_path / "a-1.vti", XML + "  ", mtime=2000)
+        return out
+    monkeypatch.setattr(watch, "piece_files", rewrite_after_listing)
+    assert w.scan(force=True) == []

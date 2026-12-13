@@ -431,7 +431,7 @@ class _FakeData:
         return None
 
 
-def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None):
+def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, finalize=None):
     """Run cli.main in-process. ``scans`` is a list of (ready steps, waiting
     steps) per scan, or a callable returning that; the last entry repeats."""
     import os
@@ -452,7 +452,8 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None):
             pass
 
         def finalize(self):
-            pass
+            if finalize:
+                finalize()
 
     class FakeWatcher:
         def __init__(self, *a, **kw):
@@ -692,22 +693,42 @@ def _new_file(tmp_path):
     return p
 
 
-def test_a_signal_wakes_the_wait_between_scans(tmp_path, monkeypatch):
+def _sigterm_once_running(delay):
+    """A stop condition that never fires, and that sends SIGTERM ``delay`` s
+    after the run first asks it: the CLI's handler is in place by then (a
+    signal before it would end pytest itself). Returns (class, timers)."""
     import os
     import signal
     import threading
+    timers = []
 
     class Never:
         def __init__(self, **kw):
             pass
 
         def check(self, last_arrival=None):
+            if not timers:
+                timers.append(threading.Timer(delay, os.kill, (os.getpid(), signal.SIGTERM)))
+                timers[0].start()
             return None
-    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    return Never, timers
+
+
+def _join(timers):
+    for t in timers:
+        t.cancel()
+        t.join()
+
+
+def test_a_signal_wakes_the_wait_between_scans(tmp_path, monkeypatch):
+    never, timers = _sigterm_once_running(0.3)
     t0 = time.time()
-    _scripted_run(tmp_path, monkeypatch, [([], [])], "--done", str(tmp_path / "never"),
-                  "--poll", "30", ending=Never)
-    assert time.time() - t0 < 10
+    try:
+        _scripted_run(tmp_path, monkeypatch, [([], [])], "--done", str(tmp_path / "never"),
+                      "--poll", "30", ending=never)
+    finally:
+        _join(timers)
+    assert timers and time.time() - t0 < 10
 
 
 def test_the_wait_between_scans_ends_at_the_drain_deadline(tmp_path, monkeypatch):
@@ -769,17 +790,90 @@ def test_a_step_rewritten_on_every_read_stops_at_the_drain_deadline(tmp_path, mo
 def test_a_signal_before_any_drain_ends_the_run(tmp_path, monkeypatch):
     """A signal sets the reason with no drain deadline: the pass must not trip
     over the missing deadline."""
+    never, timers = _sigterm_once_running(0.2)
+    try:
+        rc, executed = _scripted_run(tmp_path, monkeypatch, [([], [])], "--done",
+                                     str(tmp_path / "never"), ending=never)
+    finally:
+        _join(timers)
+    assert timers and executed == [] and rc == 0
+
+
+def test_a_non_finite_dt_is_refused():
+    for bad in ("nan", "inf"):
+        with pytest.raises(SystemExit):
+            parse_args(BASE + ["--done", "d", "--dt", bad])
+
+
+def test_a_file_gone_after_its_read_is_not_used(tmp_path, monkeypatch):
+    """Nothing proves which generation the read saw: counted failed."""
     import os
-    import signal
-    import threading
+    from inshimtu2 import watch
+    real_item = watch.Item
 
-    class Never:
-        def __init__(self, **kw):
-            pass
+    def item(**kw):
+        it = real_item(**kw)
+        it.stats = watch.stats([it.path])
+        return it
+    monkeypatch.setattr(watch, "Item", item)
+    (tmp_path / "s_1.vti").write_text("x")
 
-        def check(self, last_arrival=None):
-            return None
-    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM)).start()
-    rc, executed = _scripted_run(tmp_path, monkeypatch, [([], [])], "--done", str(tmp_path / "never"),
-                                 ending=Never)
-    assert executed == [] and rc == 0
+    def read(path, rank=0, size=1):
+        os.remove(path)
+        return _FakeData()
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay", read=read)
+    assert executed == [] and rc == 1
+
+
+def test_every_n_picks_a_handed_back_step_once(tmp_path, monkeypatch):
+    """every:2 picks steps 1 and 3; step 1 is rewritten during its read, so
+    step 3 waits for it. The policy must not count either of them again."""
+    for st in range(1, 5):
+        (tmp_path / f"s_{st}.vti").write_text("old")
+    read = _rewrite_once(tmp_path, monkeypatch, "during the read")
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2, 3, 4], []), ([1], []), ([], [])],
+                                 "--replay", "--policy", "every:2", "--delete", read=read)
+    assert executed == [1, 3] and rc == 0
+    assert (tmp_path / "s_3.vti").exists() is False          # run, then deleted
+
+
+def test_catalyst_is_finalized_when_timing_setup_fails(tmp_path, monkeypatch):
+    perf = tmp_path / "perf" / "inshimtu_timers"
+    (perf / "metadata.json.tmp").mkdir(parents=True)          # cannot be written
+    finalized = []
+    with pytest.raises(OSError):
+        _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay", "--perf-dir",
+                      str(tmp_path / "perf"), finalize=lambda: finalized.append(True))
+    assert finalized == [True]
+
+
+def test_the_summary_is_written_when_finalize_fails(tmp_path, monkeypatch):
+    import json
+
+    def fail():
+        raise RuntimeError("catalyst_finalize failed")
+    with pytest.raises(RuntimeError):
+        _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay", "--perf-dir",
+                      str(tmp_path / "perf"), finalize=fail)
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["processed"] == 1
+
+
+def test_delete_does_not_resolve_every_remaining_path_per_step(tmp_path, monkeypatch):
+    """A replay of N files with --delete resolved the paths of all the steps
+    after each one: N^2 / 2 resolutions. Now each is resolved a few times."""
+    import os
+    n = 300
+    for st in range(1, n + 1):
+        (tmp_path / f"s_{st}.vti").write_text("x")
+    calls = [0]
+    real = os.path.realpath
+
+    def counting(p, *a, **kw):
+        calls[0] += 1
+        return real(p, *a, **kw)
+    monkeypatch.setattr(os.path, "realpath", counting)
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [(list(range(1, n + 1)), []), ([], [])],
+                                 "--replay", "--delete")
+    assert len(executed) == n and rc == 0
+    assert calls[0] < 10 * n, calls[0]
