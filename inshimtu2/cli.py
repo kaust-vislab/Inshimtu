@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import sys
+import threading
 import time
 import traceback
 
@@ -216,6 +217,19 @@ def _remove_if_unchanged(f, expected):
     return False
 
 
+def _rewritten(item):
+    """Whether a file or one of its pieces is no longer the generation handed
+    out (``item.stats``). A file that is gone is not: the read then fails and
+    counts it (it will not be found again)."""
+    for f, gen in item.stats.items():
+        try:
+            if file_generation(f) != gen:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _delete(item, root=None, keep=()):
     """Delete a file and its pieces, and the piece directories left empty. Only
     under ``root`` (the watched directory): a header may name files elsewhere.
@@ -299,13 +313,20 @@ def _run(a, comm):
             with open(a.ready_file, "w") as f:
                 f.write(f"{os.getpid()}\n")
     stop = {}
+    wake = threading.Event()     # cuts rank 0's wait between scans short
 
     def on_signal(signum, _frame):
         stop.setdefault("signal", signal.Signals(signum).name)
+        wake.set()
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
 
     def pieces_of(items_):
         return {os.path.realpath(f) for it_ in items_ for f in it_.pieces}
+
+    def needed_by(items_):
+        """What steps still to run read: their pieces, and the files themselves
+        (a file can be a step of its own and another's piece)."""
+        return pieces_of(items_) | {os.path.realpath(it_.path) for it_ in items_}
 
     t_start = time.time()
     crashed = False
@@ -346,12 +367,13 @@ def _run(a, comm):
                     if reason:
                         drain_until = time.time() + a.drain_timeout
                         say(f"stopping: {reason}; finishing pending files")
+                now = time.time()            # one deadline decision per pass
                 if a.replay and not finished:
                     # replay keeps step order: a step waits while an earlier one
                     # is still incomplete, until the drain gives up on it
                     held = sorted(held + ready, key=lambda it: (it.step, it.path))
                     blocked = watcher.waiting_steps()
-                    if blocked and time.time() < drain_until:
+                    if blocked and now < drain_until:
                         first = min(blocked)
                         ready = [it for it in held if it.step < first]
                         held = [it for it in held if it.step >= first]
@@ -362,13 +384,13 @@ def _run(a, comm):
                     left = watcher.waiting()
                     if not left and not held:
                         finished = True
-                    elif time.time() >= drain_until:
+                    elif now >= drain_until:
                         for p in left:
                             print(f"inshimtu2: {os.path.basename(p)} never became complete",
                                   file=sys.stderr, flush=True)
                         failed += len(left)          # not visualized: not a success
                         finished = True
-                keep = (pieces_of(items + held) | watcher.waiting_pieces()) if a.delete and skip else set()
+                keep = (needed_by(items + held) | watcher.waiting_pieces()) if a.delete and skip else set()
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
                     if a.delete:
@@ -387,6 +409,12 @@ def _run(a, comm):
                     failed += len(items) - i
                     halted = True                # the next pass records why and stops
                     break
+                if bcast(rank == 0 and _rewritten(it)):
+                    # not the generation that passed the readiness check: the
+                    # new one is found again, and read once it is complete
+                    say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten before it "
+                        "was read; it is read again when complete")
+                    continue
                 driver.release()                 # the previous step, before reading this one
                 t0 = time.time()
                 ok, data, blocks = True, None, None
@@ -414,6 +442,10 @@ def _run(a, comm):
                         print(f"inshimtu2: no data read from {it.path}", file=sys.stderr, flush=True)
                 if not ok:
                     failed += 1
+                    continue
+                if bcast(rank == 0 and _rewritten(it)):
+                    say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten while it was "
+                        "read; it is read again when complete")
                     continue
                 t1 = time.time()
                 t = it.time
@@ -447,7 +479,7 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        _delete(it, a.watch, pieces_of(items[i + 1:] + held) | watcher.waiting_pieces())
+                        _delete(it, a.watch, needed_by(items[i + 1:] + held) | watcher.waiting_pieces())
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
@@ -461,7 +493,14 @@ def _run(a, comm):
             if finished and not halted:
                 break
             if not items:
-                time.sleep(a.poll)
+                if rank == 0:
+                    # a signal wakes it; a drain does not wait past its deadline
+                    wait = a.poll
+                    if reason and drain_until is not None:
+                        wait = min(wait, max(0.0, drain_until - time.time()))
+                    wake.wait(wait)
+                else:
+                    time.sleep(a.poll)           # (then waits in the broadcast for rank 0)
     except KeyboardInterrupt:
         reason = "interrupted"
         failed += 1
