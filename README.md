@@ -38,7 +38,10 @@ export LD_LIBRARY_PATH=$HOME/catalyst-py/lib:$LD_LIBRARY_PATH
 
 A simulation writes `out/grayScott-<step>.pvti` every few steps. Start Inshimtu
 first and wait until it is watching (files already there count as old), then run
-the simulation; touch `done.flag` when the simulation ends:
+the simulation; touch `done.flag` when the simulation ends. `catalyst-extract-jpg.py`
+stands for your Catalyst script (in ParaView: File > Save Catalyst State); to try
+it first, `tests/pipelines/gridwriter.py` is a bundled one that writes each step's
+data to `./datasets`:
 
 ```
 rm -f ready.flag done.flag             # a previous run's flags would mislead
@@ -212,18 +215,16 @@ workflow has been checked.
 
 ## Tests
 
+ParaView's Python may have no pytest (Kitware's binaries have none). It is pure
+Python, so install it beside and put it on the path, as CI does; then run the
+tests with ParaView's Python:
+
 ```
 cp tests/env.sh.example tests/env.sh   # edit the paths
 source tests/env.sh
-pvpython -m pytest tests
-```
-
-ParaView's Python may have no pytest (Kitware's binaries have none). It is pure
-Python, so install it beside and put it on the path, as CI does:
-
-```
-python3 -m pip install --target ~/pytest-site pytest
+python3 -m pip install --target ~/pytest-site pytest     # once
 export PYTHONPATH=~/pytest-site:$PYTHONPATH
+pvpython -m pytest tests
 ```
 
 The end-to-end tests run Catalyst on the bundled Gray-Scott and WRF files

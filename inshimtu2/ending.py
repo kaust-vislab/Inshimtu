@@ -29,7 +29,7 @@ class Ending:
         self.idle = idle
         self.slurm_every = slurm_every
         self.clock = clock
-        self._done_mtime = self._mtime(done) if done else None
+        self._done_id = self._identity(done) if done else None
         self._last_slurm = -1e18
         self._slurm_state = None
         self.reason = None
@@ -37,9 +37,12 @@ class Ending:
             raise RuntimeError("--slurm-job needs squeue on PATH")
 
     @staticmethod
-    def _mtime(path):
+    def _identity(path):
+        """Which done file this is: a touch changes the time, a new file
+        published over it the inode (possibly with the same time)."""
         try:
-            return os.stat(path).st_mtime_ns
+            st = os.stat(path)
+            return st.st_dev, st.st_ino, st.st_mtime_ns
         except OSError:
             return None
 
@@ -51,8 +54,8 @@ class Ending:
         if self.reason:
             return self.reason
         if self.done is not None:
-            m = self._mtime(self.done)
-            if m is not None and m != self._done_mtime:
+            m = self._identity(self.done)
+            if m is not None and m != self._done_id:
                 self.reason = f"done file {self.done}"
         if not self.reason and self.pid is not None and not _alive(self.pid):
             self.reason = f"process {self.pid} exited"

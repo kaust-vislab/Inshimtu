@@ -742,3 +742,14 @@ def test_a_bit_array_keeps_its_values_when_cells_are_split():
     out = blueprint._split_cells(_ug(pd))
     b = out.GetCellData().GetArray("b")
     assert [b.GetValue(i) for i in range(out.GetNumberOfCells())] == [1, 1]
+
+
+def test_a_polygon_after_other_cells_is_triangulated_on_its_own_points():
+    """Its point ids are not 0..n-1: TriangulateIds' grid ids must not be used
+    as indices into the cell's points."""
+    pts = [(5, 0, 0), (6, 0, 0), (5, 1, 0)] + PENTAGON
+    ug = _ug(_cell_field(_poly(pts, Polys=[[0, 1, 2], [3, 4, 5, 6, 7]]), [6.0, 4.0]))
+    n, _ = describe(ug)
+    assert n["topologies/mesh/elements/shape"] == "tri"
+    conn = np.asarray(n["topologies/mesh/elements/connectivity"]).reshape(-1, 3)
+    assert sorted(set(conn[1:].ravel().tolist())) == [3, 4, 5, 6, 7]   # the pentagon's own

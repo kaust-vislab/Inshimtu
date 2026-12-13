@@ -47,8 +47,17 @@ def run(tmp_path, *args, ranks=1, background=False, timeout=180, pvpython=None):
         # behind a launcher, as Ctrl-C or Slurm would
         return subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, start_new_session=True), rec
-    p = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=timeout)
-    return p, rec
+    # its own process group here too: a timeout must also end the real pvpython
+    # behind Kitware's launcher, not only the launcher
+    proc = subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        signal_group(proc, signal.SIGKILL)
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err), rec
 
 
 def wait_until_watching(tmp_path, proc, timeout=120):

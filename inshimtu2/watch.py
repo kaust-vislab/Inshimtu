@@ -60,8 +60,24 @@ def piece_files(path, partial=False):
     except ET.ParseError as e:
         if not partial:
             raise ValueError(f"{path}: not complete XML ({e})") from e
+    except (LookupError, UnicodeError) as e:
+        # an encoding Python does not know: this header is unreadable, which
+        # keeps it pending, not the end of the run
+        if not partial:
+            raise ValueError(f"{path}: cannot read its XML ({e})") from e
     base = os.path.dirname(path)
     return [os.path.join(base, s) for s in names]
+
+
+def _uses_step(template):
+    """Whether a marker template has a {step} field, formatted or not
+    ({step:04d})."""
+    import string
+    try:
+        return any(f == "step" or (f or "").startswith(("step.", "step["))
+                   for _t, f, _s, _c in string.Formatter().parse(template))
+    except ValueError:
+        return False
 
 
 def _natural(text):
@@ -129,13 +145,25 @@ def _unchanged(path, gen):
 
 def xml_complete(path):
     """True if a VTK XML file ends with its closing tag (trailing white space
-    allowed): the tag's text earlier in an unfinished file does not count."""
+    allowed, however much): the tag's text earlier in an unfinished file does
+    not count."""
     try:
         with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - 256))
-            return f.read().rstrip().endswith(XML_END)
+            end = f.seek(0, os.SEEK_END)
+            tail = b""
+            while end > 0:
+                # back a block at a time: past trailing white space, until
+                # the text before it is long enough to hold the tag
+                start = max(0, end - 4096)
+                f.seek(start)
+                tail = f.read(end - start) + tail
+                end = start
+                body = tail.rstrip()
+                if not body:
+                    tail = b""                   # white space only, so far
+                elif len(body) >= len(XML_END) or end == 0:
+                    return body.endswith(XML_END)
+            return False
     except OSError:
         return False
 
@@ -173,7 +201,7 @@ class Watcher:
                     if marker:
                         # its marker is old too: a replacement needs a new one
                         step = self._name_step(m)
-                        if step is not None or "{step}" not in marker:
+                        if step is not None or not _uses_step(marker):
                             try:
                                 st = os.stat(self._marker_path(path, step))
                                 self._marker_used[path] = (st.st_ino, st.st_size, st.st_mtime_ns)
@@ -348,11 +376,12 @@ class Watcher:
 
     def piece_owners(self):
         """{real path of a piece: headers there now that name it}, for every
-        matching file in the directory (piece lists cached per generation).
-        With --delete, a piece another header names is not deleted."""
+        VTK header in the directory, whether ``--pattern`` matches it or not
+        (piece lists cached per generation). With --delete, a piece another
+        header names is not deleted."""
         owners = {}
         for path, name in self._candidates():
-            if not self.rx.fullmatch(name):
+            if not name.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES):
                 continue
             try:
                 gen = _stat(path)

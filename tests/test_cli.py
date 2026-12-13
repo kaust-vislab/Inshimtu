@@ -1106,12 +1106,14 @@ def test_a_header_published_again_during_cleanup_keeps_the_pieces(tmp_path, monk
     from inshimtu2.watch import piece_files, stats
     a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    header = open(a).read()
     real = cli._remove_if_unchanged
 
     def then_publish(f, expected):
         out = real(f, expected)
         if f == a:
-            _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")    # the simulation, again
+            with open(a, "w") as h:                    # the header only: the pieces
+                h.write(header)                        # keep their generation
         return out
     monkeypatch.setattr(cli, "_remove_if_unchanged", then_publish)
     cli._delete(it, str(tmp_path))
@@ -1123,3 +1125,25 @@ def test_replay_without_a_marker_is_allowed():
     when one is given, not required."""
     a = parse_args(["--watch", "w", "--pattern", "x", "--script", __file__, "--replay"])
     assert a.replay and a.marker is None
+
+
+@pytest.mark.parametrize("pid", ["0", "-1"])
+def test_pid_must_name_a_process(pid):
+    with pytest.raises(SystemExit):
+        parse_args(BASE + ["--pid", pid])
+
+
+def test_a_directory_named_like_a_claim_is_not_recovered(tmp_path):
+    d = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    d.mkdir()
+    cli._recover_claims(str(tmp_path))
+    assert d.is_dir() and not (tmp_path / "s_1.vti").exists()
+
+
+def test_a_new_hand_off_replaces_a_held_entry_before_the_policy(tmp_path, monkeypatch):
+    """every:2 over steps 1-4 runs 1 and 3. Step 3, held behind step 2, is
+    handed out again: the stale entry must not take a policy slot."""
+    rc, executed = _scripted_run(tmp_path, monkeypatch,
+                                 [([1, 3], [2]), ([3], [2]), ([2, 4], []), ([], [])],
+                                 "--replay", "--policy", "every:2")
+    assert executed == [1, 3] and rc == 0
