@@ -120,8 +120,16 @@ def _merge(pds):
         return None
     if len(parts) == 1:
         return parts[0]
-    from vtkmodules.vtkFiltersCore import vtkAppendFilter
-    af = vtkAppendFilter()
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkAppendPolyData
+    if all(p.IsA("vtkPolyData") for p in parts):
+        # stays poly data, so describe() splits its strips and lines and
+        # triangulates its polygons over all the partitions together
+        af = vtkAppendPolyData()
+    else:
+        af = vtkAppendFilter()
+        # poly data among other grids: its shapes made Blueprint shapes first
+        parts = [_polydata_to_unstructured(p, polygons=True) if p.IsA("vtkPolyData") else p
+                 for p in parts]
     for p in parts:
         af.AddInputData(p)
     af.Update()
@@ -258,9 +266,10 @@ def _explicit_coords(ds, mesh):
     return keep
 
 
-def _polydata_to_unstructured(pd):
+def _polydata_to_unstructured(pd, polygons=False):
     """Poly data as an unstructured grid. Strips, and polygons mixed with other
-    shapes (which Blueprint's mixed topology cannot hold), are triangulated."""
+    shapes (which Blueprint's mixed topology cannot hold) or all polygons with
+    ``polygons``, are triangulated; poly-vertices and polylines are split."""
     from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkTriangleFilter
 
     def append(src):
@@ -273,12 +282,72 @@ def _polydata_to_unstructured(pd):
     types = set(np.unique(vtk_to_numpy(_cell_types(ug)))) if ug.GetNumberOfCells() else set()
     # VTK_POLY_VERTEX (2), VTK_POLY_LINE (4), VTK_TRIANGLE_STRIP (6), and VTK_POLYGON
     # (7) mixed with other shapes: split into vertices, lines and triangles
-    if types & {2, 4, 6} or (7 in types and len(types) > 1):
+    if 7 in types and (len(types) > 1 or polygons):
+        # polygons beside other shapes: vtkTriangleFilter splits everything
+        # (with polygons present it never takes its fast path, below)
         tf = vtkTriangleFilter()
         tf.SetInputData(pd)
         tf.Update()
         ug = append(tf.GetOutput())
+    elif types & {2, 4, 6}:
+        # not vtkTriangleFilter: when every polygon is a triangle it splits a
+        # polyline's cell data but hands the polyline back whole (VTK 9.7), so
+        # the cell data after it no longer lines up
+        ug = _split_cells(ug)
     return ug
+
+
+# what each multi-cell becomes: VTK_POLY_VERTEX -> vertices, VTK_POLY_LINE ->
+# segments, VTK_TRIANGLE_STRIP -> triangles: (new type, points each, fewer cells)
+_SPLIT = {2: (1, 1, 0), 4: (3, 2, 1), 6: (5, 3, 2)}
+
+
+def _split_cells(ug):
+    """``ug`` with each poly-vertex, polyline and triangle strip as its single
+    cells, which carry its cell data; other cells unchanged, all in order."""
+    from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid
+    cells = ug.GetCells()
+    conn = vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
+    offsets = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
+    types = vtk_to_numpy(_cell_types(ug)).astype(np.int64)
+    sizes = np.diff(offsets)
+    new_type, each, fewer = types.copy(), sizes.copy(), np.zeros_like(types)
+    count = np.ones_like(types)
+    for t, (nt, n, f) in _SPLIT.items():
+        m = types == t
+        new_type[m], each[m], fewer[m] = nt, n, f
+        count[m] = np.maximum(sizes[m] - f, 0)
+    split = np.isin(types, list(_SPLIT))
+    src = np.repeat(np.arange(types.size), count)              # the cell each comes from
+    k = np.arange(src.size) - np.repeat(np.cumsum(count) - count, count)   # its index there
+    new_sizes = each[src]
+    new_offsets = np.concatenate([[0], np.cumsum(new_sizes)])
+    local = np.arange(new_offsets[-1]) - np.repeat(new_offsets[:-1], new_sizes)
+    cell = np.repeat(np.arange(src.size), new_sizes)
+    # every other triangle of a strip turns its first two points round, so
+    # all keep the strip's orientation (as vtkTriangleStrip decomposes it)
+    flip = (types[src][cell] == 6) & (k[cell] % 2 == 1) & (local < 2)
+    local[flip] = 1 - local[flip]
+    base = offsets[:-1][src] + np.where(split[src], k, 0)
+    idx = base[cell] + local
+    ca = vtkCellArray()
+    ca.SetData(numpy_to_vtkIdTypeArray(new_offsets.astype(np.int64), deep=1),
+               numpy_to_vtkIdTypeArray(np.ascontiguousarray(conn[idx]), deep=1))
+    out = vtkUnstructuredGrid()
+    out.SetPoints(ug.GetPoints())
+    out.GetPointData().ShallowCopy(ug.GetPointData())
+    out.SetCells(numpy_to_vtk(new_type[src].astype(np.uint8), deep=1), ca)
+    cd = ug.GetCellData()
+    for j in range(cd.GetNumberOfArrays()):
+        arr = cd.GetAbstractArray(j)
+        if arr is None or not arr.IsA("vtkDataArray"):
+            continue
+        new = numpy_to_vtk(np.ascontiguousarray(vtk_to_numpy(arr)[src]), deep=1,
+                           array_type=arr.GetDataType())
+        new.SetName(arr.GetName())
+        out.GetCellData().AddArray(new)
+    return out
 
 
 def _cell_types(ug):

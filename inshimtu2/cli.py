@@ -10,8 +10,8 @@ import math
 import os
 import re
 import shutil
-import signal
 import select
+import signal
 import sys
 import time
 import traceback
@@ -49,7 +49,8 @@ def parse_args(argv=None):
     g.add_argument("--slurm-job", help="stop when this Slurm job or step (123 or 123.4) ends")
     g.add_argument("--idle", type=float, help="stop after this many seconds without a new file")
     g.add_argument("--replay", action="store_true",
-                   help="process the files already there, in step order, then stop")
+                   help="process the files already there, in step order, then stop (finished files: "
+                        "--settle and --marker are not waited for)")
     g.add_argument("--drain-timeout", type=float, default=60.0,
                    help="after a stop, seconds to wait for files still being written (default 60)")
     g = p.add_argument_group("what to process")
@@ -102,7 +103,7 @@ def parse_args(argv=None):
         p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):
         p.error("say when to stop: --done, --pid, --slurm-job, --idle or --replay")
-    for name in ("settle", "idle", "drain_timeout", "poll"):
+    for name in ("settle", "idle", "drain_timeout", "poll", "dt"):
         v = getattr(a, name)
         if v is not None and not math.isfinite(v):
             p.error(f"--{name.replace('_', '-')} must be a finite number")
@@ -217,17 +218,50 @@ def _remove_if_unchanged(f, expected):
     return False
 
 
-def _rewritten(item):
-    """Whether a file or one of its pieces is no longer the generation handed
-    out (``item.stats``). A file that is gone is not: the read then fails and
-    counts it (it will not be found again)."""
+def _generation(item):
+    """Whether a step's file and pieces are still the generation handed out
+    (``item.stats``): "same"; "changed" if one was rewritten (the new one will
+    be found again); "gone" if one is missing and none was rewritten (nothing
+    to find again, and nothing proves what was read)."""
+    gone = False
     for f, gen in item.stats.items():
         try:
             if file_generation(f) != gen:
-                return True
+                return "changed"
         except OSError:
-            continue
-    return False
+            gone = True
+    return "gone" if gone else "same"
+
+
+class _Needed:
+    """The real paths that steps still to run read (their files and pieces),
+    counted, so that taking one step out is cheap: a file stays while any
+    step needs it."""
+
+    def __init__(self, items):
+        self._count, self._of = {}, {}
+        for it in items:
+            paths = {os.path.realpath(f) for f in [it.path] + list(it.pieces)}
+            self._of[id(it)] = paths
+            for p in paths:
+                self._count[p] = self._count.get(p, 0) + 1
+
+    def drop(self, it):
+        for p in self._of.pop(id(it), ()):
+            self._count[p] -= 1
+            if not self._count[p]:
+                del self._count[p]
+
+    def __contains__(self, path):
+        return path in self._count
+
+
+class _AnyOf:
+    def __init__(self, *sets):
+        self.sets = sets
+
+    def __contains__(self, x):
+        return any(x in s for s in self.sets)
 
 
 def _delete(item, root=None, keep=()):
@@ -304,27 +338,13 @@ def _run(a, comm):
     else:
         driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
                         search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
-    perf.metadata(options=vars(a), ranks=size, catalyst_implementation=driver.implementation_path)
-    policy = Policy(a.policy, a.every)
+    # from here on, the backend is finalized however the run ends (setup included)
     stop = {}
+    previous = {}
+    wake = None                  # (read end, write end, the wakeup fd it replaced)
 
     def on_signal(signum, _frame):
         stop.setdefault("signal", signal.Signals(signum).name)
-    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
-    # a signal also writes a byte here, which ends rank 0's wait between scans
-    # (a handler must not take a lock the interrupted code may hold)
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_r, False)
-    os.set_blocking(wake_w, False)
-    previous_wakeup = signal.set_wakeup_fd(wake_w)
-
-    def pieces_of(items_):
-        return {os.path.realpath(f) for it_ in items_ for f in it_.pieces}
-
-    def needed_by(items_):
-        """What steps still to run read: their pieces, and the files themselves
-        (a file can be a step of its own and another's piece)."""
-        return pieces_of(items_) | {os.path.realpath(it_.path) for it_ in items_}
 
     t_start = time.time()
     crashed = False
@@ -334,6 +354,7 @@ def _run(a, comm):
     drain_until = None
     signalled = False
     held = []                    # replay: ready steps waiting for an earlier one
+    chosen = set()               # paths the policy picked, not yet consumed: picked once
 
     def rewritten(i, it, when):
         """A step's file changed since it passed the readiness check: it is not
@@ -349,6 +370,7 @@ def _run(a, comm):
             failed += 1
             return False
         again = True
+        chosen.add(it.path)              # its new generation keeps the policy's pick
         say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten {when}; "
             "it is read again when complete")
         if a.replay:
@@ -358,6 +380,17 @@ def _run(a, comm):
         return False
 
     try:
+        perf.metadata(options=vars(a), ranks=size, catalyst_implementation=driver.implementation_path)
+        policy = Policy(a.policy, a.every)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, on_signal)
+        # a signal also writes a byte here, which ends rank 0's wait between
+        # scans (a handler must not take a lock the interrupted code may hold)
+        r, w = os.pipe()
+        wake = (r, w, None)                  # closed in the cleanup from here on
+        os.set_blocking(r, False)
+        os.set_blocking(w, False)
+        wake = (r, w, signal.set_wakeup_fd(w))
         if rank == 0:
             say(f"watching {a.watch} for {a.pattern} on {size} rank(s)")
             if a.ready_file:
@@ -406,7 +439,12 @@ def _run(a, comm):
                         held = [it for it in held if it.step >= first]
                     else:
                         ready, held = held, []
-                items, skip = policy.select(ready)
+                # the policy picks each file once: one handed back (a later step
+                # of a batch whose earlier step must be found again) keeps its pick
+                picked, skip = policy.select([it for it in ready if it.path not in chosen])
+                picked = {id(it) for it in picked}
+                items = [it for it in ready if it.path in chosen or id(it) in picked]
+                chosen.update(it.path for it in items)
                 if reason and not finished:
                     left = watcher.waiting()
                     if not left and not held:
@@ -417,7 +455,7 @@ def _run(a, comm):
                                   file=sys.stderr, flush=True)
                         failed += len(left)          # not visualized: not a success
                         finished = True
-                keep = (needed_by(items + held) | watcher.waiting_pieces()) if a.delete and skip else set()
+                keep = _AnyOf(_Needed(items + held), watcher.waiting_pieces()) if a.delete and skip else set()
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
                     if a.delete:
@@ -425,9 +463,13 @@ def _run(a, comm):
                 skipped += len(skip)
             late = rank == 0 and drain_until is not None and now >= drain_until
             items, finished, late = bcast((items, finished, late))
+            needed = _Needed(items + held) if a.delete and rank == 0 else None
 
             halted = False
             for i, it in enumerate(items):
+                chosen.discard(it.path)          # consumed now, unless handed back
+                if needed is not None:
+                    needed.drop(it)              # now: what items[i + 1:] and held read
                 if bcast(rank == 0 and "signal" in stop):
                     # a signal before this step: it and the rest are not run
                     if rank == 0:
@@ -437,10 +479,17 @@ def _run(a, comm):
                     failed += len(items) - i
                     halted = True                # the next pass records why and stops
                     break
-                if bcast(rank == 0 and _rewritten(it)):
+                state = bcast(_generation(it) if rank == 0 else None)
+                if state == "changed":
                     # not the generation that passed the readiness check
                     if rewritten(i, it, "before it was read"):
                         break
+                    continue
+                if state == "gone":
+                    failed += 1
+                    if rank == 0:
+                        print(f"inshimtu2: {it.path} (or a piece) is gone: not processed",
+                              file=sys.stderr, flush=True)
                     continue
                 driver.release()                 # the previous step, before reading this one
                 t0 = time.time()
@@ -468,10 +517,16 @@ def _run(a, comm):
                     if rank == 0:
                         print(f"inshimtu2: no data read from {it.path}", file=sys.stderr, flush=True)
                 # a read that overlapped a rewrite (failed or not) does not count
-                if bcast(rank == 0 and _rewritten(it)):
+                state = bcast(_generation(it) if rank == 0 else None)
+                if state == "changed":
                     if rewritten(i, it, "while it was read"):
                         break
                     continue
+                if state == "gone" and ok:
+                    ok = False                   # nothing proves which generation was read
+                    if rank == 0:
+                        print(f"inshimtu2: {it.path} (or a piece) went away while it was read: "
+                              "not used", file=sys.stderr, flush=True)
                 if not ok:
                     failed += 1
                     continue
@@ -507,7 +562,7 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        _delete(it, a.watch, needed_by(items[i + 1:] + held) | watcher.waiting_pieces())
+                        _delete(it, a.watch, _AnyOf(needed, watcher.waiting_pieces()))
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
@@ -526,9 +581,9 @@ def _run(a, comm):
                     wait = a.poll
                     if reason and drain_until is not None:
                         wait = min(wait, max(0.0, drain_until - time.time()))
-                    select.select([wake_r], [], [], wait)
+                    select.select([wake[0]], [], [], wait)
                     try:
-                        while os.read(wake_r, 64):
+                        while os.read(wake[0], 64):
                             pass
                     except BlockingIOError:
                         pass
@@ -543,16 +598,21 @@ def _run(a, comm):
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        signal.set_wakeup_fd(previous_wakeup)
-        os.close(wake_r)
-        os.close(wake_w)
-        if not (crashed and size > 1):
-            # with several ranks, Catalyst's finalize may wait for ranks that
-            # are stuck in a collective: main() aborts them all instead
-            driver.finalize()
-        wall = time.time() - t_start
-        perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
-                     ended_because=reason, ranks=size)
+        if wake is not None:
+            if wake[2] is not None:
+                signal.set_wakeup_fd(wake[2])
+            os.close(wake[0])
+            os.close(wake[1])
+        try:
+            if not (crashed and size > 1):
+                # with several ranks, Catalyst's finalize may wait for ranks that
+                # are stuck in a collective: main() aborts them all instead
+                driver.finalize()
+        finally:
+            # also when finalize fails: the counts still describe the run
+            wall = time.time() - t_start
+            perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
+                         ended_because=reason, ranks=size)
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
     failed = bcast(failed)          # rank 0 also counts files never handed out
     return 0 if failed == 0 else 1

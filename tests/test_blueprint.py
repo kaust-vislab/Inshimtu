@@ -603,3 +603,104 @@ def test_a_one_point_structured_grid_is_a_point_mesh():
     sg.SetPoints(pts)
     n, _ = describe(sg)                                    # verified
     assert n["topologies/mesh/type"] == "points"
+
+
+def _poly(points, **cells):
+    """Poly data from points and {"Lines": [[ids], ...], "Polys": ...}."""
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    pts = vtkPoints()
+    for p in points:
+        pts.InsertNextPoint(p)
+    pd = vtkPolyData()
+    pd.SetPoints(pts)
+    for kind, lists in cells.items():
+        ca = vtkCellArray()
+        for ids in lists:
+            ca.InsertNextCell(len(ids), ids)
+        getattr(pd, "Set" + kind)(ca)
+    return pd
+
+
+def _cell_field(pd, values):
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+    arr = numpy_to_vtk(np.asarray(values, dtype=np.float64), deep=1)
+    arr.SetName("c")
+    pd.GetCellData().AddArray(arr)
+    return pd
+
+
+SIX = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 0, 0), (3, 0, 0), (4, 1, 0)]
+PENTAGON = [(0, 0, 0), (2, 0, 0), (3, 1, 0), (1, 2, 0), (-1, 1, 0)]
+
+
+def test_a_polyline_beside_triangles_is_split():
+    """vtkTriangleFilter's all-triangles fast path hands the polyline back
+    whole; it must still become segments, with the polyline's cell data."""
+    pd = _cell_field(_poly(SIX, Lines=[[3, 4, 5]], Polys=[[0, 1, 2]]), [7.0, 9.0])  # lines first
+    n, _ = describe(pd)
+    assert n["topologies/mesh/elements/shape"] == "mixed"
+    assert sorted(n["fields/c/values"]) == [7.0, 7.0, 9.0]          # two segments, one triangle
+
+
+def test_polyline_partitions_are_split_after_merging():
+    from vtkmodules.vtkCommonDataModel import vtkPartitionedDataSet
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, _poly(SIX, Lines=[[0, 1, 2]]))
+    pds.SetPartition(1, _poly(SIX, Lines=[[3, 4, 5]]))
+    node = meshes(pds)
+    assert node["block_0/topologies/mesh/elements/shape"] == "line"
+
+
+def test_polygon_and_triangle_partitions_are_triangulated_together():
+    """Each partition alone is one shape; merged they are polygons beside
+    triangles, which Blueprint's mixed topology cannot hold."""
+    from vtkmodules.vtkCommonDataModel import vtkPartitionedDataSet
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, _poly(PENTAGON, Polys=[[0, 1, 2, 3, 4]]))
+    pds.SetPartition(1, _poly(SIX, Polys=[[0, 1, 2]]))
+    node = meshes(pds)
+    assert node["block_0/topologies/mesh/elements/shape"] == "tri"
+
+
+def test_polygon_partition_beside_an_unstructured_one_is_triangulated():
+    from vtkmodules.vtkCommonDataModel import vtkPartitionedDataSet
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter
+    af = vtkAppendFilter()
+    af.SetInputData(_poly(SIX, Polys=[[0, 1, 2]]))
+    af.Update()
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, _poly(PENTAGON, Polys=[[0, 1, 2, 3, 4]]))
+    pds.SetPartition(1, af.GetOutput())
+    node = meshes(pds)
+    assert node["block_0/topologies/mesh/elements/shape"] == "tri"
+
+
+def test_split_cells_match_vtk_and_keep_their_cell_data():
+    """Our split against vtkTriangleFilter's slow path (polygons present):
+    the same cells, in the same order, with the same cell data."""
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkTriangleFilter
+    from inshimtu2 import blueprint
+    pts = SIX + [(5, 0, 0), (5, 1, 0)]
+    pd = _cell_field(_poly(pts, Verts=[[0, 1, 2]], Lines=[[3, 4, 5, 6]],
+                           Strips=[[0, 1, 2, 3, 4, 7]]), [1.0, 2.0, 3.0])
+
+    def cells(ug):
+        out = []
+        for i in range(ug.GetNumberOfCells()):
+            ids = ug.GetCell(i).GetPointIds()
+            out.append((ug.GetCellType(i), tuple(ids.GetId(j) for j in range(ids.GetNumberOfIds())),
+                        ug.GetCellData().GetArray("c").GetValue(i)))
+        return out
+    af = vtkAppendFilter()
+    af.SetInputData(pd)
+    af.Update()
+    ours = cells(blueprint._split_cells(af.GetOutput()))
+    tf = vtkTriangleFilter()
+    tf.SetInputData(pd)
+    tf.Update()
+    af2 = vtkAppendFilter()
+    af2.SetInputData(tf.GetOutput())
+    af2.Update()
+    assert ours == cells(af2.GetOutput())
+    assert len(ours) == 3 + 3 + 4

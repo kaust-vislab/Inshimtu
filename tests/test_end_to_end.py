@@ -460,14 +460,16 @@ def test_signal_cuts_a_done_file_drain_short(tmp_path):
     (w / "grayScott_step-000010.pvti").write_text('<?xml version="1.0"?>\n<VTKFile>')
     time.sleep(1)
     done.write_text("")
-    time.sleep(2)
+    time.sleep(3)                     # (output is held back: nothing to wait for)
     t0 = time.time()
     signal_group(proc, signal.SIGTERM)
     out, _ = finish(proc, timeout=60)
     assert time.time() - t0 < 30, out
     assert "not processed: stopped by a signal" in out
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
-    assert "SIGTERM" in s["ended_because"] and s["failed"] == 1
+    # the signal came during the drain the done file started, not before it
+    assert s["ended_because"].startswith("signal SIGTERM (after done file"), s
+    assert s["failed"] == 1
 
 
 def test_signal_between_steps_stops_a_batch(tmp_path):

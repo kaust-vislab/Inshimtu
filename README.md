@@ -114,6 +114,10 @@ A matching file is read only when all of these hold:
   `{dir}`, `{stem}` (name without extension), `{step}`. A marker releases one write:
   for a file rewritten under the same name, the marker must be written again.
 
+`--replay` is for files that are finished: it checks only the first two (pieces
+there, XML closed), not `--settle` or `--marker`. Do not replay a directory a
+simulation is still writing to; watch it instead.
+
 A file the simulation rewrites under the same name (one output file overwritten
 every step) is processed again each time a scan finds it changed: two rewrites
 between scans are seen as one. When every step must be processed, write a new
@@ -131,7 +135,7 @@ name per step.
 | `--pid P` | stop when process `P` exits (same node) |
 | `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
 | `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
-| `--replay` | process the files already there, then stop |
+| `--replay` | process the files already there, then stop; for finished files: no `--settle` or `--marker` wait |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |

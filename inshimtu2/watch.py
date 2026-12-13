@@ -216,13 +216,24 @@ class Watcher:
         stem = os.path.splitext(os.path.basename(path))[0]
         return self.marker.format(path=path, dir=os.path.dirname(path), stem=stem, step=step)
 
+    def _snapshot(self, path):
+        """(pieces, signature of the file and its pieces), with the piece list
+        read from the generation the signature describes."""
+        before = _stat(path)
+        pieces = piece_files(path)
+        sig = self._signature([path] + pieces)
+        if sig[0] != before:
+            raise OSError("rewritten while its piece list was read")
+        return pieces, sig
+
     def _is_ready(self, path, step, now):
+        """(ready, pieces, signature checked)."""
         try:
-            pieces = piece_files(path)
+            pieces, sig = self._snapshot(path)
             files = [path] + pieces
             for f in files:
                 if f.endswith(XML_SUFFIXES) and not xml_complete(f):
-                    return False, pieces
+                    return False, pieces, sig
             if self.marker:
                 # the marker must be newer than the file: a file rewritten under
                 # the same name still has the previous step's marker beside it
@@ -231,24 +242,23 @@ class Watcher:
                 mk = self._marker_path(path, step)
                 try:
                     st = os.stat(mk)
-                    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                    msig = (st.st_ino, st.st_size, st.st_mtime_ns)
                     ok = (st.st_mtime_ns >= max(os.stat(f).st_mtime_ns for f in files)
-                          and sig != self._marker_used.get(path))
+                          and msig != self._marker_used.get(path))
                 except OSError:
-                    return False, pieces
+                    return False, pieces, sig
                 if ok:
-                    self._marker_seen[path] = sig      # used once the file is handed out
-                return ok, pieces
-            sig = self._signature(files)
+                    self._marker_seen[path] = msig     # used once the file is handed out
+                return ok, pieces, sig
         except (OSError, ValueError):
-            return False, []
+            return False, [], None
         if self._last.get(path) != sig:
             # Time changes by our own clock, not the file's mtime: a file
             # system whose clock runs ahead must not hold files back forever.
             self._last[path] = sig
             self._changed_at[path] = now
-            return False, pieces
-        return now - self._changed_at[path] >= self.settle, pieces
+            return False, pieces, sig
+        return now - self._changed_at[path] >= self.settle, pieces, sig
 
     def scan(self, *, force=False):
         """Return newly ready items, sorted by step. ``force`` skips the
@@ -261,19 +271,18 @@ class Watcher:
                 self.last_discovery = now
             step = self._step(m, path)
             if force:
-                ok, pieces = self._complete_only(path)
+                ok, pieces, checked = self._complete_only(path)
             else:
-                ok, pieces = self._is_ready(path, step, now)
+                ok, pieces, checked = self._is_ready(path, step, now)
             if not ok:
                 continue
             try:
                 handed = stats([path] + pieces)
             except OSError:
                 continue                     # gone since the check: still pending
-            checked = self._last.get(path)
-            if checked is not None and tuple(handed[f] for f in [path] + pieces) != checked:
-                # rewritten between the readiness check and now: not the
-                # generation that passed it; look again next scan
+            if tuple(handed[f] for f in [path] + pieces) != checked:
+                # rewritten between the readiness check and now, in any mode:
+                # not the generation that passed it; look again next scan
                 self._last.pop(path, None)
                 continue
             # done only now that the hand-off succeeded, and from the same stats
@@ -289,16 +298,15 @@ class Watcher:
         return ready
 
     def _complete_only(self, path):
+        """(complete, pieces, signature checked): replay's check, no waiting."""
         try:
-            pieces = piece_files(path)
+            pieces, sig = self._snapshot(path)       # OSError if a piece is missing
             for f in [path] + pieces:
-                if not os.path.exists(f):
-                    return False, pieces
                 if f.endswith(XML_SUFFIXES) and not xml_complete(f):
-                    return False, pieces
-            return True, pieces
+                    return False, pieces, sig
+            return True, pieces, sig
         except (OSError, ValueError):
-            return False, []
+            return False, [], None
 
     def _name_step(self, m):
         """The step the name carries, or None."""
