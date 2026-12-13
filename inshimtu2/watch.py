@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 XML_SUFFIXES = (".vti", ".vtr", ".vts", ".vtu", ".vtp", ".vtm",
@@ -36,21 +37,31 @@ class Item:
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
     pieces: list = field(default_factory=list)
+    stats: dict = field(default_factory=dict)   # path -> (inode, size, mtime) when handed out
 
 
-def piece_files(path):
+def piece_files(path, partial=False):
     """Paths of the files a VTK XML header names, in order: the pieces of a
-    parallel file, or the block files of a .vtm, .vtpd or .vtpc."""
+    parallel file, or the block files of a .vtm, .vtpd or .vtpc. A header not
+    yet complete raises ValueError, or with ``partial`` gives the names so far."""
     if path.endswith(PARALLEL_SUFFIXES):
-        rx = r'<Piece\b[^>]*\bSource="([^"]+)"'
+        tag, attr = "Piece", "Source"
     elif path.endswith(COLLECTION_SUFFIXES):
-        rx = r'<DataSet\b[^>]*\bfile="([^"]+)"'
+        tag, attr = "DataSet", "file"
     else:
         return []
-    with open(path, "r", errors="replace") as f:
-        text = f.read()
+    names = []
+    try:
+        # an XML parser, not a pattern: single quotes, spaces around "=" and
+        # entities (p&amp;q.vti) are all valid
+        for _event, elem in ET.iterparse(path):
+            if elem.tag == tag and elem.get(attr):
+                names.append(elem.get(attr))
+    except ET.ParseError as e:
+        if not partial:
+            raise ValueError(f"{path}: not complete XML ({e})") from e
     base = os.path.dirname(path)
-    return [os.path.join(base, s) for s in re.findall(rx, text)]
+    return [os.path.join(base, s) for s in names]
 
 
 def _natural(text):
@@ -67,6 +78,45 @@ def _number(text):
 def _stat(path):
     st = os.stat(path)
     return st.st_size, st.st_mtime_ns
+
+
+def stats(files):
+    """(inode, size, mtime) of each file: which generation of it this is."""
+    out = {}
+    for f in files:
+        st = os.stat(f)
+        out[f] = (st.st_ino, st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _generation(path):
+    """The header's stat and its pieces', to tell a rewrite even when only the
+    pieces change. Pieces that cannot be listed or are missing count as unknown."""
+    try:
+        pieces = piece_files(path)
+    except (OSError, ValueError):
+        pieces = []
+    sig = []
+    for f in pieces:
+        try:
+            sig.append(_stat(f))
+        except OSError:
+            sig.append(None)
+    return _stat(path), pieces, tuple(sig)
+
+
+def _unchanged(path, gen):
+    header, pieces, sig = gen
+    if _stat(path) != header:
+        return False
+    for f, old in zip(pieces, sig):
+        try:
+            if _stat(f) != old:
+                return False
+        except OSError:
+            if old is not None:
+                return False
+    return True
 
 
 def xml_complete(path):
@@ -91,7 +141,8 @@ class Watcher:
         self.existing = existing
         self.recursive = recursive
         self.clock = clock
-        self.done = {}               # path -> (size, mtime) when handed out
+        self.done = {}               # path -> generation (header and pieces) when handed out
+        self.last_discovery = None   # when a new (or rewritten) matching file was last found
         self._first_seen = {}
         self._last = {}              # path -> signature at the previous scan
         self._changed_at = {}        # path -> when we last saw that signature change
@@ -105,7 +156,7 @@ class Watcher:
             for path, name in self._candidates():
                 if self.rx.fullmatch(name):
                     try:
-                        self.done[path] = _stat(path)
+                        self.done[path] = _generation(path)
                     except OSError:
                         pass
 
@@ -134,12 +185,12 @@ class Watcher:
                 continue
             if path in self.done:
                 try:
-                    if _stat(path) == self.done[path]:
+                    if _unchanged(path, self.done[path]):
                         continue
                 except OSError:
                     continue
                 # rewritten since we handed it out (a simulation that overwrites
-                # its output each step): it is a new file
+                # its output each step, or only its pieces): it is a new file
                 del self.done[path]
                 self._first_seen.pop(path, None)
                 self._arrival_step.pop(path, None)
@@ -200,6 +251,7 @@ class Watcher:
         for path, m in self._matches():
             if path not in self._first_seen:
                 self._first_seen[path] = now
+                self.last_discovery = now
             step = self._step(m, path)
             if force:
                 ok, pieces = self._complete_only(path)
@@ -208,7 +260,8 @@ class Watcher:
             if not ok:
                 continue
             try:
-                self.done[path] = _stat(path)
+                self.done[path] = _generation(path)
+                handed = stats([path] + pieces)
             except OSError:
                 continue
             self._last.pop(path, None)
@@ -216,7 +269,8 @@ class Watcher:
             if path in self._marker_seen:
                 self._marker_used[path] = self._marker_seen.pop(path)
             ready.append(Item(path=path, step=step, time=_number(m.groupdict().get("time")),
-                              first_seen=self._first_seen[path], ready_at=now, pieces=pieces))
+                              first_seen=self._first_seen[path], ready_at=now, pieces=pieces,
+                              stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
         return ready
 
@@ -252,3 +306,14 @@ class Watcher:
     def waiting(self):
         """Paths that match but are not ready yet."""
         return [p for p, _m in self._matches()]
+
+    def waiting_pieces(self):
+        """The pieces that headers not yet ready name: not to be deleted."""
+        out = set()
+        for p in self.waiting():
+            try:
+                # a header still being written protects the pieces it names so far
+                out.update(os.path.realpath(f) for f in piece_files(p, partial=True))
+            except (OSError, ValueError):
+                pass
+        return out

@@ -402,3 +402,77 @@ def test_a_marker_counts_once(tmp_path):
     assert w.scan() == []
     write(tmp_path / "n-1.raw.done", "", mtime=101)
     assert [i.step for i in w.scan()] == [1]
+
+
+PVTI = """<?xml version="1.0"?>
+<VTKFile type="PImageData" version="0.1">
+  <PImageData WholeExtent="0 1 0 1 0 1">
+    {pieces}
+  </PImageData>
+</VTKFile>
+"""
+
+
+def test_piece_names_are_read_as_xml(tmp_path):
+    """Single quotes, spaces around '=' and entities are all valid XML."""
+    pieces = ("<Piece Extent='0 1 0 1 0 1' Source='a.vti'/>\n"
+              '<Piece Source = "b c.vti"/>\n<Piece Source="p&amp;q.vti"/>')
+    write(tmp_path / "h.pvti", PVTI.format(pieces=pieces))
+    assert [os.path.basename(p) for p in piece_files(str(tmp_path / "h.pvti"))] == \
+        ["a.vti", "b c.vti", "p&q.vti"]
+    vtm = ('<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+           "<DataSet index='0' file='m/b0.vti'/></vtkMultiBlockDataSet></VTKFile>")
+    write(tmp_path / "m.vtm", vtm)
+    assert piece_files(str(tmp_path / "m.vtm")) == [os.path.join(str(tmp_path), "m/b0.vti")]
+
+
+def test_single_quoted_piece_is_waited_for(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
+    write(tmp_path / "h-1.pvti", PVTI.format(pieces="<Piece Source='h1.vti'/>"), mtime=clock.t)
+    assert w.scan(force=True) == []                     # the piece is not there yet
+    write(tmp_path / "h1.vti", mtime=clock.t)
+    assert [it.step for it in w.scan(force=True)] == [1]
+
+
+def test_pieces_rewritten_under_an_unchanged_header_are_a_new_step(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"state\.pvti", clock=clock)
+    write(tmp_path / "s0.vti", mtime=clock.t)
+    write(tmp_path / "state.pvti", PVTI.format(pieces='<Piece Source="s0.vti"/>'), mtime=clock.t)
+    assert len(w.scan(force=True)) == 1
+    assert w.scan(force=True) == []                     # unchanged: not again
+    write(tmp_path / "s0.vti", XML + " ", mtime=clock.t + 5)   # only the piece changes
+    assert len(w.scan(force=True)) == 1
+
+
+def test_items_carry_the_generation_handed_out(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    write(tmp_path / "a-1.vti", mtime=clock.t)
+    it = w.scan(force=True)[0]
+    st = os.stat(tmp_path / "a-1.vti")
+    assert it.stats[it.path] == (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def test_discovery_is_recorded_before_a_file_is_ready(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    assert w.last_discovery is None
+    write(tmp_path / "a-1.vti", '<?xml version="1.0"?>\n<VTKFile>')    # never completes
+    assert w.scan() == []
+    assert w.last_discovery == clock.t
+
+
+def test_waiting_pieces(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
+    write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>'))
+    assert w.waiting_pieces() == {os.path.realpath(tmp_path / "shared.vti")}
+
+
+def test_a_header_still_being_written_protects_its_pieces_so_far(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
+    write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>').split("</PImageData>")[0])
+    assert w.waiting_pieces() == {os.path.realpath(tmp_path / "shared.vti")}

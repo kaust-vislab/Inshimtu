@@ -425,3 +425,68 @@ def test_multiblock_whose_blocks_cannot_be_read_is_a_failure(tmp_path):
     p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--replay")
     assert p.returncode == 1, p.stdout + p.stderr
     assert records(rec) == []
+
+
+def test_idle_counts_from_a_file_that_never_completes(tmp_path):
+    """With only --idle, a file found but never complete must still end the run
+    (as failed), not keep it waiting forever."""
+    w = tmp_path / "in"
+    w.mkdir()
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--idle", "2",
+                    "--drain-timeout", "1", background=True)
+    wait_until_watching(tmp_path, proc)
+    (w / "grayScott_step-000010.pvti").write_text('<?xml version="1.0"?>\n<VTKFile>')
+    out, _ = finish(proc, timeout=60)
+    assert proc.returncode == 1, out
+    assert "never became complete" in out
+
+
+def test_signal_cuts_a_done_file_drain_short(tmp_path):
+    """The done file starts a drain (default 60 s, here 600) for a file still
+    being written; a SIGTERM then must not wait it out."""
+    w = tmp_path / "in"
+    w.mkdir()
+    done = tmp_path / "done.flag"
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--done", str(done),
+                    "--drain-timeout", "600", "--perf-dir", str(tmp_path / "perf"), background=True)
+    wait_until_watching(tmp_path, proc)
+    (w / "grayScott_step-000010.pvti").write_text('<?xml version="1.0"?>\n<VTKFile>')
+    time.sleep(1)
+    done.write_text("")
+    time.sleep(2)
+    t0 = time.time()
+    signal_group(proc, signal.SIGTERM)
+    out, _ = finish(proc, timeout=60)
+    assert time.time() - t0 < 30, out
+    assert "not processed: stopped by a signal" in out
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert "SIGTERM" in s["ended_because"] and s["failed"] == 1
+
+
+def test_signal_between_steps_stops_a_batch(tmp_path):
+    """A replay hands out every step at once; a SIGTERM during the first must
+    not run the other nine."""
+    proc, rec = run(tmp_path, "--watch", GS, "--pattern", PATTERN, "--replay",
+                    "--script-arg", "sleep=1", "--perf-dir", str(tmp_path / "perf"), background=True)
+    deadline = time.time() + 120
+    while not records(rec) and time.time() < deadline:
+        time.sleep(0.1)
+    signal_group(proc, signal.SIGTERM)
+    out, _ = finish(proc, timeout=60)
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["processed"] <= 2 and s["processed"] + s["failed"] == 10, out
+    assert "SIGTERM" in s["ended_because"]
+
+
+def test_policy_latest_delete_keeps_a_shared_block(tmp_path):
+    """Two .vtm headers naming the same block file: deleting the skipped one
+    must not take the block the selected one still needs."""
+    w = tmp_path / "in"
+    w.mkdir()
+    write_multiblock(w / "mb_1.vtm", ["a"])
+    text = (w / "mb_1.vtm").read_text()
+    (w / "mb_2.vtm").write_text(text)                   # names the same block file
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--existing",
+                 "--replay", "--policy", "latest", "--delete")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [r["step"] for r in records(rec)] == [2]

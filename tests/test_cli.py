@@ -325,3 +325,30 @@ def test_unexpected_error_on_one_rank_alone_still_finalizes(tmp_path, monkeypatc
     with pytest.raises(OSError):
         cli.main(BASE[:1] + [str(tmp_path)] + BASE[2:] + ["--replay"])
     assert calls == ["finalize"]
+
+
+def test_delete_leaves_a_newer_generation(tmp_path):
+    """The simulation replaced the file while Catalyst used the old one: the
+    replacement has not been visualized and must stay."""
+    from inshimtu2.watch import stats
+    f = tmp_path / "last.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+    tmp = tmp_path / "new"
+    tmp.write_text("BB")
+    os.replace(tmp, f)                                  # an atomic replace: a new inode
+    cli._delete(it, str(tmp_path))
+    assert f.read_text() == "BB"
+    it = Item(path=str(f), step=2, stats=stats([str(f)]))
+    cli._delete(it, str(tmp_path))
+    assert not f.exists()
+
+
+def test_delete_keeps_pieces_another_header_needs(tmp_path):
+    shared, own = tmp_path / "shared.vtu", tmp_path / "own.vtu"
+    for p in (shared, own):
+        p.write_text("x")
+    it = Item(path=str(tmp_path / "a.vtm"), step=1, pieces=[str(shared), str(own)])
+    (tmp_path / "a.vtm").write_text("x")
+    cli._delete(it, str(tmp_path), keep={os.path.realpath(shared)})
+    assert shared.exists() and not own.exists() and not (tmp_path / "a.vtm").exists()

@@ -35,12 +35,14 @@ export LD_LIBRARY_PATH=$HOME/catalyst-py/lib:$LD_LIBRARY_PATH
 ## Quick start
 
 A simulation writes `out/grayScott-<step>.pvti` every few steps. Start Inshimtu
-first, then the simulation; touch `done.flag` when the simulation ends:
+first and wait until it is watching (files already there count as old), then run
+the simulation; touch `done.flag` when the simulation ends:
 
 ```
 pvpython run_inshimtu2.py --watch out --pattern 'grayScott-(\d+)\.pvti' \
     --script catalyst-extract-jpg.py --catalyst-lib $PARAVIEW_INSTALL/lib/catalyst \
-    --done done.flag &
+    --done done.flag --ready-file ready.flag &
+until [ -e ready.flag ]; do sleep 1; done
 mpirun -np 4 ./gray-scott settings.json
 touch done.flag
 wait
@@ -81,7 +83,7 @@ every step) is processed again each time it changes.
 | `--done F` | stop when file `F` appears or is touched |
 | `--pid P` | stop when process `P` exits (same node) |
 | `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
-| `--idle S` | stop after `S` seconds without a new file |
+| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not) |
 | `--replay` | process the files already there, then stop |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
@@ -96,9 +98,10 @@ every step) is processed again each time it changes.
 The time given to Catalyst comes, in order, from the `time` group, `--dt`, a
 `TimeValue` field in the data, or the step.
 
-SIGTERM (a Slurm time limit or `scancel`) and SIGINT stop the watch: the files
-already found complete are processed, Catalyst is finalized and the summary is
-written. The exit code is 0 if every file was processed, 1 if any failed.
+SIGTERM (a Slurm time limit or `scancel`) and SIGINT stop the watch, also during
+the drain a stop condition started: the step in hand is finished, Catalyst is
+finalized and the summary is written. Files found but not processed are reported
+and count as failed. The exit code is 0 if every file was processed, 1 if any failed.
 
 Kitware's ParaView binaries start `pvpython-real` (and `pvbatch-real`) from a
 `bin/pvpython` launcher that does not pass signals on, so `kill <pid>` of the
@@ -159,6 +162,14 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 cp tests/env.sh.example tests/env.sh   # edit the paths
 source tests/env.sh
 pvpython -m pytest tests
+```
+
+ParaView's Python may have no pytest (Kitware's binaries have none). It is pure
+Python, so install it beside and put it on the path, as CI does:
+
+```
+python3 -m pip install --target ~/pytest-site pytest
+export PYTHONPATH=~/pytest-site:$PYTHONPATH
 ```
 
 The end-to-end tests run Catalyst on the bundled Gray-Scott and WRF files
