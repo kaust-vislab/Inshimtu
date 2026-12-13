@@ -81,7 +81,7 @@ SetActiveView(renderView1)
 # ----------------------------------------------------------------
 
 # create a new 'XML Partitioned Image Data Reader'
-#grayScott_step000200pvti = XMLPartitionedImageDataReader(registrationName='grayScott_step-000200.pvti*', FileName=['/home/kressjm/Downloads/grayScott_step-000200.pvti', '/home/kressjm/Downloads/grayScott_step-000400.pvti'])
+#grayScott_step000200pvti = XMLPartitionedImageDataReader(registrationName='grayScott_step-000200.pvti*', FileName=['/path/to/grayScott_step-000200.pvti', '/path/to/grayScott_step-000400.pvti'])
 grayScott_step000200pvti = PVTrivialProducer(registrationName=channel_name)
 grayScott_step000200pvti.PointArrayStatus = ['u']
 grayScott_step000200pvti.TimeArray = 'None'

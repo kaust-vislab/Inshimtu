@@ -9,6 +9,8 @@ Pull requests that improve the generalizability of Inshimtu, or add new function
 
 ## Building
 
+The commands below use two placeholders: set `PARAVIEW_INSTALL` to your ParaView install prefix and `BOOST_ROOT` to your Boost install. JSON configs use `/path/to/...` for the same paths; edit them before running.
+
 
 ### Install boost 1.84.0
 
@@ -91,7 +93,7 @@ The environment that runs Inshimtu requires the same ParaView environment it was
 * Make sure to use the correct path for your local Catalyst library
 
 ```
-./inshimtu -w testing -d testing.done -s ../testing/pipelines/png_writer_QVAPOR.py -f '\w*(.pvti)' -variables QVAPOR -verbosity trace --catalyst_lib /home/kressjm/packages/inshimtu-catalystV2/paraview/build-513/install/lib/catalyst
+./inshimtu -w testing -d testing.done -s ../testing/pipelines/png_writer_QVAPOR.py -f '\w*(.pvti)' -variables QVAPOR -verbosity trace --catalyst_lib ${PARAVIEW_INSTALL}/lib/catalyst
 ```
 or
 ```
@@ -156,7 +158,7 @@ Alernatively, you can run without the config script and specify everything on th
 
 * Copy the Gray-Scott files to the ``testing`` dir once Inshimtu is running.
 ```
-./inshimtu --variables u,v -s ../testing/pipelines/gridwriter.py -w testing -d testing.done -f ".*_step-\\d+\\.pvti" --verbosity trace --catalyst_lib /home/kressjm/packages/inshimtu-catalystV2/paraview/build-513/install/lib/catalyst
+./inshimtu --variables u,v -s ../testing/pipelines/gridwriter.py -w testing -d testing.done -f ".*_step-\\d+\\.pvti" --verbosity trace --catalyst_lib ${PARAVIEW_INSTALL}/lib/catalyst
 ```
 
 
@@ -173,7 +175,7 @@ Alernatively, you can run without the config script and specify everything on th
 Alernatively, you can run without the config script and specify everything on the command line:
 
 ```
-./inshimtu --variables u v  -s ../testing/pipelines/gridwriter.py -w testing -d testing.done -f ".*_step-\\d+\\.pvti" --verbosity trace --catalyst_lib /home/kressjm/packages/inshimtu-catalystV2/paraview/build-513/install/lib/catalyst
+./inshimtu --variables u v  -s ../testing/pipelines/gridwriter.py -w testing -d testing.done -f ".*_step-\\d+\\.pvti" --verbosity trace --catalyst_lib ${PARAVIEW_INSTALL}/lib/catalyst
 ```
 
 

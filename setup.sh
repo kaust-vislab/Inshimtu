@@ -45,10 +45,10 @@ function buildShaheenCDL5 {
 
   export CRAYPE_LINK_TYPE=dynamic
 
-  export ParaView_DIR=/project/k1033/kressjm/shaheen/inshimtu-env/paraview/build/install/lib/cmake
+  export ParaView_DIR=${PARAVIEW_INSTALL}/lib/cmake
 
 
-  cmake -DCMAKE_SYSTEM_NAME=CrayLinuxEnvironment -DBoost_INCLUDE_DIR="/project/k1033/kressjm/shaheen/inshimtu-env/boost_1_67_0"  -DCMAKE_BUILD_TYPE="RelWithDebInfo" \
+  cmake -DCMAKE_SYSTEM_NAME=CrayLinuxEnvironment -DBoost_INCLUDE_DIR="${BOOST_ROOT}"  -DCMAKE_BUILD_TYPE="RelWithDebInfo" \
         -DCMAKE_C_COMPILER="$(which cc)" -DCMAKE_CXX_COMPILER="$(which CC)" \
         -DCMAKE_C_FLAGS="-g -fopenmp" -DCMAKE_CXX_FLAGS="-g -fopenmp" \
         ..
@@ -124,10 +124,10 @@ EOF
 
   export CRAYPE_LINK_TYPE=dynamic
 
-  export ParaView_DIR=/lustre/scratch/x_esposia/KVL/ParaView-v5.9.1.install/
+  export ParaView_DIR=${PARAVIEW_INSTALL}
 
 
-  cmake -DCMAKE_SYSTEM_NAME=CrayLinuxEnvironment -DBoost_INCLUDE_DIR="/lustre/scratch/x_esposia/KVL/boost_1_67_0" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
+  cmake -DCMAKE_SYSTEM_NAME=CrayLinuxEnvironment -DBoost_INCLUDE_DIR="${BOOST_ROOT}" -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
         -DCMAKE_C_COMPILER="$(which cc)" -DCMAKE_CXX_COMPILER="$(which CC)" \
         -DCMAKE_C_FLAGS="-g -fopenmp" -DCMAKE_CXX_FLAGS="-g -fopenmp" \
         ..
@@ -178,9 +178,9 @@ function buildLocal {
   cd "${INSHIMTU_BUILD_DIR}"
 
 
-  export ParaView_DIR="/home/kressjm/packages/inshimtu-basic/paraview-build/install"
+  export ParaView_DIR="${PARAVIEW_INSTALL}"
 
-  cmake -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DBoost_INCLUDE_DIR="/home/kressjm/packages/inshimtu-basic/boost_1_67_0" \
+  cmake -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" -DBoost_INCLUDE_DIR="${BOOST_ROOT}" \
         ..
 
   make -j 12

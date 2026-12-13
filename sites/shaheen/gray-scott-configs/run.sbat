@@ -23,9 +23,9 @@ module unload cray-libsci
 export OMP_NUM_THREADS=4
 
 # export paths
-export PATH=/scratch/kressjm/inshimtu-paper/paraview/build/install/bin:$PATH
-export ParaView_DIR=/scratch/kressjm/inshimtu-paper/paraview/build/install
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/scratch/kressjm/inshimtu-paper/paraview/build/install/lib
+export PATH=${PARAVIEW_INSTALL}/bin:$PATH
+export ParaView_DIR=${PARAVIEW_INSTALL}
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${PARAVIEW_INSTALL}/lib
 
 echo "Running Gray-scott"
 time srun --hint=nomultithread --ntasks=256 --ntasks-per-node=16 --ntasks-per-socket=8 --cpus-per-task=4 --ntasks-per-core=1 --mem-bind=v,local --cpu-bind=threads ./kvvm-gray-scott --settings-file=settings-vtk-pvti.json --logging-level=INFO  &

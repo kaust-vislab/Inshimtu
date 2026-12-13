@@ -96,7 +96,10 @@ int main(int argc, char* argv[])
   while (!isFinished)
   {
       notify->processEvents(newfiles);
-      isFinished = notify->isDone() || coordinator.update(newfiles);
+      // Always run the collective update: short-circuiting on the local done flag
+      // dropped files seen in the final poll, re-processed the previous batch, and
+      // can deadlock ranks that see the done file at different polls.
+      isFinished = coordinator.update(newfiles);
       newfiles.clear();
 
       if (app.isInporter())
