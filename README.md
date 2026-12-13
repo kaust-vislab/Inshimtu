@@ -76,9 +76,14 @@ A matching file is read only when all of these hold:
   `{dir}`, `{stem}` (name without extension), `{step}`. A marker releases one write:
   for a file rewritten under the same name, the marker must be written again.
 
-`--replay` is for files that are finished: it checks only the first two (pieces
-there, XML closed), not `--settle` or `--marker`. Do not replay a directory a
-simulation is still writing to; watch it instead.
+`--replay` is for files that are finished: it does not wait for `--settle`, but
+it does require the other checks, a `--marker` included. Do not replay a
+directory a simulation is still writing to; watch it instead.
+
+With `--marker`, write each step under a new name if you can. A file rewritten
+under the same name must not be rewritten again before Inshimtu has read it: on
+a file system whose times have a coarse resolution, a write that starts in the
+same tick as the previous marker can look released by it.
 
 A file the simulation rewrites under the same name (one output file overwritten
 every step) is processed again each time a scan finds it changed: two rewrites
@@ -97,11 +102,11 @@ name per step.
 | `--pid P` | stop when process `P` exits (same node) |
 | `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
 | `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
-| `--replay` | process the files already there, then stop; for finished files: no `--settle` or `--marker` wait |
+| `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker` is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch`. A file rewritten under the same name meanwhile is kept, if the simulation replaces it (a new file, or writing it again after closing it): a writer that still has the old file open and writes more into it after Inshimtu read it can lose that write |
+| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch`. See [Deleting](#deleting) |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
@@ -164,11 +169,43 @@ split its data is read by rank 0 alone.
 With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 
 * `metadata.json`: version, command line, options, the Catalyst library;
-* `summary.json`: files processed, skipped and failed, wall time, why it stopped;
+* `summary.json`: files processed, skipped and failed, wall time, why it stopped,
+  and `complete`: false after a fatal error or a failed Catalyst finalize, when
+  the counts are not the whole run;
 * `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
   `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
   `lag` (first seen until done).
+
+Both JSON files carry the launch's `run_id` and `started_utc`. A launch stopped
+before it starts logging leaves the previous launch's files: a summary whose
+`run_id` is not the metadata's, or whose `started_utc` is before your job
+started, is not this launch's. A fresh `--perf-dir` per launch avoids the
+question.
+
+## Deleting
+
+`--delete` removes a file and its pieces once Catalyst is done with them. It
+is for output that is not needed afterwards: keep the source files until a new
+workflow has been checked.
+
+* Each step must own its pieces. A piece that another step's header names is
+  kept while that header is in the watched directory (handed out, waiting, or
+  not processed); a header written later that names an already deleted piece
+  cannot be protected.
+* A file is claimed by renaming it to `NAME.inshimtu-deleting-PID`, checked,
+  then removed or put back. The header goes first and its pieces only after
+  it, so a header replaced meanwhile keeps the pieces it names, and an
+  interrupted cleanup leaves pieces without a header, never a header without
+  its pieces. A run that is stopped while a file is claimed leaves that name;
+  the next run in the directory puts it back (and processes it again) if the
+  name is free, or reports it if a newer file has the name. (One Inshimtu per
+  watched directory: the check that a claim's run has ended looks at this
+  node's processes.)
+* A file the simulation rewrote under the same name meanwhile is kept, if the
+  simulation replaces it (a new file, or writing it again after closing it). A
+  writer that still has the old file open and writes more into it after
+  Inshimtu read it can lose that write.
 
 ## Tests
 

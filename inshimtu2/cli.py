@@ -50,7 +50,7 @@ def parse_args(argv=None):
     g.add_argument("--idle", type=float, help="stop after this many seconds without a new file")
     g.add_argument("--replay", action="store_true",
                    help="process the files already there, in step order, then stop (finished files: "
-                        "--settle and --marker are not waited for)")
+                        "--settle is not waited for; a --marker is required)")
     g.add_argument("--drain-timeout", type=float, default=60.0,
                    help="after a stop, seconds to wait for files still being written (default 60)")
     g = p.add_argument_group("what to process")
@@ -183,19 +183,81 @@ def _remove_if_unchanged(f, expected):
         os.remove(claim)
         return True
     print(f"inshimtu2: not deleting {f}: rewritten since it was read", file=sys.stderr, flush=True)
+    if _restore(claim, f):
+        return False
     try:
-        os.link(claim, f)                    # never replaces a file already there
-    except FileExistsError:
-        pass                                 # an even newer one: that one is kept
-    except OSError:                          # no hard links on this file system
-        if not os.path.exists(f):
-            os.rename(claim, f)
-            return False
-    try:
-        os.remove(claim)
+        os.remove(claim)                     # an even newer one has the name: it is kept
     except FileNotFoundError:
         pass
     return False
+
+
+CLAIM = re.compile(r"(.+)\.inshimtu-deleting-(\d+)$")
+
+
+def _restore(claim, f):
+    """Put ``claim`` back under ``f``, never replacing a file there (one the
+    simulation published meanwhile). True if restored, False if ``f`` is
+    taken; on a file system that can do neither, the claim is left and
+    reported."""
+    try:
+        os.link(claim, f)                    # never replaces a file already there
+        os.remove(claim)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        pass                                 # no hard links on this file system
+    try:
+        _rename_noreplace(claim, f)
+        return True
+    except FileExistsError:
+        return False
+    except OSError as e:
+        print(f"inshimtu2: cannot put {claim} back as {f} without risking a newer file "
+              f"({e}); it is left under that name", file=sys.stderr, flush=True)
+        return True                          # not ours to remove: it may be the only copy
+
+
+def _rename_noreplace(src, dst):
+    """rename(2) that fails with FileExistsError instead of replacing ``dst``
+    (Linux renameat2 RENAME_NOREPLACE); OSError where that is not available."""
+    import ctypes
+    import errno
+    libc = ctypes.CDLL(None, use_errno=True)
+    fn = getattr(libc, "renameat2", None)
+    if fn is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available")
+    AT_FDCWD, RENAME_NOREPLACE = -100, 1
+    if fn(AT_FDCWD, os.fsencode(src), AT_FDCWD, os.fsencode(dst), RENAME_NOREPLACE) != 0:
+        err = ctypes.get_errno()
+        raise (FileExistsError if err == errno.EEXIST else OSError)(err, os.strerror(err), dst)
+
+
+def _recover_claims(root, recursive=False):
+    """Files an earlier run claimed for deletion (``*.inshimtu-deleting-PID``)
+    and never finished with, because it was stopped: put back under their
+    name if it is free, else reported (a newer file has the name)."""
+    walk = os.walk(root) if recursive else [(root, [], os.listdir(root))]
+    for d, _dirs, names in walk:
+        for name in names:
+            m = CLAIM.fullmatch(name)
+            if not m or int(m.group(2)) == os.getpid():
+                continue
+            try:
+                os.kill(int(m.group(2)), 0)
+                continue                     # that run is still going
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                continue                     # someone else's live process
+            claim, f = os.path.join(d, name), os.path.join(d, m.group(1))
+            if _restore(claim, f):
+                print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
+                      file=sys.stderr, flush=True)
+            else:
+                print(f"inshimtu2: {claim} was left by a run that was stopped, and {f} has "
+                      "been written since: left for you to check", file=sys.stderr, flush=True)
 
 
 def _generation(item):
@@ -245,37 +307,60 @@ class _AnyOf:
 
 
 def _delete(item, root=None, keep=()):
-    """Delete a file and its pieces, and the piece directories left empty. Only
-    under ``root`` (the watched directory): a header may name files elsewhere.
-    Not a piece in ``keep`` (real paths another pending header names), and not a
-    file rewritten since it was handed out (``item.stats``): that newer
-    generation has not been visualized yet. Problems are reported, not raised:
-    under MPI only rank 0 deletes."""
+    """Delete a file and then its pieces, and the piece directories left empty.
+    Only under ``root`` (the watched directory): a header may name files
+    elsewhere. Not a file in ``keep`` (real paths another step needs), and not
+    a file rewritten since it was handed out (``item.stats``): that newer
+    generation has not been visualized yet. The header goes first, and the
+    pieces only once it is gone: a header the simulation replaced meanwhile
+    may name the same pieces, and a cleanup that is interrupted leaves pieces
+    no header names rather than a header without its pieces. Problems are
+    reported, not raised: under MPI only rank 0 deletes. Returns whether the
+    file itself is gone."""
+    if not _delete_one(item, item.path, root, keep):
+        return False
     dirs = set()
-    for f in item.pieces + [item.path]:
-        if root is not None and not _inside(f, root):
-            print(f"inshimtu2: not deleting {f}: outside {root}", file=sys.stderr, flush=True)
-            continue
-        if os.path.realpath(f) in keep:     # another selected or pending header needs it
-            continue
-        try:
-            if f in item.stats:
-                removed = _remove_if_unchanged(f, item.stats[f])
-            else:
-                os.remove(f)
-                removed = True
-            if removed:
-                dirs.add(os.path.dirname(f))
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            print(f"inshimtu2: cannot delete {f}: {e}", file=sys.stderr, flush=True)
+    for f in item.pieces:
+        if _delete_one(item, f, root, keep):
+            dirs.add(os.path.dirname(f))
     base = os.path.dirname(item.path)
     for d in sorted(dirs - {base}, key=len, reverse=True):
         try:
             os.rmdir(d)                      # only if empty
         except OSError:
             pass
+    return True
+
+
+def _delete_one(item, f, root, keep):
+    """Delete one file of a step; True if it is gone."""
+    if root is not None and not _inside(f, root):
+        print(f"inshimtu2: not deleting {f}: outside {root}", file=sys.stderr, flush=True)
+        return False
+    if os.path.realpath(f) in keep:          # another step needs it
+        return False
+    try:
+        if f in item.stats:
+            return _remove_if_unchanged(f, item.stats[f])
+        os.remove(f)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError as e:
+        print(f"inshimtu2: cannot delete {f}: {e}", file=sys.stderr, flush=True)
+        return False
+
+
+class _NamedByOthers:
+    """Pieces a header there now names, other than the step's own header and
+    the headers this run has deleted: with --delete, a piece shared between
+    steps stays while any of them is left."""
+
+    def __init__(self, owners, gone, header):
+        self.owners, self.gone, self.header = owners, gone, header
+
+    def __contains__(self, path):
+        return any(h != self.header and h not in self.gone for h in self.owners.get(path, ()))
 
 
 def main(argv=None):
@@ -310,6 +395,9 @@ def _run(a, comm):
             os.makedirs(a.watch, exist_ok=True)
         watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
                           existing=a.existing, recursive=a.recursive)
+        # after the watcher's snapshot: a file put back is processed again
+        # (it may be a generation the stopped run never visualized)
+        _recover_claims(a.watch, a.recursive)
         ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
 
     driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
@@ -431,11 +519,16 @@ def _run(a, comm):
                                   file=sys.stderr, flush=True)
                         failed += len(left)          # not visualized: not a success
                         finished = True
+                # with --delete: which headers there name which pieces, and the
+                # ones this pass deleted (they no longer hold their pieces)
+                owners = watcher.piece_owners() if a.delete and (items or skip) else {}
+                deleted = set()
                 keep = _AnyOf(_Needed(items + held), watcher.waiting_pieces()) if a.delete and skip else set()
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
-                    if a.delete:
-                        _delete(it, a.watch, keep)
+                    if a.delete and _delete(it, a.watch,
+                                            _AnyOf(keep, _NamedByOthers(owners, deleted, it.path))):
+                        deleted.add(it.path)
                 skipped += len(skip)
             late = rank == 0 and drain_until is not None and now >= drain_until
             items, finished, late = bcast((items, finished, late))
@@ -538,7 +631,9 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        _delete(it, a.watch, _AnyOf(needed, watcher.waiting_pieces()))
+                        if _delete(it, a.watch, _AnyOf(needed, watcher.waiting_pieces(),
+                                                       _NamedByOthers(owners, deleted, it.path))):
+                            deleted.add(it.path)
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
@@ -568,8 +663,9 @@ def _run(a, comm):
     except KeyboardInterrupt:
         reason = "interrupted"
         failed += 1
-    except Exception:
+    except Exception as e:
         crashed = True
+        reason = f"fatal error: {type(e).__name__}: {e}"
         raise
     finally:
         for sig, handler in previous.items():
@@ -579,16 +675,20 @@ def _run(a, comm):
                 signal.set_wakeup_fd(wake[2])
             os.close(wake[0])
             os.close(wake[1])
+        finalized = False
         try:
             if not (crashed and size > 1):
                 # with several ranks, Catalyst's finalize may wait for ranks that
                 # are stuck in a collective: main() aborts them all instead
                 driver.finalize()
+                finalized = True
         finally:
-            # also when finalize fails: the counts still describe the run
+            # also when finalize fails: the counts still describe the run, and
+            # "complete" says whether they are the whole of it
             wall = time.time() - t_start
             perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
-                         ended_because=reason, ranks=size)
+                         ended_because=reason, ranks=size,
+                         complete=not crashed and finalized, finalized=finalized)
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
     failed = bcast(failed)          # rank 0 also counts files never handed out
     return 0 if failed == 0 else 1
