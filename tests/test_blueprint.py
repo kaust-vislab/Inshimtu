@@ -186,3 +186,33 @@ def test_unknown_cell_type_is_refused():
     ug.InsertNextCell(VTK_QUADRATIC_TETRA, 10, list(range(10)))
     with pytest.raises(UnsupportedData):
         describe(ug)
+
+
+def test_point_and_cell_arrays_with_the_same_name_both_survive():
+    from vtkmodules.vtkFiltersCore import vtkPointDataToCellData
+    img = wavelet()
+    p2c = vtkPointDataToCellData()
+    p2c.SetInputData(img)
+    p2c.Update()
+    both = img.NewInstance()
+    both.DeepCopy(img)
+    both.GetCellData().AddArray(p2c.GetOutput().GetCellData().GetArray("RTData"))
+    n, _ = describe(both)
+    assert n["fields/RTData/association"] == "vertex"
+    assert n["fields/RTData_cell/association"] == "element"
+
+
+def test_polygons_mixed_with_triangles_are_triangulated():
+    from vtkmodules.vtkCommonDataModel import vtkPolyData, vtkCellArray
+    from vtkmodules.vtkCommonCore import vtkPoints
+    pts = vtkPoints()
+    for p in [(0, 0, 0), (1, 0, 0), (2, 1, 0), (1, 2, 0), (0, 1, 0), (3, 0, 0)]:
+        pts.InsertNextPoint(p)
+    polys = vtkCellArray()
+    polys.InsertNextCell(5, [0, 1, 2, 3, 4])   # pentagon
+    polys.InsertNextCell(3, [1, 5, 2])         # triangle
+    pd = vtkPolyData()
+    pd.SetPoints(pts)
+    pd.SetPolys(polys)
+    n, _ = describe(pd)
+    assert n["topologies/mesh/elements/shape"] == "tri"

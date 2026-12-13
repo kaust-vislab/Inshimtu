@@ -238,3 +238,36 @@ def test_wrf_replay(tmp_path):
     r = records(rec)
     assert len(r) == n and [x["step"] for x in r] == sorted(x["step"] for x in r)
     assert r[0]["cell_arrays"] == ["QVAPOR"]
+
+
+def test_script_args_reach_the_script(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    copy_step(w, 10)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--channel", "mesh2", "--script-arg", "channel=mesh2")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [x["step"] for x in records(rec)] == [10]   # record.py found channel mesh2
+
+
+def test_unsupported_cells_fail_that_file_only(tmp_path):
+    from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid, VTK_QUADRATIC_TETRA
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkIOXML import vtkXMLUnstructuredGridWriter
+    w = tmp_path / "in"
+    w.mkdir()
+    ug = vtkUnstructuredGrid()
+    pts = vtkPoints()
+    for i in range(10):
+        pts.InsertNextPoint(i, i % 2, i % 3)
+    ug.SetPoints(pts)
+    ug.InsertNextCell(VTK_QUADRATIC_TETRA, 10, list(range(10)))
+    wr = vtkXMLUnstructuredGridWriter()
+    wr.SetInputData(ug)
+    wr.SetFileName(str(w / "grayScott_step-000005.vtu"))
+    wr.Write()
+    copy_step(w, 10)
+    p, rec = run(tmp_path, "--watch", str(w),
+                 "--pattern", r"grayScott_step-(\d+)\.(pvti|vtu)", "--replay")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert [x["step"] for x in records(rec)] == [10]

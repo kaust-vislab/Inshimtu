@@ -180,17 +180,24 @@ def _explicit_coords(ds, mesh):
 
 
 def _polydata_to_unstructured(pd):
-    if pd.GetNumberOfStrips() > 0:
-        from vtkmodules.vtkFiltersCore import vtkTriangleFilter
+    """Poly data as an unstructured grid. Strips, and polygons mixed with other
+    shapes (which Blueprint's mixed topology cannot hold), are triangulated."""
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkTriangleFilter
+
+    def append(src):
+        af = vtkAppendFilter()
+        af.SetInputData(src)
+        af.Update()
+        return af.GetOutput()
+
+    ug = append(pd)
+    types = set(np.unique(vtk_to_numpy(_cell_types(ug)))) if ug.GetNumberOfCells() else set()
+    if 6 in types or (7 in types and len(types) > 1):   # VTK_TRIANGLE_STRIP, VTK_POLYGON
         tf = vtkTriangleFilter()
         tf.SetInputData(pd)
         tf.Update()
-        pd = tf.GetOutput()
-    from vtkmodules.vtkFiltersCore import vtkAppendFilter
-    af = vtkAppendFilter()
-    af.SetInputData(pd)
-    af.Update()
-    return af.GetOutput()
+        ug = append(tf.GetOutput())
+    return ug
 
 
 def _cell_types(ug):
@@ -250,7 +257,10 @@ def _fields(ds, mesh):
             if arr is None or not arr.GetName():
                 continue
             values = vtk_to_numpy(arr)
-            f = mesh[f"fields/{arr.GetName()}"]
+            name = arr.GetName()
+            if mesh.has_path(f"fields/{name}"):
+                name += "_cell"          # a point array has this name already
+            f = mesh[f"fields/{name}"]
             f["association"] = assoc
             f["topology"] = "mesh"
             f["volume_dependent"] = "false"

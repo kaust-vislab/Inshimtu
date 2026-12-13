@@ -7,11 +7,13 @@ the simulation had been instrumented. Run it beside the simulation under pvpytho
 """
 import argparse
 import os
+import re
+import shutil
 import sys
 import time
 
 from . import __version__
-from .catalyst_driver import Driver, data_time
+from .catalyst_driver import Driver, ExecuteError, data_time
 from .ending import Ending
 from .perf import PerfLog
 from .reader import read
@@ -83,6 +85,12 @@ def parse_args(argv=None):
             p.error("--policy every:N needs N >= 1")
     elif a.policy not in ("all", "latest"):
         p.error("--policy is all, latest or every:N")
+    try:
+        re.compile(a.pattern)
+    except re.error as e:
+        p.error(f"--pattern: {e}")
+    if a.slurm_job and not shutil.which("squeue"):
+        p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid or a.slurm_job or a.idle):
         p.error("say when to stop: --done, --pid, --slurm-job, --idle or --replay")
     return a
@@ -175,90 +183,105 @@ def main(argv=None):
     reason = None
     drain_until = None
 
-    while True:
-        items, skip, finished = [], [], False
-        if rank == 0:
-            if reason is None:
-                reason = "replay finished" if a.replay else ending.check(last_arrival)
+    try:
+        while True:
+            items, skip, finished = [], [], False
+            if rank == 0:
+                if reason is None:
+                    reason = "replay finished" if a.replay else ending.check(last_arrival)
+                    if reason:
+                        drain_until = time.time() + a.drain_timeout
+                        say(f"stopping: {reason}; finishing pending files")
+                ready = watcher.scan(force=a.replay)
+                if ready:
+                    last_arrival = time.time()
+                items, skip = policy.select(ready)
                 if reason:
-                    drain_until = time.time() + a.drain_timeout
-                    say(f"stopping: {reason}; finishing pending files")
-            ready = watcher.scan(force=a.replay)
-            if ready:
-                last_arrival = time.time()
-            items, skip = policy.select(ready)
-            if reason:
-                left = watcher.waiting()
-                if not left:
-                    finished = True
-                elif time.time() >= drain_until:
-                    for p in left:
-                        say(f"gave up waiting for {os.path.basename(p)}")
-                    skipped += len(left)
-                    finished = True
-            for it in skip:
-                say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
-            skipped += len(skip)
-        items, finished = bcast((items, finished))
+                    left = watcher.waiting()
+                    if not left:
+                        finished = True
+                    elif time.time() >= drain_until:
+                        for p in left:
+                            say(f"gave up waiting for {os.path.basename(p)}")
+                        skipped += len(left)
+                        finished = True
+                for it in skip:
+                    say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
+                skipped += len(skip)
+            items, finished = bcast((items, finished))
 
-        for it in items:
-            t0 = time.time()
-            ok, data = True, None
-            try:
-                data = read(it.path, rank=rank, size=size)
-            except Exception as e:  # a bad file must not stop the run
-                ok = False
-                print(f"inshimtu2: rank {rank}: cannot read {it.path}: {e}", file=sys.stderr,
-                      flush=True)
-            composite = data is not None and data.IsA("vtkCompositeDataSet")
-            got = data is not None
-            if comm:
-                ok = comm.allreduce(ok, op=_mpi_op("LAND"))
-                composite = comm.allreduce(composite, op=_mpi_op("LOR"))
-                got = comm.allreduce(got, op=_mpi_op("LOR"))
-            if ok and not got:
-                # VTK readers report many bad files only on stderr, with an empty result
-                ok = False
-                if rank == 0:
-                    print(f"inshimtu2: no data read from {it.path}", file=sys.stderr, flush=True)
-            if not ok:
-                failed += 1
-                continue
-            t1 = time.time()
-            t = it.time
-            if t is None and a.dt is not None:
-                t = it.step * a.dt
-            if t is None and rank == 0 and data is not None:
-                t = data_time(data)
-            if t is None:
-                t = float(it.step)
-            t = bcast(t)                         # rank 0 may have read it from the data
-            wrap, execute = driver.execute(it.step, t, data, composite=composite)
-            t2 = time.time()
-            del data
-            t3 = t2
-            if a.delete:
+            for it in items:
+                t0 = time.time()
+                ok, data = True, None
+                try:
+                    data = read(it.path, rank=rank, size=size)
+                except Exception as e:  # a bad file must not stop the run
+                    ok = False
+                    print(f"inshimtu2: rank {rank}: cannot read {it.path}: {e}", file=sys.stderr,
+                          flush=True)
+                composite = data is not None and data.IsA("vtkCompositeDataSet")
+                got = data is not None
                 if comm:
-                    comm.Barrier()
-                if rank == 0:
-                    _delete(it)
-                t3 = time.time()
-            processed += 1
-            perf.step(step=it.step, time=t, file=os.path.basename(it.path),
-                      wait_ready=it.ready_at - it.first_seen, read=t1 - t0,
-                      wrap=wrap, execute=execute, delete=t3 - t2, lag=t3 - it.first_seen)
-            say(f"step {it.step} <- {os.path.basename(it.path)} "
-                f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
+                    ok = comm.allreduce(ok, op=_mpi_op("LAND"))
+                    composite = comm.allreduce(composite, op=_mpi_op("LOR"))
+                    got = comm.allreduce(got, op=_mpi_op("LOR"))
+                if ok and not got:
+                    # VTK readers report many bad files only on stderr, with an empty result
+                    ok = False
+                    if rank == 0:
+                        print(f"inshimtu2: no data read from {it.path}", file=sys.stderr, flush=True)
+                if not ok:
+                    failed += 1
+                    continue
+                t1 = time.time()
+                t = it.time
+                if t is None and a.dt is not None:
+                    t = it.step * a.dt
+                if t is None:
+                    t = data_time(data) if data is not None else None
+                    if comm:                         # the first rank holding a time wins
+                        t = next((x for x in comm.allgather(t) if x is not None), None)
+                if t is None:
+                    t = float(it.step)
+                try:
+                    wrap, execute = driver.execute(
+                        it.step, t, data, composite=composite,
+                        agree=(lambda ok: comm.allreduce(ok, op=_mpi_op("LAND"))) if comm else None)
+                except ExecuteError as e:
+                    failed += 1
+                    if rank == 0:
+                        print(f"inshimtu2: step {it.step} ({it.path}): {e}", file=sys.stderr, flush=True)
+                    continue
+                t2 = time.time()
+                del data
+                t3 = t2
+                if a.delete:
+                    if comm:
+                        comm.Barrier()
+                    if rank == 0:
+                        _delete(it)
+                    t3 = time.time()
+                processed += 1
+                rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
+                           wrap=wrap, execute=execute, delete=t3 - t2)
+                if rank == 0:   # first_seen is rank 0's clock: lag means nothing on other nodes
+                    rec.update(wait_ready=it.ready_at - it.first_seen, lag=t3 - it.first_seen)
+                perf.step(**rec)
+                say(f"step {it.step} <- {os.path.basename(it.path)} "
+                    f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
 
-        if finished:
-            break
-        if not items:
-            time.sleep(a.poll)
-
-    driver.finalize()
-    wall = time.time() - t_start
-    perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
-                 ended_because=reason, ranks=size)
+            if finished:
+                break
+            if not items:
+                time.sleep(a.poll)
+    except KeyboardInterrupt:
+        reason = "interrupted"
+        failed += 1
+    finally:
+        driver.finalize()
+        wall = time.time() - t_start
+        perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
+                     ended_because=reason, ranks=size)
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
     return 0 if failed == 0 else 1
 

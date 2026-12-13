@@ -161,3 +161,15 @@ def test_rewritten_file_is_processed_again(tmp_path):
     write(p, XML + " ", mtime=clock.t + 10)      # the simulation overwrote it
     w.scan()
     assert [i.step for i in w.scan()] == [1]     # a new arrival, a new step
+
+
+def test_marker_from_the_previous_write_does_not_count(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"m\.raw", marker="{path}.done", clock=clock)
+    write(tmp_path / "m.raw", "1", mtime=100)
+    write(tmp_path / "m.raw.done", "", mtime=101)
+    assert [i.step for i in w.scan()] == [0]
+    write(tmp_path / "m.raw", "22", mtime=200)   # rewritten; old marker still there
+    assert w.scan() == []
+    write(tmp_path / "m.raw.done", "", mtime=201)
+    assert [i.step for i in w.scan()] == [1]

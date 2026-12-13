@@ -42,3 +42,8 @@ def test_replay_implies_existing():
 def test_bad_policy(bad):
     with pytest.raises(SystemExit):
         parse_args(BASE + ["--done", "d", "--policy", bad])
+
+
+def test_bad_pattern_is_refused_up_front():
+    with pytest.raises(SystemExit):
+        parse_args(["--watch", "w", "--pattern", "(", "--script", "s.py", "--done", "d"])

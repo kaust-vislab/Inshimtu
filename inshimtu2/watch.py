@@ -143,7 +143,14 @@ class Watcher:
                 if f.endswith(XML_SUFFIXES) and not xml_complete(f):
                     return False, pieces
             if self.marker:
-                return os.path.exists(self._marker_path(path, step)), pieces
+                # the marker must be newer than the file: a file rewritten under
+                # the same name still has the previous step's marker beside it
+                mk = self._marker_path(path, step)
+                try:
+                    newer = os.stat(mk).st_mtime_ns >= max(os.stat(f).st_mtime_ns for f in files)
+                except OSError:
+                    newer = False
+                return newer, pieces
             sig = self._signature(files)
         except (OSError, ValueError):
             return False, []

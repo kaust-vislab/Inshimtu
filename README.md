@@ -87,6 +87,7 @@ every step) is processed again each time it changes.
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher reports several ranks |
+| `--ready-file F` | create `F` once watching has started; a batch script can wait for it before starting the simulation |
 | `--perf-dir D` | write timings (below) |
 
 The time given to Catalyst comes, in order, from the `time` group, `--dt`, a
@@ -127,7 +128,7 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 * `summary.json`: files processed, skipped and failed, wall time, why it stopped;
 * `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds:
   `wait_ready` (first seen until complete), `read`, `wrap` (describing the data),
-  `execute` (Catalyst), `delete`, and `lag` (first seen until done).
+  `execute` (Catalyst), `delete`, and on rank 0 `lag` (first seen until done).
 
 ## Tests
 
@@ -144,7 +145,10 @@ The end-to-end tests run Catalyst on the bundled Gray-Scott and WRF files
 
 * Files are found by scanning the directory, so very large directories make each scan slower.
 * Multiblock data on several ranks: a rank with no blocks passes none.
-* Cell shapes beyond the linear ones (quadratic, polyhedra) are refused with a message.
+* Cell shapes beyond the linear ones (quadratic, polyhedra) are not supported: such a
+  file is reported as failed and the run goes on. Polygons mixed with other shapes are
+  triangulated.
+* A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
 
 ## License
 
