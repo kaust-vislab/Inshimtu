@@ -37,7 +37,7 @@ class Item:
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
     pieces: list = field(default_factory=list)
-    stats: dict = field(default_factory=dict)   # path -> (inode, size, mtime) when handed out
+    stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
 
 def piece_files(path, partial=False):
@@ -76,17 +76,18 @@ def _number(text):
 
 
 def _stat(path):
+    """Which generation of a file this is: (device, inode, size, mtime). The
+    inode tells an atomic replacement that kept the size and the time."""
     st = os.stat(path)
-    return st.st_size, st.st_mtime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+file_generation = _stat
 
 
 def stats(files):
-    """(inode, size, mtime) of each file: which generation of it this is."""
-    out = {}
-    for f in files:
-        st = os.stat(f)
-        out[f] = (st.st_ino, st.st_size, st.st_mtime_ns)
-    return out
+    """The generation (``_stat``) of each file."""
+    return {f: _stat(f) for f in files}
 
 
 def _generation(path):
@@ -199,11 +200,7 @@ class Watcher:
 
     # -- readiness ---------------------------------------------------------
     def _signature(self, files):
-        sig = []
-        for f in files:
-            st = os.stat(f)
-            sig.append((st.st_size, st.st_mtime_ns))
-        return tuple(sig)
+        return tuple(_stat(f) for f in files)
 
     def _marker_path(self, path, step):
         stem = os.path.splitext(os.path.basename(path))[0]
@@ -260,10 +257,17 @@ class Watcher:
             if not ok:
                 continue
             try:
-                self.done[path] = _generation(path)
                 handed = stats([path] + pieces)
             except OSError:
+                continue                     # gone since the check: still pending
+            checked = self._last.get(path)
+            if checked is not None and tuple(handed[f] for f in [path] + pieces) != checked:
+                # rewritten between the readiness check and now: not the
+                # generation that passed it; look again next scan
+                self._last.pop(path, None)
                 continue
+            # done only now that the hand-off succeeded, and from the same stats
+            self.done[path] = (handed[path], pieces, tuple(handed[f] for f in pieces))
             self._last.pop(path, None)
             self._changed_at.pop(path, None)
             if path in self._marker_seen:
@@ -306,6 +310,10 @@ class Watcher:
     def waiting(self):
         """Paths that match but are not ready yet."""
         return [p for p, _m in self._matches()]
+
+    def waiting_steps(self):
+        """The steps of the files that match but are not ready yet."""
+        return [self._step(m, p) for p, m in self._matches()]
 
     def waiting_pieces(self):
         """The pieces that headers not yet ready name: not to be deleted."""

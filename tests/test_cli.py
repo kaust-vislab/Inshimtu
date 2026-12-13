@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from inshimtu2.cli import Policy, parse_args
@@ -344,6 +346,55 @@ def test_delete_leaves_a_newer_generation(tmp_path):
     assert not f.exists()
 
 
+def test_delete_leaves_a_file_replaced_while_it_is_being_deleted(tmp_path, monkeypatch):
+    """The simulation replaces the file right after Inshimtu checked it: the
+    replacement must survive."""
+    from inshimtu2.watch import file_generation, stats
+    f = tmp_path / "last.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+
+    def check_then_replace(path):
+        gen = file_generation(path)
+        tmp = tmp_path / "new"
+        tmp.write_text("BB")
+        os.replace(tmp, f)                              # the producer, between check and remove
+        return gen
+    monkeypatch.setattr(cli, "file_generation", check_then_replace)
+    cli._delete(it, str(tmp_path))
+    assert f.read_text() == "BB"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["last.vti"]    # no claim left over
+
+
+def test_delete_puts_back_a_newer_generation_it_claimed(tmp_path):
+    from inshimtu2.watch import stats
+    f = tmp_path / "last.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+    f.write_text("BB")                                  # rewritten in place
+    ino = os.stat(f).st_ino
+    cli._delete(it, str(tmp_path))
+    assert f.read_text() == "BB" and os.stat(f).st_ino == ino
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["last.vti"]
+
+
+def test_delete_never_replaces_an_even_newer_file(tmp_path, monkeypatch):
+    from inshimtu2.watch import file_generation, stats
+    f = tmp_path / "last.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+    f.write_text("BB")                                  # newer than handed out
+
+    def check_then_write(path):
+        gen = file_generation(path)
+        f.write_text("CCC")                             # newer still, after the claim
+        return gen
+    monkeypatch.setattr(cli, "file_generation", check_then_write)
+    cli._delete(it, str(tmp_path))
+    assert f.read_text() == "CCC"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["last.vti"]
+
+
 def test_delete_keeps_pieces_another_header_needs(tmp_path):
     shared, own = tmp_path / "shared.vtu", tmp_path / "own.vtu"
     for p in (shared, own):
@@ -352,3 +403,127 @@ def test_delete_keeps_pieces_another_header_needs(tmp_path):
     (tmp_path / "a.vtm").write_text("x")
     cli._delete(it, str(tmp_path), keep={os.path.realpath(shared)})
     assert shared.exists() and not own.exists() and not (tmp_path / "a.vtm").exists()
+
+
+@pytest.mark.parametrize("opt", ["--settle", "--idle", "--drain-timeout", "--poll"])
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_timers_must_be_finite(opt, value):
+    with pytest.raises(SystemExit):
+        parse_args(["--watch", "w", "--pattern", "x", "--script", __file__, "--replay", opt, value])
+
+
+def test_delete_keeps_a_skipped_file_another_header_names(tmp_path):
+    """Step 1's piece matches the pattern and is skipped; step 2's header,
+    which is kept, names it."""
+    piece = tmp_path / "s_1.vti"
+    piece.write_text("x")
+    it = Item(path=str(piece), step=1)
+    cli._delete(it, str(tmp_path), keep={os.path.realpath(piece)})
+    assert piece.exists()
+
+
+class _FakeData:
+    def IsA(self, name):
+        return False
+
+    def GetFieldData(self):
+        return None
+
+
+def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None):
+    """Run cli.main in-process. ``scans`` is a list of (ready steps, waiting
+    steps) per scan, or a callable returning that; the last entry repeats."""
+    import os
+    from inshimtu2.watch import Item
+    executed = []
+
+    class FakeDriver:
+        implementation_path = None
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def execute(self, step, t, data, **kw):
+            executed.append(step)
+            return 0.0, 0.0
+
+        def release(self):
+            pass
+
+        def finalize(self):
+            pass
+
+    class FakeWatcher:
+        def __init__(self, *a, **kw):
+            self.n = 0
+            self.last_discovery = None
+            self._waiting = []
+
+        def _path(self, s):
+            return os.path.join(str(tmp_path), f"s_{s}.vti")
+
+        def scan(self, force=False):
+            entry = scans[min(self.n, len(scans) - 1)]
+            self.n += 1
+            ready, waiting = entry() if callable(entry) else entry
+            self._waiting = list(waiting)
+            if ready or waiting:
+                self.last_discovery = time.time()
+            return [Item(path=self._path(s), step=s, time=float(s)) for s in ready]
+
+        def waiting(self):
+            return [self._path(s) for s in self._waiting]
+
+        def waiting_steps(self):
+            return list(self._waiting)
+
+        def waiting_pieces(self):
+            return set()
+
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "Driver", FakeDriver)
+    monkeypatch.setattr(cli, "Watcher", FakeWatcher)
+    monkeypatch.setattr(cli, "read", lambda path, rank=0, size=1: _FakeData())
+    if ending is not None:
+        monkeypatch.setattr(cli, "Ending", ending)
+    rc = cli.main(["--watch", str(tmp_path), "--pattern", "x", "--script", __file__,
+                   "--poll", "0.01", "--quiet"] + list(args))
+    return rc, executed
+
+
+def test_replay_keeps_step_order_while_an_earlier_step_completes(tmp_path, monkeypatch):
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([2], [1]), ([1], [])], "--replay")
+    assert executed == [1, 2] and rc == 0
+
+
+def test_replay_runs_later_steps_once_the_drain_gives_up(tmp_path, monkeypatch):
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([2], [1]), ([], [1])], "--replay",
+                                 "--drain-timeout", "0.3")
+    assert executed == [2] and rc == 1                     # step 1 failed: never complete
+
+
+def test_signal_during_discovery_stops_before_the_first_step(tmp_path, monkeypatch):
+    import os
+    import signal
+
+    def scan_then_signal():
+        os.kill(os.getpid(), signal.SIGTERM)               # arrives while scanning
+        return [1, 2], []
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [scan_then_signal], "--replay")
+    assert executed == [] and rc == 1
+
+
+def test_idle_is_judged_after_the_scan_that_found_a_file(tmp_path, monkeypatch):
+    """A file found in the scan that crosses the idle deadline postpones it."""
+    calls = []
+
+    class FakeEnding:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival=None):
+            calls.append(last_arrival)
+            return "idle" if last_arrival is None or len(calls) > 2 else None
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([2], []), ([], [])],
+                                 "--idle", "1", ending=FakeEnding)
+    assert executed == [1, 2] and rc == 0

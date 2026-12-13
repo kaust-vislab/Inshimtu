@@ -261,7 +261,9 @@ def _polydata_to_unstructured(pd):
 
     ug = append(pd)
     types = set(np.unique(vtk_to_numpy(_cell_types(ug)))) if ug.GetNumberOfCells() else set()
-    if 6 in types or (7 in types and len(types) > 1):   # VTK_TRIANGLE_STRIP, VTK_POLYGON
+    # VTK_POLY_VERTEX (2), VTK_POLY_LINE (4), VTK_TRIANGLE_STRIP (6), and VTK_POLYGON
+    # (7) mixed with other shapes: split into vertices, lines and triangles
+    if types & {2, 4, 6} or (7 in types and len(types) > 1):
         tf = vtkTriangleFilter()
         tf.SetInputData(pd)
         tf.Update()

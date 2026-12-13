@@ -42,6 +42,17 @@ class PerfLog:
         }
         record.update(fields)
         _write_json(os.path.join(self.dir, "metadata.json"), record)
+        ranks = fields.get("ranks")
+        if ranks is not None:
+            # an earlier run on more ranks left logs this run will not overwrite
+            steps = os.path.join(self.dir, "steps")
+            for name in os.listdir(steps):
+                if name.startswith("rank_") and name.endswith(".jsonl"):
+                    try:
+                        if int(name[5:-6]) >= ranks:
+                            os.remove(os.path.join(steps, name))
+                    except (ValueError, OSError):
+                        pass
 
     def step(self, **fields):
         if self._steps:

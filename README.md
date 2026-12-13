@@ -20,6 +20,8 @@ earlier papers, is on the [`legacy`](../../tree/legacy) branch (tag `v1-legacy`)
 * **Catalyst 2 with its Python bindings**: build [Catalyst](https://gitlab.kitware.com/paraview/catalyst)
   with `-DCATALYST_WRAP_PYTHON=ON` (and `-DCATALYST_USE_MPI=ON` for parallel runs)
   against the same Python as ParaView, and put its `site-packages` on `PYTHONPATH`.
+* For several ranks, **mpi4py** in ParaView's Python, built against the same MPI as
+  ParaView (Kitware's binaries and most site modules include it).
 * Nothing to compile for Inshimtu itself.
 
 ```
@@ -39,10 +41,15 @@ first and wait until it is watching (files already there count as old), then run
 the simulation; touch `done.flag` when the simulation ends:
 
 ```
+rm -f ready.flag done.flag             # a previous run's flags would mislead
 pvpython run_inshimtu2.py --watch out --pattern 'grayScott-(\d+)\.pvti' \
     --script catalyst-extract-jpg.py --catalyst-lib $PARAVIEW_INSTALL/lib/catalyst \
     --done done.flag --ready-file ready.flag &
-until [ -e ready.flag ]; do sleep 1; done
+pid=$!
+until [ -e ready.flag ]; do
+  kill -0 $pid 2>/dev/null || { echo "Inshimtu did not start"; exit 1; }
+  sleep 1
+done
 mpirun -np 4 ./gray-scott settings.json
 touch done.flag
 wait

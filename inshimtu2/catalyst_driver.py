@@ -89,21 +89,32 @@ class Driver:
         if not ok:
             raise ExecuteError(problem or "another rank could not describe its data")
         t1 = time.time()
+        # ParaView's arrays point into this memory without owning it, from the
+        # moment execute installs it (even if a script then fails), and a script
+        # may use it again (in catalyst_finalize, or from Catalyst Live, which
+        # runs inside execute): keep it until the next step is read (``release``)
+        self._held = (ex, keep, data)
+        error = None
         try:
             self.catalyst.execute(ex)
         except Exception as e:  # the bindings raise ValueError for a failed status
-            raise ExecuteError(f"catalyst_execute failed: {e}") from e
+            error = f"catalyst_execute failed: {e}"
+        if agree is not None:
+            # a script that failed on some ranks only: all ranks fail the step
+            # together, so none goes on to a collective the others skip
+            if not agree(error is None) and error is None:
+                error = "catalyst_execute failed on another rank"
+        if error:
+            raise ExecuteError(error)
         t2 = time.time()
-        # ParaView's arrays point into this memory without owning it, and a
-        # script may use the last step's data again (in catalyst_finalize, or
-        # from Catalyst Live): keep it until the next step is read (``release``)
-        self._held = (ex, keep, data)
         return t1 - t0, t2 - t1
 
     def release(self):
-        """Drop the last step's data, before the next step is read (so the two
-        are never in memory together). No Catalyst code runs until the next
-        ``execute``, which replaces what ParaView holds."""
+        """Drop the last step's data, before the next step is read, so that two
+        steps are never in memory together (Inshimtu shares the node with the
+        simulation). No Catalyst code runs until the next ``execute`` replaces
+        what ParaView holds, except a script's ``catalyst_finalize`` when the
+        last read failed: a script should not use the data there."""
         self._held = None
 
     def finalize(self):
