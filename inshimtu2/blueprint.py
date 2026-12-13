@@ -15,7 +15,12 @@ single data set it read; a rank with no data describes an empty mesh.
 import re
 
 import numpy as np
-from vtkmodules.util.numpy_support import vtk_to_numpy
+
+
+def vtk_to_numpy(array):
+    # VTK is imported on first use, so the command line works without it.
+    from vtkmodules.util.numpy_support import vtk_to_numpy as convert
+    return convert(array)
 
 # VTK cell type -> Blueprint shape name. The ids double as the shape_map values,
 # which is what ParaView's Conduit source expects for mixed topologies.

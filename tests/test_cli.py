@@ -47,3 +47,15 @@ def test_bad_policy(bad):
 def test_bad_pattern_is_refused_up_front():
     with pytest.raises(SystemExit):
         parse_args(["--watch", "w", "--pattern", "(", "--script", "s.py", "--done", "d"])
+
+
+def test_cli_imports_without_vtk():
+    """Option parsing must work where VTK is missing (plain Python, CI)."""
+    import subprocess
+    import sys
+
+    from conftest import ROOT
+    code = ("import sys; sys.modules['vtkmodules'] = None; "
+            "from inshimtu2.cli import parse_args; print('ok')")
+    p = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+    assert p.returncode == 0 and "ok" in p.stdout, p.stderr

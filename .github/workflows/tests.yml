@@ -82,9 +82,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq libgl1 libegl1 libglu1-mesa libxt6 libxrender1 libsm6 libice6
           cat_py=$(dirname "$(find ~/catalyst -name catalyst_conduit -type d | head -1)")
+          # ParaView's own Python has no pytest; it is pure Python, so add it alongside.
+          pip install --target "$HOME/pytest-site" pytest
           {
             echo "PARAVIEW_INSTALL=$HOME/paraview"
-            echo "PYTHONPATH=$cat_py"
+            echo "PYTHONPATH=$cat_py:$HOME/pytest-site"
             echo "LD_LIBRARY_PATH=$HOME/catalyst/lib:$HOME/catalyst/lib64"
             echo "INSHIMTU_CATALYST_LIB=$HOME/paraview/lib/catalyst"
             echo "INSHIMTU_MPIEXEC=$HOME/paraview/bin/mpiexec"
