@@ -34,7 +34,6 @@
 #include <algorithm>
 
 #include <unistd.h>
-#include <assert.h>
 #include <errno.h>
 #include <sys/types.h>
 
@@ -88,32 +87,51 @@ vtkSmartPointer<vtkImageData> RawNetCDFDataFileInporter::processRawNetCDFDataFil
             << "' on inport node " << getSection().getIndex()
             << " from NetCDF Datafile:'" << filepath << "' with netcdf library";
 
-  int ncid, varid; // netCDF ID for the file and data variable.
-  int ndims;
-  int dimids[NC_MAX_VAR_DIMS]; // netCDF ID for dimensions.
+  const auto check = [](int status)
+  {
+    if (status == NC_NOERR)
+      return true;
+    BOOST_LOG_TRIVIAL(warning) << "NetCDF error: " << nc_strerror(status);
+    return false;
+  };
+
+  int ncid;
+  if (!check(nc_open(filepath.c_str(), NC_NOWRITE, &ncid)))
+    return nullptr;
+
+  struct CloseFile
+  {
+    int id;
+    ~CloseFile() { nc_close(id); }
+  } closeFile{ncid};
+
+  int varid, ndims;
   nc_type vartype;
+  if (!check(nc_inq_varid(ncid, varname.c_str(), &varid))
+      || !check(nc_inq_varndims(ncid, varid, &ndims))
+      || !check(nc_inq_vartype(ncid, varid, &vartype)))
+    return nullptr;
+
+  // nc_inq_vardimid writes one ID per dimension. Check the rank before calling it.
+  if (ndims != 4 || vartype != NC_FLOAT)
+  {
+    BOOST_LOG_TRIVIAL(warning) << "Expected a rank-4 float NetCDF variable";
+    return nullptr;
+  }
+
+  int dimids[4];
   size_t lenX, lenY, lenZ, lenT;
-  int retval; // Error handling
-
-  // Open the file. NC_NOWRITE tells netCDF we want read-only access to the file.
-  retval = nc_open(filepath.c_str(), NC_NOWRITE, &ncid); assert(retval == NC_NOERR);
-
-  // Get the varid of the data variable, based on its name.
-  retval = nc_inq_varid(ncid, varname.c_str(), &varid); assert(retval == NC_NOERR);
-
-  retval = nc_inq_varndims(ncid, varid, &ndims); assert(retval == NC_NOERR);
-  retval = nc_inq_vardimid(ncid, varid, dimids); assert(retval == NC_NOERR);
-  retval = nc_inq_vartype(ncid, varid, &vartype); assert(retval == NC_NOERR);
-
-  // TODO: Generalize dimension and time support
-  
-  assert(vartype == NC_FLOAT);
-  assert(ndims == 4);
-
-  retval = nc_inq_dimlen(ncid, dimids[ndims-1], &lenX); assert(retval == NC_NOERR);
-  retval = nc_inq_dimlen(ncid, dimids[ndims-2], &lenY); assert(retval == NC_NOERR);
-  retval = nc_inq_dimlen(ncid, dimids[ndims-3], &lenZ); assert(retval == NC_NOERR);
-  retval = nc_inq_dimlen(ncid, dimids[ndims-4], &lenT); assert(retval == NC_NOERR); assert(lenT == 1);
+  if (!check(nc_inq_vardimid(ncid, varid, dimids))
+      || !check(nc_inq_dimlen(ncid, dimids[3], &lenX))
+      || !check(nc_inq_dimlen(ncid, dimids[2], &lenY))
+      || !check(nc_inq_dimlen(ncid, dimids[1], &lenZ))
+      || !check(nc_inq_dimlen(ncid, dimids[0], &lenT)))
+    return nullptr;
+  if (lenT != 1)
+  {
+    BOOST_LOG_TRIVIAL(warning) << "Expected one time step in the NetCDF variable";
+    return nullptr;
+  }
 
   int global_size[3] = {static_cast<int>(lenX), static_cast<int>(lenY), static_cast<int>(lenZ)};
   int global_extent[6] = { 0, global_size[0]-1
@@ -153,13 +171,9 @@ vtkSmartPointer<vtkImageData> RawNetCDFDataFileInporter::processRawNetCDFDataFil
                            };
 
   // Read the data.
-  retval = nc_get_vars_float( ncid, varid, vstart, vcount, nullptr
-                            , static_cast<float*>(data->GetScalarPointer()));
-  assert(retval == NC_NOERR);
-
-  // Close the file, freeing all resources.
-  retval = nc_close(ncid);
-  assert(retval == NC_NOERR);
+  if (!check(nc_get_vars_float(ncid, varid, vstart, vcount, nullptr,
+                              static_cast<float*>(data->GetScalarPointer()))))
+    return nullptr;
 
   return data;
 }
