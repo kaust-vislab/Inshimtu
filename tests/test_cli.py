@@ -552,3 +552,136 @@ def test_replay_held_steps_keep_their_pieces(tmp_path, monkeypatch):
                                  "--replay", "--delete", read=read)
     assert executed == [1, 2, 3] and rc == 0
     assert not shared.exists()                           # deleted after the last step
+
+
+
+def test_delete_keeps_a_file_that_is_a_step_of_its_own(tmp_path, monkeypatch):
+    """Step 1 names step 2's file as a piece; step 2 runs after it in the same
+    batch: deleting step 1 must not take step 2's file."""
+    import os
+    from inshimtu2 import watch
+    real_item = watch.Item
+
+    def item(**kw):
+        if kw["step"] == 1:
+            kw["pieces"] = [os.path.join(str(tmp_path), "s_2.vti")]
+        return real_item(**kw)
+    monkeypatch.setattr(watch, "Item", item)
+    for s in (1, 2):
+        (tmp_path / f"s_{s}.vti").write_text("x")
+
+    def read(path, rank=0, size=1):
+        if not os.path.exists(path):
+            raise OSError("gone")
+        return _FakeData()
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], [])], "--replay", "--delete",
+                                 read=read)
+    assert executed == [1, 2] and rc == 0
+
+
+@pytest.mark.parametrize("drain", range(1, 12))
+def test_a_held_replay_step_is_never_lost_at_the_drain_deadline(tmp_path, monkeypatch, drain):
+    """Step 3 waits behind step 2, which never completes. Whatever pass the
+    drain deadline falls in, step 3 runs (or is counted)."""
+    import types
+    clock = {"t": 1000.0}
+
+    def tick():
+        clock["t"] += 1.0                                 # every reading of the clock moves it
+        return clock["t"]
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(time=tick, sleep=lambda s: None,
+                                                           monotonic=tick))
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 3], [2]), ([], [2])], "--replay",
+                                 "--drain-timeout", str(drain))
+    assert executed == [1, 3] and rc == 1                 # step 2 failed: never complete
+
+
+def test_a_file_rewritten_after_hand_out_is_not_read_as_that_step(tmp_path, monkeypatch):
+    import os
+    from inshimtu2 import watch
+    real_item = watch.Item
+
+    def item(**kw):
+        it = real_item(**kw)
+        it.stats = watch.stats([it.path])
+        os.replace(_new_file(tmp_path), it.path)           # the producer, before the read
+        return it
+    monkeypatch.setattr(watch, "Item", item)
+    (tmp_path / "s_1.vti").write_text("old")
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [])], "--replay")
+    assert executed == [] and rc == 0                     # not run, not failed: found again
+
+
+def test_a_file_rewritten_during_its_read_is_not_used(tmp_path, monkeypatch):
+    import os
+    from inshimtu2 import watch
+    real_item = watch.Item
+
+    def item(**kw):
+        it = real_item(**kw)
+        it.stats = watch.stats([it.path])
+        return it
+    monkeypatch.setattr(watch, "Item", item)
+    (tmp_path / "s_1.vti").write_text("old")
+
+    def read(path, rank=0, size=1):
+        os.replace(_new_file(tmp_path), path)             # the producer, during the read
+        return _FakeData()
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [])], "--replay", read=read)
+    assert executed == [] and rc == 0
+
+
+def _new_file(tmp_path):
+    p = tmp_path / "new"
+    p.write_text("a new generation")
+    return p
+
+
+def test_a_signal_wakes_the_wait_between_scans(tmp_path, monkeypatch):
+    import os
+    import signal
+    import threading
+
+    class Never:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival=None):
+            return None
+    threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    t0 = time.time()
+    _scripted_run(tmp_path, monkeypatch, [([], [])], "--done", str(tmp_path / "never"),
+                  "--poll", "30", ending=Never)
+    assert time.time() - t0 < 10
+
+
+def test_the_wait_between_scans_ends_at_the_drain_deadline(tmp_path, monkeypatch):
+    class Now:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival=None):
+            return "done file"
+    t0 = time.time()
+    rc, _ = _scripted_run(tmp_path, monkeypatch, [([], [1])], "--done", str(tmp_path / "d"),
+                          "--poll", "30", "--drain-timeout", "0.3", ending=Now)
+    assert time.time() - t0 < 10 and rc == 1               # step 1 never complete
+
+
+def test_a_file_deleted_after_hand_out_counts_as_failed(tmp_path, monkeypatch):
+    import os
+    from inshimtu2 import watch
+    real_item = watch.Item
+
+    def item(**kw):
+        it = real_item(**kw)
+        it.stats = watch.stats([it.path])
+        os.remove(it.path)                                 # the producer cleans up
+        return it
+    monkeypatch.setattr(watch, "Item", item)
+    (tmp_path / "s_1.vti").write_text("x")
+
+    def read(path, rank=0, size=1):
+        raise OSError("gone")
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [])], "--replay", read=read)
+    assert executed == [] and rc == 1

@@ -128,6 +128,12 @@ def _merge(pds):
     return af.GetOutput()
 
 
+def _path_safe(name):
+    """A name that is one plain level of a Conduit path: "." and ".." would
+    mean this node and its parent there."""
+    return name if name.strip(".") else name.replace(".", "_")
+
+
 def layout(per_rank):
     """The blocks every rank will send, in order: ``[(key, mesh name)]``, from
     each rank's ``[(key, name)]``. Names come from the file, else ``block_N``,
@@ -141,6 +147,7 @@ def layout(per_rank):
     for key in sorted(names):
         name = names[key]
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", name) if name else "block_" + "_".join(map(str, key))
+        name = _path_safe(name)
         while name in used:
             name += "_"
         used.add(name)
@@ -365,7 +372,7 @@ def _fields(ds, mesh):
                 continue
             values = vtk_to_numpy(arr)
             # "/" separates levels in a Conduit path
-            name = arr.GetName().replace("/", "_")
+            name = _path_safe(arr.GetName().replace("/", "_"))
             if mesh.has_path(f"fields/{name}"):
                 name += "_cell"          # a point array has this name already
             while mesh.has_path(f"fields/{name}"):

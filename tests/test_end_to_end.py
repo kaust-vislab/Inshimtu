@@ -343,9 +343,10 @@ def test_multiblock_has_the_same_layout_on_every_rank(tmp_path, names, ranks):
     per_rank = [steps[0] for steps in block_records(rec, ranks)]
     for blocks in per_rank:
         assert [b[0] for b in blocks] == names
-    # every block is somewhere, and the points add up to what one rank would read
+    # every block is somewhere, read once: the points add up to the block's
+    # (write_multiblock: block i is a (4 + i) x 4 x 4 image)
     for i in range(len(names)):
-        assert sum(blocks[i][1] for blocks in per_rank) > 0
+        assert sum(blocks[i][1] for blocks in per_rank) == (4 + i) * 4 * 4
 
 
 def test_policy_skipped_files_are_deleted_too(tmp_path):

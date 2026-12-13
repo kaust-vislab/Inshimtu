@@ -562,3 +562,27 @@ def test_polylines_and_polyvertices_are_split(kind):
     (pd.SetLines if kind == "polyline" else pd.SetVerts)(cells)
     n, _ = describe(pd)
     assert n["topologies/mesh/elements/shape"] == ("line" if kind == "polyline" else "point")
+
+
+
+@pytest.mark.parametrize("name", ["..", "."])
+def test_a_block_named_like_a_path_step_is_renamed(name):
+    from vtkmodules.vtkCommonDataModel import vtkCompositeDataSet, vtkMultiBlockDataSet
+    mb = vtkMultiBlockDataSet()
+    mb.SetBlock(0, wavelet())
+    mb.GetMetaData(0).Set(vtkCompositeDataSet.NAME(), name)
+    node = meshes(mb)
+    assert list(node.child_names()) == [name.replace(".", "_")]
+
+
+@pytest.mark.parametrize("name", ["..", "."])
+def test_a_field_named_like_a_path_step_is_renamed(name):
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+    ds = wavelet()
+    arr = vtkFloatArray()
+    arr.SetName(name)
+    arr.SetNumberOfTuples(ds.GetNumberOfPoints())
+    arr.Fill(1.0)
+    ds.GetPointData().AddArray(arr)
+    n, _ = describe(ds)
+    assert n.has_path("fields/" + name.replace(".", "_") + "/values")

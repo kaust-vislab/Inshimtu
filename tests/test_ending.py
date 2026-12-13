@@ -229,3 +229,27 @@ def test_squeue_hanging_is_not_the_end(squeue, monkeypatch):
         return real(*a, **kw)
     monkeypatch.setattr(ending_mod.subprocess, "run", quick)
     assert ending_mod._slurm_state("123") is None
+
+
+
+def test_a_process_name_with_a_parenthesis_is_still_alive(tmp_path):
+    """/proc/PID/stat puts the name in parentheses: a name with ") Z" in it
+    must not read as a zombie."""
+    import shutil
+    import subprocess
+    import time
+    from inshimtu2 import ending as ending_mod
+    odd = tmp_path / "x) Z"
+    os.symlink(shutil.which("sleep"), odd)
+    p = subprocess.Popen([str(odd), "30"])
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline:                     # until exec has set the name
+            with open(f"/proc/{p.pid}/stat") as f:
+                if "x) Z" in f.read():
+                    break
+            time.sleep(0.05)
+        assert ending_mod._alive(p.pid) is True
+    finally:
+        p.kill()
+        p.wait()

@@ -146,7 +146,7 @@ counts as failed, on whichever rank needed that piece.
 Run under `pvbatch --sym` with MPI:
 
 ```
-mpirun -np 4 pvbatch --sym run_inshimtu2.py --watch out --pattern ... --script ...
+mpirun -np 4 pvbatch --sym run_inshimtu2.py --watch out --pattern ... --script ... --done done.flag
 ```
 
 Rank 0 watches the directory; every rank then reads its own part of each file

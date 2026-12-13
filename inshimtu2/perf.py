@@ -25,6 +25,13 @@ class PerfLog:
         self._steps = None
         if self.dir:
             os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
+            if rank == 0:
+                # an earlier run's summary must not stand beside this run's logs
+                # if this one fails before writing its own
+                try:
+                    os.remove(os.path.join(self.dir, "summary.json"))
+                except FileNotFoundError:
+                    pass
             self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
 
     def metadata(self, **fields):
