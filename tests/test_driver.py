@@ -169,7 +169,7 @@ def test_missing_bindings_say_what_is_needed(monkeypatch):
             raise ImportError("No module named 'catalyst'")
         return real(name, *a, **kw)
     monkeypatch.setattr(builtins, "__import__", no_catalyst)
-    with pytest.raises(SystemExit, match="CATALYST_WRAP_PYTHON"):
+    with pytest.raises(catalyst_driver.MissingBindings, match="CATALYST_WRAP_PYTHON"):
         catalyst_driver._import_catalyst()
 
 
@@ -232,24 +232,33 @@ def test_a_failed_execute_keeps_what_catalyst_was_given(make):
     assert d._held is not None and d._held[2] is data and d._held[0] is fake.calls[-1][1]
 
 
-def test_a_script_failing_on_some_ranks_only_ends_the_run(make):
+def test_with_several_ranks_a_script_failing_on_another_rank_ends_the_run(make):
     """This rank's script ran, another's failed: the pipelines differ, so the
     run cannot go on (the next step's collectives would not match)."""
     from inshimtu2.catalyst_driver import PipelinesDiverged
     d, _ = make(scripts=[])
     votes = []
 
-    def agree(ok):          # describe agreed; execute: not all ok, not all failed
+    def agree(ok):          # describe agreed; execute: not on every rank
         votes.append(ok)
         return ok and len(votes) == 1
-    with pytest.raises(PipelinesDiverged, match="some ranks only"):
+    with pytest.raises(PipelinesDiverged, match="several ranks .on another rank"):
         d.execute(1, 1.0, wavelet(), agree=agree)
-    assert votes == [True, True, False]
+    assert votes == [True, True]
 
 
-def test_a_script_failing_on_every_rank_fails_the_step_only(make):
+def test_with_several_ranks_a_script_failing_everywhere_ends_the_run_too(make):
+    """All failed, but each rank may have failed in another script (or at
+    another point): nothing shows the pipelines still match."""
+    from inshimtu2.catalyst_driver import PipelinesDiverged
     d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
     votes = []
-    with pytest.raises(ExecuteError, match="returned 3"):
+    with pytest.raises(PipelinesDiverged, match="returned 3"):
         d.execute(1, 1.0, wavelet(), agree=lambda ok: votes.append(ok) or ok)
-    assert votes == [True, False, True]
+    assert votes == [True, False]
+
+
+def test_with_one_rank_a_script_failure_fails_the_step_only(make):
+    d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
+    with pytest.raises(ExecuteError, match="returned 3"):
+        d.execute(1, 1.0, wavelet())

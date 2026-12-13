@@ -169,9 +169,11 @@ gives it), so each file is read once in total and the Catalyst script sees the
 data spread over the ranks, as from a parallel simulation. A reader that cannot
 split its data is read by rank 0 alone.
 
-A Catalyst script that fails on every rank fails that step and the run goes on.
-One that fails on some ranks only ends the run (a fatal error): those ranks'
-pipelines no longer match the others', and the next step could hang.
+With several ranks, a Catalyst script that fails ends the run (a fatal error),
+whether it failed on some ranks or on all: nothing shows that the ranks'
+pipelines still match (with several `--script`, ParaView may have disabled a
+different one on each rank), and the next step could hang. With one rank it fails
+that step only.
 
 ## Timings
 
@@ -212,7 +214,9 @@ workflow has been checked.
   interrupted cleanup leaves pieces without a header, never a header without
   its pieces. A run that is stopped while a file is claimed leaves that name;
   the next run in the directory puts it back (and processes it again) if the
-  name is free, or reports it if a newer file has the name. (One Inshimtu per
+  name is free, or reports it if a newer file has the name. It looks in every
+  subdirectory, with or without `--recursive`, since pieces are often in one.
+  A claimed symbolic link is put back as the link. (One Inshimtu per
   watched directory: the check that a claim's run has ended looks at this
   node's processes.)
 * A file the simulation rewrote under the same name meanwhile is kept, if the

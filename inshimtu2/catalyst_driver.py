@@ -5,12 +5,17 @@ import time
 from . import blueprint
 
 
+class MissingBindings(RuntimeError):
+    """Catalyst's Python bindings cannot be imported (a setup error: the run
+    writes its summary and ends with this message)."""
+
+
 def _import_catalyst():
     try:
         import catalyst
         import catalyst_conduit as conduit
     except ImportError as e:
-        raise SystemExit(
+        raise MissingBindings(
             "inshimtu2 needs Catalyst 2 built with Python bindings (CATALYST_WRAP_PYTHON=ON) "
             f"on PYTHONPATH: {e}") from e
     return catalyst, conduit
@@ -21,9 +26,10 @@ class ExecuteError(Exception):
 
 
 class PipelinesDiverged(RuntimeError):
-    """The scripts ran on some ranks and failed on others: the ranks'
-    pipelines no longer match, so the run cannot go on (the next step's
-    collectives would not match either). Every rank raises it together."""
+    """catalyst_execute failed with several ranks: nothing shows that the
+    ranks' pipelines still match (ParaView may have disabled a different
+    script on each), so the run cannot go on: the next step's collectives
+    could hang. Every rank raises it together."""
     agreed = True
 
 
@@ -106,17 +112,13 @@ class Driver:
             self.catalyst.execute(ex)
         except Exception as e:  # the bindings raise ValueError for a failed status
             error = f"catalyst_execute failed: {e}"
-        if agree is not None:
-            # every rank votes twice: all succeeded, all failed. A failure on
-            # every rank (a script error that does not depend on the data's
-            # part, the common case) leaves the pipelines alike: the step
-            # fails and the run goes on. A failure on some ranks only does not
-            all_ok = agree(error is None)
-            all_failed = agree(error is not None)
-            if not all_ok and not all_failed:
-                raise PipelinesDiverged(
-                    f"step {step}: catalyst_execute failed on some ranks only"
-                    + (f" (here: {error})" if error else ""))
+        if agree is not None and not agree(error is None):
+            # with several ranks, a failed execute ends the run, on every rank
+            # or some: even when all failed, each may have failed in another
+            # script (with several --script) or at another point of one
+            raise PipelinesDiverged(
+                f"step {step}: catalyst_execute failed with several ranks"
+                + (f" (here: {error})" if error else " (on another rank)"))
         if error:
             raise ExecuteError(error)
         t2 = time.time()

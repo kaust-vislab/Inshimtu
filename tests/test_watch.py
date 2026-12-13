@@ -464,18 +464,18 @@ def test_discovery_is_recorded_before_a_file_is_ready(tmp_path):
     assert w.last_discovery == clock.t
 
 
-def test_waiting_pieces(tmp_path):
+def test_a_pending_header_owns_its_pieces(tmp_path):
     clock = Clock()
     w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
     write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>'))
-    assert w.waiting_pieces() == {os.path.realpath(tmp_path / "shared.vti")}
+    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
 
 
 def test_a_header_still_being_written_protects_its_pieces_so_far(tmp_path):
     clock = Clock()
     w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
     write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>').split("</PImageData>")[0])
-    assert w.waiting_pieces() == {os.path.realpath(tmp_path / "shared.vti")}
+    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
 
 
 def test_atomic_replacement_with_the_same_size_and_time_is_new(tmp_path):
@@ -709,3 +709,20 @@ def test_piece_owners_follow_a_link_that_is_pointed_elsewhere(tmp_path):
     owners = w.piece_owners()
     assert os.path.realpath(tmp_path / "y.vti") in owners
     assert os.path.realpath(tmp_path / "x.vti") not in owners
+
+
+def test_a_found_file_that_disappears_is_reported_once(tmp_path):
+    write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="missing.vti"/>'))
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
+    assert w.scan(force=True) == [] and w.vanished() == []
+    os.remove(tmp_path / "a-1.pvti")
+    assert w.vanished() == [str(tmp_path / "a-1.pvti")]
+    assert w.vanished() == []
+
+
+def test_a_handed_out_file_that_disappears_is_not_reported(tmp_path):
+    write(tmp_path / "a-1.vti")
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", existing=True)
+    assert len(w.scan(force=True)) == 1
+    os.remove(tmp_path / "a-1.vti")
+    assert w.vanished() == []

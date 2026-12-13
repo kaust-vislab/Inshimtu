@@ -181,6 +181,7 @@ class Watcher:
         self.done = {}               # path -> generation (header and pieces) when handed out
         self.last_discovery = None   # when a new (or rewritten) matching file was last found
         self._first_seen = {}
+        self._pending = set()        # found, not handed out yet (see vanished())
         self._last = {}              # path -> signature at the previous scan
         self._changed_at = {}        # path -> when we last saw that signature change
         self._arrival_step = {}      # path -> step, when the name carries none
@@ -309,6 +310,7 @@ class Watcher:
             if path not in self._first_seen:
                 self._first_seen[path] = now
                 self.last_discovery = now
+            self._pending.add(path)
             step = self._step(m, path)
             if force:
                 ok, pieces, checked = self._complete_only(path, step)
@@ -327,6 +329,7 @@ class Watcher:
                 continue
             # done only now that the hand-off succeeded, and from the same stats
             self.done[path] = (handed[path], pieces, tuple(handed[f] for f in pieces))
+            self._pending.discard(path)
             self._last.pop(path, None)
             self._changed_at.pop(path, None)
             if path in self._marker_seen:
@@ -403,13 +406,13 @@ class Watcher:
         """The steps of the files that match but are not ready yet."""
         return [self._step(m, p) for p, m in self._matches()]
 
-    def waiting_pieces(self):
-        """The pieces that headers not yet ready name: not to be deleted."""
-        out = set()
-        for p in self.waiting():
-            try:
-                # a header still being written protects the pieces it names so far
-                out.update(os.path.realpath(f) for f in piece_files(p, partial=True))
-            except (OSError, ValueError):
-                pass
-        return out
+    def vanished(self):
+        """Files found but never handed out that are no longer there, each
+        reported once: they were never visualized."""
+        gone = sorted(p for p in self._pending if not os.path.lexists(p))
+        for p in gone:
+            self._pending.discard(p)
+            self._first_seen.pop(p, None)
+            self._last.pop(p, None)
+            self._changed_at.pop(p, None)
+        return gone

@@ -26,7 +26,7 @@ SCHEMA_VERSION = 1
 
 
 class PerfLog:
-    def __init__(self, perf_dir, rank=0, size=None):
+    def __init__(self, perf_dir, rank=0, size=None, comm=None):
         self.rank = rank
         self.run_id = uuid.uuid4().hex                    # rank 0's is the one written
         self.started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -36,15 +36,19 @@ class PerfLog:
             os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
             if rank == 0:
                 # nothing of an earlier run may stand beside this run's logs,
-                # even if this one fails before writing its own: its summary,
-                # metadata, and the logs of ranks this run does not have
+                # even if this one fails before writing its own: its summary
+                # and metadata
                 for name in ("summary.json", "metadata.json"):
                     try:
                         os.remove(os.path.join(self.dir, name))
                     except FileNotFoundError:
                         pass
-                if size is not None:
-                    _remove_rank_logs(os.path.join(self.dir, "steps"), size)
+                # and every rank's log: one this run's rank never reopens (it
+                # stopped first) must not pass for this run's
+                _remove_rank_logs(os.path.join(self.dir, "steps"), 0)
+        if comm is not None and self.dir:
+            comm.Barrier()                   # rank 0 has cleared, before any rank opens
+        if self.dir:
             self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
 
     def metadata(self, **fields):
@@ -91,7 +95,7 @@ def _write_json(path, obj):
 
 
 def _remove_rank_logs(steps, ranks):
-    """Remove the step logs of ranks ``ranks`` and up (an earlier, larger run's)."""
+    """Remove the step logs of ranks ``ranks`` and up (0: all of them)."""
     for name in os.listdir(steps):
         if name.startswith("rank_") and name.endswith(".jsonl"):
             try:

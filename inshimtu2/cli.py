@@ -17,7 +17,7 @@ import time
 import traceback
 
 from . import __version__, blueprint
-from .catalyst_driver import Driver, ExecuteError, data_time
+from .catalyst_driver import Driver, ExecuteError, MissingBindings, data_time
 from .ending import Ending
 from .perf import PerfLog
 from .reader import read
@@ -182,7 +182,12 @@ def _remove_if_unchanged(f, expected):
     # moment it exists, and finds it gone at the next scan)
     claim = f"{f}.inshimtu-deleting-{os.getpid()}"
     os.rename(f, claim)                      # FileNotFoundError: already gone
-    if file_generation(claim) == expected:   # a rename keeps inode, size and mtime
+    try:
+        same = file_generation(claim) == expected   # a rename keeps inode, size and mtime
+    except OSError:
+        # cannot tell (a link whose target is not there yet): not ours to delete
+        same = False
+    if same:
         os.remove(claim)
         return True
     print(f"inshimtu2: not deleting {f}: rewritten since it was read", file=sys.stderr, flush=True)
@@ -204,7 +209,9 @@ def _restore(claim, f):
     the name; or "left" where the file system can do neither safely, with the
     claim left under its name and reported (it may be the only copy)."""
     try:
-        os.link(claim, f)                    # never replaces a file already there
+        # never replaces a file already there; a claimed link is put back as
+        # the link (not as its target, which may not even be there yet)
+        os.link(claim, f, follow_symlinks=False)
     except FileExistsError:
         return "taken"
     except OSError:
@@ -245,12 +252,13 @@ def _rename_noreplace(src, dst):
         raise (FileExistsError if err == errno.EEXIST else OSError)(err, os.strerror(err), dst)
 
 
-def _recover_claims(root, recursive=False):
+def _recover_claims(root):
     """Files an earlier run claimed for deletion (``*.inshimtu-deleting-PID``)
     and never finished with, because it was stopped: put back under their
-    name if it is free, else reported (a newer file has the name)."""
-    walk = os.walk(root) if recursive else [(root, [], os.listdir(root))]
-    for d, _dirs, names in walk:
+    name if it is free, else reported (a newer file has the name). Anywhere
+    under ``root``, with or without --recursive: deleting follows a step's
+    pieces into subdirectories."""
+    for d, _dirs, names in os.walk(root):
         for name in names:
             m = CLAIM.fullmatch(name)
             if not m or int(m.group(2)) == os.getpid():
@@ -397,6 +405,8 @@ def main(argv=None):
                 comm.Barrier()           # all ranks are here: rank 0's summary is written
             # the other ranks may be waiting in a collective: end them all
             comm.Abort(1)
+        if isinstance(e, MissingBindings):
+            raise SystemExit(str(e)) from e      # what is missing, not a traceback
         raise
 
 
@@ -412,7 +422,7 @@ def _run(a, comm):
         return comm.bcast(obj, root=0) if comm else obj
 
     t_setup = time.time()
-    perf = PerfLog(a.perf_dir, rank, size)
+    perf = PerfLog(a.perf_dir, rank, size, comm=comm)
     watcher = ending = None
     try:
         if rank == 0:
@@ -422,7 +432,7 @@ def _run(a, comm):
                               existing=a.existing, recursive=a.recursive)
             # after the watcher's snapshot: a file put back is processed again
             # (it may be a generation the stopped run never visualized)
-            _recover_claims(a.watch, a.recursive)
+            _recover_claims(a.watch)
             ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
         driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
                         search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
@@ -452,13 +462,28 @@ def _run(a, comm):
     chosen = set()               # paths the policy picked, not yet consumed: picked once
     deferred = {}                # rank 0: rewritten paths, until handed out again
 
+    def account_lost():
+        """Rank 0: files found, or rewritten, that disappeared before they were
+        read. They were never visualized: each counts as failed, once."""
+        nonlocal failed
+        lost = set(watcher.vanished())
+        lost.update(p for p in deferred if not os.path.lexists(p))
+        for p in sorted(lost):
+            deferred.pop(p, None)
+            chosen.discard(p)                # a later file under the name is a new pick
+            failed += 1
+            print(f"inshimtu2: {os.path.basename(p)} disappeared before it was read: "
+                  "not processed", file=sys.stderr, flush=True)
+
     def rewritten(i, it, when):
         """A step's file changed since it passed the readiness check: it is not
         run now, and the new generation is found again, unless the drain's
         deadline has passed (then it counts as failed). In replay the steps
         after it in this batch wait for it, to keep step order. Returns whether
         the batch stops here."""
-        nonlocal held, failed, again
+        nonlocal held, failed, again, late
+        # the deadline may have passed since the pass began (a long read)
+        late = late or bcast(rank == 0 and drain_until is not None and time.time() >= drain_until)
         if late:
             if rank == 0:
                 print(f"inshimtu2: {os.path.basename(it.path)} was rewritten {when}, after the "
@@ -499,6 +524,7 @@ def _run(a, comm):
             items, skip, finished = [], [], False
             again = False                # a step to find again: do not stop this pass
             if rank == 0:
+                account_lost()
                 if "signal" in stop and not signalled:
                     # a scheduler's SIGTERM leaves little time: finish the step in
                     # hand only, even during a drain the done file started
@@ -517,13 +543,6 @@ def _run(a, comm):
                     last_arrival = time.time()
                 for it in ready:
                     deferred.pop(it.path, None)
-                for p in [p for p in deferred if not os.path.lexists(p)]:
-                    # its new generation went away before it could be read: it
-                    # will not be found again, and was never visualized
-                    del deferred[p]
-                    failed += 1
-                    print(f"inshimtu2: {os.path.basename(p)} was rewritten, then removed "
-                          "before it was read again: not processed", file=sys.stderr, flush=True)
                 if watcher.last_discovery is not None:
                     # idle counts from the last file found, ready or not: a file
                     # that never completes must not keep the run waiting forever
@@ -550,6 +569,21 @@ def _run(a, comm):
                         held = [it for it in held if it.step >= first]
                     else:
                         ready, held = held, []
+                    # what was held may be gone or rewritten since it was handed
+                    # out: it must not take a policy pick from a file that is there
+                    released = []
+                    for it in ready:
+                        state = "same" if it.path in fresh else _generation(it)
+                        if state == "same":
+                            released.append(it)
+                        elif state == "changed":
+                            deferred[it.path] = it.step  # found again when complete
+                        else:
+                            failed += 1
+                            chosen.discard(it.path)
+                            print(f"inshimtu2: {it.path} (or a piece) is gone: not processed",
+                                  file=sys.stderr, flush=True)
+                    ready = released
                 # the policy picks each file once: one handed back (a later step
                 # of a batch whose earlier step must be found again) keeps its pick
                 picked, skip = policy.select([it for it in ready if it.path not in chosen])
@@ -568,15 +602,22 @@ def _run(a, comm):
                         finished = True
                 # with --delete: which headers there name which pieces, and the
                 # ones this pass deleted (they no longer hold their pieces)
-                owners = watcher.piece_owners() if a.delete and (items or skip) else {}
+                owners = watcher.piece_owners() if a.delete and skip else {}
                 deleted = set()
-                keep = _AnyOf(_Needed(items + held), watcher.waiting_pieces()) if a.delete and skip else set()
+                keep = _Needed(items + held) if a.delete and skip else set()
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
-                    if a.delete and _delete(it, a.watch,
-                                            _AnyOf(keep, _NamedByOthers(owners, deleted, it.path))):
+                    if a.delete and "signal" in stop:
+                        # stopping: delete nothing more (the policy's choice
+                        # assumed the picked step would run)
+                        print(f"inshimtu2: not deleting {it.path}: stopped by a signal",
+                              file=sys.stderr, flush=True)
+                    elif a.delete and _delete(it, a.watch,
+                                              _AnyOf(keep, _NamedByOthers(owners, deleted, it.path))):
                         deleted.add(it.path)
                 skipped += len(skip)
+                if finished:
+                    account_lost()
                 if finished and deferred:
                     # still there but not found again in time (the waiting
                     # files above are counted already)
@@ -695,7 +736,10 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        if _delete(it, a.watch, _AnyOf(needed, watcher.waiting_pieces(),
+                        # who names which pieces now, not before the read and
+                        # Catalyst (headers may have come or changed meanwhile)
+                        owners = watcher.piece_owners()
+                        if _delete(it, a.watch, _AnyOf(needed,
                                                        _NamedByOthers(owners, deleted, it.path))):
                             deleted.add(it.path)
                     t3 = time.time()

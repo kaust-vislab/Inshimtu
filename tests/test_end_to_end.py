@@ -103,11 +103,14 @@ def signal_group(proc, sig):
 
 
 def finish(proc, timeout=180):
+    """Wait for a background run; one still running after ``timeout`` (even
+    with its summary written) fails the test, after its group is ended."""
     try:
         return proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         signal_group(proc, signal.SIGKILL)        # the launcher and what it started
-        return proc.communicate()
+        proc.communicate()
+        raise
 
 
 def records(rec):
@@ -273,10 +276,9 @@ def test_mpi_ranks_share_one_copy_of_the_data(tmp_path, ranks):
 @pytest.mark.skipif(shutil.which(MPIEXEC[0]) is None or pvbin("pvbatch") is None,
                     reason=f"needs {MPIEXEC[0]} and pvbatch")
 @pytest.mark.parametrize("fail", ["all", "1"])
-def test_a_script_failing_on_some_ranks_only_ends_the_run(tmp_path, fail):
-    """On every rank: each step fails and the run goes on to the end. On one
-    rank only: the pipelines differ, so the run ends at the first step (and
-    does not hang)."""
+def test_with_several_ranks_a_script_failure_ends_the_run(tmp_path, fail):
+    """On one rank or on all: nothing shows the ranks' pipelines still match,
+    so the run ends at the first step (and does not hang)."""
     w = tmp_path / "in"
     w.mkdir()
     for s in STEPS[:3]:
@@ -287,10 +289,7 @@ def test_a_script_failing_on_some_ranks_only_ends_the_run(tmp_path, fail):
     assert p.returncode != 0
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 0
-    if fail == "all":
-        assert s["failed"] == 3 and s["complete"] is True, s
-    else:
-        assert s["complete"] is False and "some ranks only" in s["ended_because"], s
+    assert s["complete"] is False and "several ranks" in s["ended_because"], s
 
 
 def test_wrf_replay(tmp_path):
