@@ -600,3 +600,27 @@ def test_a_header_rewritten_while_its_pieces_are_listed_is_not_ready(tmp_path, m
         return out
     monkeypatch.setattr(watch, "piece_files", rewrite_after_listing)
     assert w.scan(force=True) == []
+
+
+def test_replay_requires_a_configured_marker(tmp_path):
+    """A run stopped mid-write can leave complete XML that was never released."""
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", marker="{path}.done", existing=True)
+    write(tmp_path / "a-1.vti", mtime=1000)
+    assert w.scan(force=True) == []
+    write(tmp_path / "a-1.vti.done", "", mtime=1001)
+    assert [it.step for it in w.scan(force=True)] == [1]
+
+
+PVTI_OF = ('<?xml version="1.0"?>\n<VTKFile type="PImageData"><PImageData>'
+           '{}</PImageData></VTKFile>\n')
+
+
+def test_piece_owners_names_every_header_there(tmp_path):
+    write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="shared.vti"/><Piece Source="p1.vti"/>'))
+    write(tmp_path / "a-2.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'))
+    write(tmp_path / "other.txt", "x")
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti")
+    owners = w.piece_owners()
+    shared = os.path.realpath(tmp_path / "shared.vti")
+    assert owners[shared] == {str(tmp_path / "a-1.pvti"), str(tmp_path / "a-2.pvti")}
+    assert owners[os.path.realpath(tmp_path / "p1.vti")] == {str(tmp_path / "a-1.pvti")}

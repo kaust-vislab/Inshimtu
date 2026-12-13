@@ -151,6 +151,7 @@ class Watcher:
         self._arrivals = 0
         self._marker_used = {}       # path -> marker signature that released it last
         self._marker_seen = {}
+        self._pieces_named = {}      # header -> (its generation, real paths of its pieces)
         if not existing:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
@@ -226,6 +227,23 @@ class Watcher:
             raise OSError("rewritten while its piece list was read")
         return pieces, sig
 
+    def _marker_ok(self, path, step, files):
+        """Whether the marker releases ``files``: it must be newer than the
+        file (a file rewritten under the same name still has the previous
+        step's marker beside it), and a marker counts once (file clocks can put
+        a rewrite in the same second as the marker that released the previous
+        write)."""
+        try:
+            st = os.stat(self._marker_path(path, step))
+            msig = (st.st_ino, st.st_size, st.st_mtime_ns)
+            ok = (st.st_mtime_ns >= max(os.stat(f).st_mtime_ns for f in files)
+                  and msig != self._marker_used.get(path))
+        except OSError:
+            return False
+        if ok:
+            self._marker_seen[path] = msig     # used once the file is handed out
+        return ok
+
     def _is_ready(self, path, step, now):
         """(ready, pieces, signature checked)."""
         try:
@@ -235,21 +253,7 @@ class Watcher:
                 if f.endswith(XML_SUFFIXES) and not xml_complete(f):
                     return False, pieces, sig
             if self.marker:
-                # the marker must be newer than the file: a file rewritten under
-                # the same name still has the previous step's marker beside it
-                # and a marker counts once: file clocks can put a rewrite in the
-                # same second as the marker that released the previous write
-                mk = self._marker_path(path, step)
-                try:
-                    st = os.stat(mk)
-                    msig = (st.st_ino, st.st_size, st.st_mtime_ns)
-                    ok = (st.st_mtime_ns >= max(os.stat(f).st_mtime_ns for f in files)
-                          and msig != self._marker_used.get(path))
-                except OSError:
-                    return False, pieces, sig
-                if ok:
-                    self._marker_seen[path] = msig     # used once the file is handed out
-                return ok, pieces, sig
+                return self._marker_ok(path, step, files), pieces, sig
         except (OSError, ValueError):
             return False, [], None
         if self._last.get(path) != sig:
@@ -271,7 +275,7 @@ class Watcher:
                 self.last_discovery = now
             step = self._step(m, path)
             if force:
-                ok, pieces, checked = self._complete_only(path)
+                ok, pieces, checked = self._complete_only(path, step)
             else:
                 ok, pieces, checked = self._is_ready(path, step, now)
             if not ok:
@@ -297,13 +301,16 @@ class Watcher:
         ready.sort(key=lambda it: (it.step, it.path))
         return ready
 
-    def _complete_only(self, path):
-        """(complete, pieces, signature checked): replay's check, no waiting."""
+    def _complete_only(self, path, step=None):
+        """(complete, pieces, signature checked): replay's check, no waiting for
+        files to settle; a configured marker is still required."""
         try:
             pieces, sig = self._snapshot(path)       # OSError if a piece is missing
             for f in [path] + pieces:
                 if f.endswith(XML_SUFFIXES) and not xml_complete(f):
                     return False, pieces, sig
+            if self.marker:
+                return self._marker_ok(path, step, [path] + pieces), pieces, sig
             return True, pieces, sig
         except (OSError, ValueError):
             return False, [], None
@@ -330,6 +337,26 @@ class Watcher:
             self._arrival_step[path] = self._arrivals
             self._arrivals += 1
         return self._arrival_step[path]
+
+    def piece_owners(self):
+        """{real path of a piece: headers there now that name it}, for every
+        matching file in the directory (piece lists cached per generation).
+        With --delete, a piece another header names is not deleted."""
+        owners = {}
+        for path, name in self._candidates():
+            if not self.rx.fullmatch(name):
+                continue
+            try:
+                gen = _stat(path)
+                cached = self._pieces_named.get(path)
+                if cached is None or cached[0] != gen:
+                    named = {os.path.realpath(f) for f in piece_files(path, partial=True)}
+                    cached = self._pieces_named[path] = (gen, named)
+            except (OSError, ValueError):
+                continue
+            for f in cached[1]:
+                owners.setdefault(f, set()).add(path)
+        return owners
 
     def waiting(self):
         """Paths that match but are not ready yet."""

@@ -3,7 +3,13 @@
 ``<perf_dir>/inshimtu_timers/``:
 
 * ``metadata.json`` (rank 0): version, command line, options, Catalyst library;
-* ``summary.json`` (rank 0): files processed and skipped, wall time, why it ended;
+* ``summary.json`` (rank 0): files processed, skipped and failed, wall time, why
+  it ended, and ``complete`` (false after a fatal error or a failed finalize: the
+  counts are then not the whole run);
+
+Both carry the launch's ``run_id`` and ``started_utc``: a summary whose
+``run_id`` is not the metadata's, or that started before the batch job did, is
+from an earlier launch (one stopped before it could clear them).
 * ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
   ``read``, ``wrap`` (Blueprint), ``execute`` (Catalyst), ``delete``, and on rank 0
   only ``wait_ready`` (first seen to ready) and ``lag`` (first seen to done).
@@ -14,6 +20,7 @@ import platform
 import socket
 import sys
 import time
+import uuid
 
 SCHEMA_VERSION = 1
 
@@ -21,6 +28,8 @@ SCHEMA_VERSION = 1
 class PerfLog:
     def __init__(self, perf_dir, rank=0, size=None):
         self.rank = rank
+        self.run_id = uuid.uuid4().hex                    # rank 0's is the one written
+        self.started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
         self._steps = None
         if self.dir:
@@ -49,7 +58,8 @@ class PerfLog:
             "command_line": sys.argv,
             "python": sys.version.split()[0],
             "host": {"hostname": socket.gethostname(), "platform": platform.platform()},
-            "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "run_id": self.run_id,
+            "started_utc": self.started_utc,
         }
         record.update(fields)
         _write_json(os.path.join(self.dir, "metadata.json"), record)
@@ -68,7 +78,8 @@ class PerfLog:
             self._steps = None
         if self.dir and self.rank == 0:
             _write_json(os.path.join(self.dir, "summary.json"),
-                        {"schema_version": SCHEMA_VERSION, **fields})
+                        {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
+                         "started_utc": self.started_utc, **fields})
 
 
 def _write_json(path, obj):

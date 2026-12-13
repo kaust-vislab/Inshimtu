@@ -501,6 +501,9 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
         def waiting_pieces(self):
             return set()
 
+        def piece_owners(self):
+            return {}
+
     monkeypatch.setattr(cli, "_comm", lambda mode: None)
     monkeypatch.setattr(cli, "Driver", FakeDriver)
     monkeypatch.setattr(cli, "Watcher", FakeWatcher)
@@ -896,3 +899,205 @@ def test_delete_does_not_resolve_every_remaining_path_per_step(tmp_path, monkeyp
                                  "--replay", "--delete")
     assert len(executed) == n and rc == 0
     assert calls[0] < 10 * n, calls[0]
+
+
+def _pvti(tmp_path, name, *pieces):
+    from test_watch import PVTI_OF, XML, write
+    for p in pieces:
+        write(tmp_path / p, XML)
+    write(tmp_path / name, PVTI_OF.format("".join(f'<Piece Source="{p}"/>' for p in pieces)))
+    return str(tmp_path / name)
+
+
+def test_delete_keeps_a_piece_another_header_there_names(tmp_path):
+    """Steps sharing a piece: deleting one must not take what the other,
+    present but not handed out, still reads."""
+    from inshimtu2.watch import Watcher, piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "shared.vti", "p1.vti")
+    _pvti(tmp_path, "a-2.pvti", "shared.vti")
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
+    owners = w.piece_owners()
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    assert cli._delete(it, str(tmp_path), cli._NamedByOthers(owners, set(), a))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-2.pvti", "shared.vti"]
+
+
+def test_a_header_deleted_this_pass_no_longer_holds_its_pieces(tmp_path):
+    from inshimtu2.watch import Watcher, piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "shared.vti")
+    b = _pvti(tmp_path, "a-2.pvti", "shared.vti")
+    owners = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True).piece_owners()
+    gone = set()
+    for h in (a, b):
+        it = Item(path=h, step=1, pieces=piece_files(h), stats=stats([h] + piece_files(h)))
+        assert cli._delete(it, str(tmp_path), cli._NamedByOthers(owners, gone, h))
+        gone.add(h)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_header_replaced_before_cleanup_keeps_its_pieces(tmp_path):
+    """The simulation closed and replaced the header after the last check; the
+    new one names the same (unchanged) pieces."""
+    from inshimtu2.watch import piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "p1.vti")
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    os.replace(_pvti(tmp_path, "new.pvti", "p1.vti"), a)
+    assert cli._delete(it, str(tmp_path)) is False
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
+
+
+def test_pieces_go_only_after_the_header(tmp_path, monkeypatch):
+    """A cleanup that cannot remove the header leaves its pieces: never a
+    header without them."""
+    from inshimtu2.watch import piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "p1.vti")
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    real = cli._remove_if_unchanged
+
+    def header_fails(f, expected):
+        if f == a:
+            raise PermissionError("read-only")
+        return real(f, expected)
+    monkeypatch.setattr(cli, "_remove_if_unchanged", header_fails)
+    assert cli._delete(it, str(tmp_path)) is False
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
+
+
+def test_restore_without_hard_links_never_replaces_a_newer_file(tmp_path, monkeypatch):
+    """The fallback used to check the name was free, then rename over it: a
+    file published in between was lost."""
+    f, claim = tmp_path / "s.vti", tmp_path / "s.vti.inshimtu-deleting-1"
+    claim.write_text("claimed")
+
+    def no_links(*a, **kw):
+        raise PermissionError(1, "hard links not supported")
+    monkeypatch.setattr(os, "link", no_links)
+    real_exists = os.path.exists
+    monkeypatch.setattr(os.path, "exists",
+                        lambda p: False if str(p) == str(f) else real_exists(p))
+    f.write_text("newest")                                  # published "after the check"
+    assert cli._restore(str(claim), str(f)) is False
+    assert f.read_text() == "newest"
+
+
+def test_restore_without_hard_links_puts_the_file_back(tmp_path, monkeypatch):
+    f, claim = tmp_path / "s.vti", tmp_path / "s.vti.inshimtu-deleting-1"
+    claim.write_text("claimed")
+
+    def no_links(*a, **kw):
+        raise PermissionError(1, "hard links not supported")
+    monkeypatch.setattr(os, "link", no_links)
+    assert cli._restore(str(claim), str(f)) is True
+    assert f.read_text() == "claimed" and not claim.exists()
+
+
+def _dead_pid():
+    import subprocess
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
+def test_claims_of_a_stopped_run_are_put_back(tmp_path):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("data")
+    cli._recover_claims(str(tmp_path))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["s_1.vti"]
+
+
+def test_a_claim_is_left_when_a_newer_file_has_its_name(tmp_path):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("old")
+    (tmp_path / "s_1.vti").write_text("new")
+    cli._recover_claims(str(tmp_path))
+    assert (tmp_path / "s_1.vti").read_text() == "new" and claim.exists()
+
+
+def test_a_claim_of_a_live_run_is_left_alone(tmp_path):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{os.getppid()}"
+    claim.write_text("data")
+    cli._recover_claims(str(tmp_path))
+    assert claim.exists() and not (tmp_path / "s_1.vti").exists()
+
+
+def test_a_run_puts_back_claims_a_stopped_run_left(tmp_path, monkeypatch):
+    (tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}").write_text("data")
+    _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay")
+    assert (tmp_path / "s_1.vti").read_text() == "data"
+
+
+def test_a_fatal_error_is_recorded_in_the_summary(tmp_path, monkeypatch):
+    """The counters alone (0 failed) must not read as a finished run."""
+    import json
+
+    def broken(item):
+        raise RuntimeError("internal error")               # outside the per-file handling
+    monkeypatch.setattr(cli, "_generation", broken)
+    with pytest.raises(RuntimeError):
+        _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                      "--perf-dir", str(tmp_path / "perf"))
+    timers = tmp_path / "perf" / "inshimtu_timers"
+    s = json.loads((timers / "summary.json").read_text())
+    assert s["complete"] is False and s["ended_because"].startswith("fatal error: RuntimeError")
+    assert s["run_id"] == json.loads((timers / "metadata.json").read_text())["run_id"]
+
+
+def test_a_clean_run_is_recorded_complete(tmp_path, monkeypatch):
+    import json
+    rc, _ = _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                          "--perf-dir", str(tmp_path / "perf"))
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert rc == 0 and s["complete"] is True and s["finalized"] is True
+
+
+def test_a_run_with_delete_keeps_a_piece_an_older_header_names(tmp_path, monkeypatch):
+    """a-2 was there at start (so not processed); a-1 arrives, is processed and
+    deleted: the piece they share stays for a-2."""
+    from inshimtu2 import watch
+    _pvti(tmp_path, "a-2.pvti", "shared.vti")
+
+    class Arrives(watch.Watcher):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            # after the snapshot; shared.vti is not rewritten (that would make
+            # a-2 a new step)
+            from test_watch import PVTI_OF, XML, write
+            write(tmp_path / "p1.vti", XML)
+            write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'
+                                                        '<Piece Source="p1.vti"/>'))
+
+    class DoneAfterTwoChecks:
+        n = 0
+
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival=None):
+            DoneAfterTwoChecks.n += 1
+            return "done file" if DoneAfterTwoChecks.n > 2 else None
+    executed = []
+
+    class FakeDriver:
+        implementation_path = None
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def execute(self, step, t, data, **kw):
+            executed.append(step)
+            return 0.0, 0.0
+
+        def release(self):
+            pass
+
+        def finalize(self):
+            pass
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "Driver", FakeDriver)
+    monkeypatch.setattr(cli, "Watcher", Arrives)
+    monkeypatch.setattr(cli, "Ending", DoneAfterTwoChecks)
+    monkeypatch.setattr(cli, "read", lambda path, rank=0, size=1: _FakeData())
+    rc = cli.main(["--watch", str(tmp_path), "--pattern", r"a-(\d+)\.pvti", "--script", __file__,
+                   "--done", str(tmp_path / "done"), "--poll", "0.01", "--quiet", "--delete"])
+    assert rc == 0 and executed == [1]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-2.pvti", "shared.vti"]
