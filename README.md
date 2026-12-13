@@ -202,6 +202,11 @@ Catalyst 2.1 built with Python bindings.
 * A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
   A `/` in an array or block name becomes `_`.
 * If one rank hits an unexpected error, all ranks stop (`MPI_Abort`) rather than wait.
+* Inshimtu holds one step in memory at a time, to leave room for the simulation:
+  the previous step's data is released before the next file is read. Catalyst sees
+  each step's data during its `catalyst_execute` (Catalyst Live included). A
+  script's `catalyst_finalize` should not use the last step's data: if the last
+  file could not be read, that data has already been released.
 
 ## License
 
