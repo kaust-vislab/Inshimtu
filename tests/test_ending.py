@@ -144,7 +144,7 @@ case "$FAKE_SQUEUE_MODE" in
   gone) echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1 ;;
   broken) echo "slurm_load_jobs error: Unable to contact slurm controller" >&2; exit 1 ;;
   step) echo "  123.4" ;;
-  slow) sleep 60 ;;
+  slow) exec sleep 60 ;;      # exec: the process timed out is the one waiting
 esac
 """
 
@@ -257,3 +257,17 @@ def test_a_process_name_with_a_parenthesis_is_still_alive(tmp_path):
     finally:
         p.kill()
         p.wait()
+
+
+def test_a_done_file_published_again_with_the_same_time_ends(tmp_path):
+    """Atomically replaced, same mtime: a new file, not the one there at start."""
+    done = tmp_path / "done.flag"
+    done.write_text("old")
+    os.utime(done, ns=(10**18, 10**18))
+    e = Ending(done=str(done))
+    assert e.check() is None
+    new = tmp_path / "new"
+    new.write_text("new")
+    os.utime(new, ns=(10**18, 10**18))
+    os.replace(new, done)
+    assert e.check() is not None

@@ -99,6 +99,9 @@ def parse_args(argv=None):
         re.compile(a.pattern)
     except re.error as e:
         p.error(f"--pattern: {e}")
+    if a.pid is not None and a.pid <= 0:
+        # 0 and negative numbers name process groups (ours included), not a process
+        p.error("--pid must be a process id (> 0)")
     if a.slurm_job and not shutil.which("squeue"):
         p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):
@@ -264,6 +267,9 @@ def _recover_claims(root, recursive=False):
             m = CLAIM.fullmatch(name)
             if not m or int(m.group(2)) == os.getpid():
                 continue
+            claim = os.path.join(d, name)
+            if os.path.isdir(claim) and not os.path.islink(claim):
+                continue                     # only files are ever claimed
             try:
                 os.kill(int(m.group(2)), 0)
                 continue                     # that run is still going
@@ -271,7 +277,7 @@ def _recover_claims(root, recursive=False):
                 pass
             except PermissionError:
                 continue                     # someone else's live process
-            claim, f = os.path.join(d, name), os.path.join(d, m.group(1))
+            f = os.path.join(d, m.group(1))
             outcome = _restore(claim, f)
             if outcome == "restored":
                 print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
@@ -526,7 +532,11 @@ def _run(a, comm):
                 if a.replay and not finished:
                     # replay keeps step order: a step waits while an earlier one
                     # is still incomplete, until the drain gives up on it
-                    held = sorted(held + ready, key=lambda it: (it.step, it.path))
+                    # a new hand-off of a held file replaces the stale entry (it
+                    # keeps that file's policy pick, by path)
+                    fresh = {it.path for it in ready}
+                    held = sorted([it for it in held if it.path not in fresh] + ready,
+                                  key=lambda it: (it.step, it.path))
                     blocked = watcher.waiting_steps()
                     if blocked and now < drain_until:
                         first = min(blocked)

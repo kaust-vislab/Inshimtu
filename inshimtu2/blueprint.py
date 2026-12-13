@@ -349,7 +349,9 @@ def _triangulate_polygons(ug):
     tris, local = [], vtkIdList()
     for i in polys:
         cell = ug.GetCell(int(i))
-        cell.TriangulateIds(0, local)       # indices into the cell's own points
+        # TriangulateLocalIds: indices into the cell's own points (TriangulateIds
+        # gives the grid's point ids)
+        cell.TriangulateLocalIds(0, local)
         own = conn[offsets[i]:offsets[i + 1]]
         tris.append(own[[local.GetId(j) for j in range(local.GetNumberOfIds())]])
     count = np.ones_like(types)

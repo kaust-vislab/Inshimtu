@@ -660,3 +660,37 @@ def test_a_header_replaced_while_the_start_snapshot_lists_its_pieces_stays_pendi
     assert str(tmp_path / "a-1.pvti") not in w.done
     write(tmp_path / "new.vti")
     assert [it.step for it in w.scan(force=True)] == [1]
+
+
+def test_a_header_in_an_encoding_python_lacks_stays_pending(tmp_path):
+    """LookupError from the parser must not escape: one header, not the run."""
+    write(tmp_path / "a-1.pvti", '<?xml version="1.0" encoding="x-no-such"?>\n'
+          '<VTKFile><PImageData><Piece Source="p.vti"/></PImageData></VTKFile>\n')
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
+    assert w.scan(force=True) == []
+    assert w.piece_owners() == {}
+
+
+def test_much_trailing_white_space_after_the_tag_is_complete(tmp_path):
+    from inshimtu2.watch import xml_complete
+    write(tmp_path / "a.vti", XML + " " * 10000)
+    assert xml_complete(str(tmp_path / "a.vti"))
+    write(tmp_path / "b.vti", "<VTKFile>" + " " * 10000)
+    assert not xml_complete(str(tmp_path / "b.vti"))
+    write(tmp_path / "c.vti", "")
+    assert not xml_complete(str(tmp_path / "c.vti"))
+
+
+def test_a_formatted_step_marker_with_arrival_numbering_starts(tmp_path):
+    """{step:04d} is a step field too: at start there is no step to fill in."""
+    write(tmp_path / "m.raw")
+    w = Watcher(str(tmp_path), r"m\.raw", marker="{path}.{step:04d}.done")
+    assert w.scan() == []
+
+
+def test_piece_owners_include_headers_the_pattern_does_not_match(tmp_path):
+    write(tmp_path / "step-1.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'))
+    write(tmp_path / "archive.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'))
+    w = Watcher(str(tmp_path), r"step-(\d+)\.pvti")
+    owners = w.piece_owners()[os.path.realpath(tmp_path / "shared.vti")]
+    assert str(tmp_path / "archive.pvti") in owners
