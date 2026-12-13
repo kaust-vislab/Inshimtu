@@ -1,0 +1,194 @@
+"""The batch helper: Inshimtu and a simulation side by side."""
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from conftest import PIPELINES, ROOT, needs_catalyst, pvbin
+from inshimtu2 import launch
+
+PATTERN = r"grayScott_step-(\d+)\.pvti"
+OPTS = ["--watch", "out", "--pattern", "x", "--script", "s.py"]
+
+
+def test_split_argv():
+    own, sim, extra = launch.split_argv(["--ranks", "2", "--", "srun", "./sim", "--", "--watch", "o"])
+    assert (own, sim, extra) == (["--ranks", "2"], ["srun", "./sim"], ["--watch", "o"])
+
+
+@pytest.mark.parametrize("argv", [["--ranks", "2"], ["--ranks", "2", "--"]])
+def test_needs_a_simulation(argv):
+    with pytest.raises(SystemExit):
+        launch.split_argv(argv)
+
+
+def test_needs_inshimtu_options():
+    with pytest.raises(SystemExit):
+        launch.parse_args(["--", "./sim"])
+
+
+def test_inshimtu_args_string_and_trailing_options_combine():
+    a = launch.parse_args(["--inshimtu-args", "--watch out --pattern 'a b'", "--", "./sim", "--",
+                           "--script", "s.py"])
+    assert a.inshimtu == ["--watch", "out", "--pattern", "a b", "--script", "s.py"]
+
+
+def test_one_rank_uses_pvpython(tmp_path):
+    a = launch.parse_args(["--", "./sim", "--"] + OPTS)
+    cmd, done, ready = launch.inshimtu_command(a, str(tmp_path))
+    assert cmd[:2] == ["pvpython", launch.RUNNER]
+    assert cmd[cmd.index("--done") + 1] == done and cmd[cmd.index("--ready-file") + 1] == ready
+    assert "--delete" not in cmd
+
+
+def test_several_ranks_use_pvbatch_under_the_launcher(tmp_path):
+    a = launch.parse_args(["--ranks", "4", "--mpiexec", "srun --overlap -n", "--", "./sim", "--"] + OPTS)
+    cmd, _, _ = launch.inshimtu_command(a, str(tmp_path))
+    assert cmd[:7] == ["srun", "--overlap", "-n", "4", "pvbatch", "--sym", launch.RUNNER]
+    a = launch.parse_args(["--ranks", "2", "--", "./sim", "--"] + OPTS)
+    assert launch.inshimtu_command(a, str(tmp_path))[0][:3] == ["mpirun", "-np", "2"]
+
+
+def test_stage_is_watched_and_files_deleted(tmp_path):
+    opts = ["--pattern", "x", "--script", "s.py"]
+    a = launch.parse_args(["--stage", "/tmp/st", "--", "./sim", "--out={stage}/o", "--"] + opts)
+    cmd, _, _ = launch.inshimtu_command(a, str(tmp_path))
+    assert cmd[cmd.index("--watch") + 1] == "/tmp/st" and "--delete" in cmd
+    assert launch.simulation_command(a) == ["./sim", "--out=/tmp/st/o"]
+    a = launch.parse_args(["--stage", "/tmp/st", "--keep-stage", "--", "./sim", "--"] + opts)
+    assert "--delete" not in launch.inshimtu_command(a, str(tmp_path))[0]
+
+
+def test_stage_and_watch_together_are_refused(tmp_path):
+    a = launch.parse_args(["--stage", "/tmp/st", "--", "./sim", "--"] + OPTS)
+    with pytest.raises(SystemExit):
+        launch.inshimtu_command(a, str(tmp_path))
+
+
+@pytest.mark.parametrize("opt", ["--done", "--ready-file", "--done=x"])
+def test_launcher_owns_done_and_ready(tmp_path, opt):
+    extra = [opt] if "=" in opt else [opt, "x"]
+    a = launch.parse_args(["--", "./sim", "--"] + OPTS + extra)
+    with pytest.raises(SystemExit):
+        launch.inshimtu_command(a, str(tmp_path))
+
+
+def test_bad_ranks():
+    with pytest.raises(SystemExit):
+        launch.parse_args(["--ranks", "0", "--", "./sim", "--"] + OPTS)
+
+
+# -- end to end ----------------------------------------------------------------
+FAKE = os.path.join(ROOT, "tests", "fake_sim.py")
+
+
+def run_launch(tmp_path, *launch_opts, sim_args=(), inshimtu=()):
+    rec = tmp_path / "record.jsonl"
+    env = dict(os.environ, INSHIMTU_TEST_RECORD=str(rec))
+    cmd = ([sys.executable, "-m", "inshimtu2.launch", "--pvpython", pvbin("pvpython") or "pvpython"]
+           + list(launch_opts) + ["--", sys.executable, FAKE] + list(sim_args)
+           + ["--", "--pattern", PATTERN, "--script", os.path.join(PIPELINES, "record.py"),
+              "--catalyst-lib", os.environ.get("INSHIMTU_CATALYST_LIB", ""), "--poll", "0.2"]
+           + list(inshimtu))
+    p = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
+    steps = [json.loads(x)["step"] for x in rec.read_text().splitlines()] if rec.exists() else []
+    return p, steps
+
+
+@needs_catalyst
+def test_live_run_through_the_launcher(tmp_path):
+    out = tmp_path / "out"
+    p, steps = run_launch(tmp_path, sim_args=[str(out), "10", "20", "30"],
+                          inshimtu=["--watch", str(out)])
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert steps == [10, 20, 30]
+    assert len(os.listdir(out)) == 6                   # kept: no --delete asked for
+
+
+@needs_catalyst
+def test_staged_run_leaves_nothing_behind(tmp_path):
+    stage = tmp_path / "stage"
+    p, steps = run_launch(tmp_path, "--stage", str(stage), sim_args=["{stage}", "10", "20"])
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert steps == [10, 20]
+    assert not stage.exists()                           # files deleted, directory removed
+
+
+@needs_catalyst
+def test_failed_simulation_is_the_exit_code(tmp_path):
+    out = tmp_path / "out"
+    p, steps = run_launch(tmp_path, sim_args=[str(out), "10", "--fail"], inshimtu=["--watch", str(out)])
+    assert p.returncode == 3, p.stdout + p.stderr
+    assert steps == [10]                                # what it wrote is still processed
+
+
+@needs_catalyst
+def test_simulation_not_started_when_inshimtu_cannot_start(tmp_path):
+    out = tmp_path / "out"
+    p, _ = run_launch(tmp_path, "--start-timeout", "60", sim_args=[str(out), "10"],
+                      inshimtu=["--watch", str(out), "--script", str(tmp_path / "missing.py")])
+    assert p.returncode != 0
+    assert not (tmp_path / "sim_ran").exists()
+
+
+def test_missing_pvpython_is_reported(tmp_path):
+    p = subprocess.run([sys.executable, "-m", "inshimtu2.launch", "--pvpython", str(tmp_path / "nope"),
+                        "--", sys.executable, FAKE, str(tmp_path / "out"), "10", "--"] + OPTS,
+                       cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 127 and "cannot start" in p.stderr
+    assert not (tmp_path / "sim_ran").exists()
+
+
+@needs_catalyst
+@pytest.mark.parametrize("ranks", [1, 2])
+def test_sigterm_stops_inshimtu_behind_launchers(tmp_path, ranks):
+    """A SIGTERM to the launcher (a batch script's own shell, say) stops
+    Inshimtu cleanly, with its own exit code, behind ParaView launchers that do
+    not pass signals on (as in Kitware's binaries) and under mpirun, while the
+    simulation (which ignores the signal here) is still running."""
+    import shlex
+    import signal
+    import time
+    tool = "pvpython" if ranks == 1 else "pvbatch"
+    fake = tmp_path / tool
+    fake.write_text(f"#!/bin/bash\ntrap 'true' TERM INT\n{shlex.quote(pvbin(tool))} \"$@\"\n")
+    fake.chmod(0o755)
+    sim = ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+           "open('sim_started', 'w').close(); time.sleep(8)")
+    out = tmp_path / "out"
+    out.mkdir()
+    mpiexec = os.environ.get("INSHIMTU_MPIEXEC", "mpirun --oversubscribe") + " -np"
+    cmd = [sys.executable, "-m", "inshimtu2.launch", f"--{tool}", str(fake), "--ranks", str(ranks),
+           "--mpiexec", mpiexec,
+           "--", sys.executable, "-c", sim,
+           "--", "--watch", str(out), "--pattern", PATTERN, "--poll", "0.2",
+           "--script", os.path.join(PIPELINES, "record.py"),
+           "--catalyst-lib", os.environ.get("INSHIMTU_CATALYST_LIB", "")]
+    # launched from pvpython (sys.executable here), which may have started MPI:
+    # the launcher itself must keep that from the mpirun it starts
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([ROOT, os.environ.get("PYTHONPATH", "")]))
+    p = subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    deadline = time.time() + 120
+    while not (tmp_path / "sim_started").exists():
+        assert p.poll() is None and time.time() < deadline, p.communicate()[0]
+        time.sleep(0.1)
+    t0 = time.time()
+    p.send_signal(signal.SIGTERM)
+    text, _ = p.communicate(timeout=120)
+    assert "stopping: done file" in text, text
+    assert "inshimtu exit 0" in text, text            # its own code, not a launcher's
+    assert p.returncode == 0, text                     # the simulation ignored it and ended well
+    assert time.time() - t0 < 30
+
+
+def test_shell_rc():
+    assert [launch.shell_rc(x) for x in (0, 3, -15, -9)] == [0, 3, 143, 137]
+
+
+@pytest.mark.parametrize("given", ["--wat", "--watch=x", "--watch"])
+def test_has_reads_abbreviations_like_argparse(given):
+    assert launch._has([given, "x"], "--watch")
+    assert not launch._has(["--pattern", "--watch-me"], "--watch")

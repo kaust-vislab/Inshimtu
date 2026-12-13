@@ -53,6 +53,37 @@ same one you would give an instrumented simulation; its data arrives on the chan
 To process files that are already there, in step order, use `--replay` instead of a
 stop condition.
 
+## In a batch script
+
+`python -m inshimtu2.launch` starts Inshimtu, waits until it is watching, runs
+the simulation, and when the simulation ends lets Inshimtu finish the pending
+files and stop. Its exit code is the simulation's if that failed, else Inshimtu's.
+
+```
+python3 -m inshimtu2.launch --ranks 2 --mpiexec "srun --overlap -n" \
+    -- srun --overlap -n 62 ./simulation input.json \
+    -- --watch out --pattern 'out_(\d+)\.pvti' --script render.py
+```
+
+Everything after the first `--` is the simulation; after the second, Inshimtu's
+options (or give them as one string in `--inshimtu-args`). The launcher sets
+`--done` and `--ready-file` itself. With one rank Inshimtu runs under `pvpython`,
+with more under `pvbatch --sym` started by `--mpiexec` (default `mpirun -np`).
+A SIGTERM or SIGINT to the launcher goes on to the simulation, and stops Inshimtu
+through its done file: it finishes the pending files and exits with its own code,
+which a signal through mpirun or ParaView's launchers would hide.
+
+**Node-local staging.** With `--stage /tmp/$SLURM_JOB_ID/out`, the simulation
+writes into a node-local directory (given to it as `$INSHIMTU_STAGE`, and as
+`{stage}` in its command line) and Inshimtu watches that directory and deletes
+each file once Catalyst is done with it, so the simulation's files never reach
+the shared file system. This needs the simulation's files to be written on the
+node Inshimtu reads them on: a one-node job, or a simulation that writes from
+one node. `--keep-stage` keeps the files, for debugging.
+
+`examples/` has a one-node Slurm script with staging and a multi-node one on the
+shared file system.
+
 ## How it decides a file is complete
 
 A matching file is read only when all of these hold:
@@ -87,6 +118,8 @@ every step) is processed again each time it changes.
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
 | `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch` |
+| `--backend catalyst\|ascent` | `catalyst` (default) runs `--script`s; `ascent` runs `--actions` (below) |
+| `--actions F` | Ascent actions, YAML (JSON if `F` ends in `.json`), as in `ascent_actions.yaml` |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
@@ -143,6 +176,54 @@ gives it), so each file is read once in total and the Catalyst script sees the
 data spread over the ranks, as from a parallel simulation. A reader that cannot
 split its data is read by rank 0 alone.
 
+## Ascent
+
+`--backend ascent --actions ascent_actions.yaml` runs Ascent instead of Catalyst,
+through Ascent's own Python module, on the same data: each rank publishes its part
+as one Blueprint domain (one per block for multiblock data). Ascent and Conduit must
+be built with `ENABLE_PYTHON=ON` for the Python that runs Inshimtu, and be on
+`PYTHONPATH` and `LD_LIBRARY_PATH`:
+
+```
+mpirun -np 4 pvbatch --sym run_inshimtu2.py --watch out --pattern 'out_(\d+)\.pvti' \
+    --backend ascent --actions ascent_actions.yaml
+```
+
+Ascent writes its images and extracts in the working directory; `%06d` in
+`image_prefix` takes the step. Set `OMP_NUM_THREADS` when several ranks share a
+node: by default each rank's Ascent starts one thread per core (with 4 ranks on
+64 cores, a step took 3 s instead of 0.15 s).
+
+An Ascent error raised on some ranks only (an action naming a field that only
+some domains have, say) can leave the other ranks waiting in Ascent's compositing:
+give every domain the fields the actions use. The Catalyst options (`--script`,
+`--script-arg`, `--channel`, `--implementation`, `--catalyst-lib`) are refused with
+`--backend ascent`.
+
+Ascent's own Catalyst implementation (`--implementation ascent`) is not used: in
+0.9.6 it needs a Catalyst built with an external Conduit, which ParaView's
+Catalyst implementation cannot share a process with.
+
+## Catalyst Live
+
+A Catalyst script can connect to the ParaView GUI, as from a simulation: in the
+GUI, *Catalyst > Connect* (port 22222 by default), then run Inshimtu with a script
+that sets
+
+```python
+from paraview import catalyst
+options = catalyst.Options()
+options.EnableCatalystLive = 1
+options.CatalystLiveURL = "localhost:22222"   # the machine running the GUI
+```
+
+(ParaView's *File > Save Catalyst State* writes such a script.) Each step
+then appears in the GUI as it is processed; *Catalyst > Pause Simulation* holds
+Inshimtu at the step in hand, so files wait on disk until it resumes. From a
+compute node, the GUI's port must be reachable: an SSH tunnel to the node or a
+reverse connection. The tests drive a session without the GUI, through
+`paraview.live`: connect, pull the data, pause and resume.
+
 ## Timings
 
 With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
@@ -162,7 +243,10 @@ pvpython -m pytest tests
 ```
 
 The end-to-end tests run Catalyst on the bundled Gray-Scott and WRF files
-(`tests/data`), live and replayed, on one and several MPI ranks.
+(`tests/data`), live and replayed, on one and several MPI ranks, through the
+batch helper, and with a Catalyst Live client. The Ascent tests that need Ascent
+itself are optional (CI has no Ascent): put Ascent's Python modules on the path to
+run them, and set `INSHIMTU_TESTS_NO_SKIP=all` to make them required too.
 The MPI tests start ranks with `mpirun --oversubscribe`; set `INSHIMTU_MPIEXEC`
 for another launcher (MPICH: `INSHIMTU_MPIEXEC=mpiexec`). Without ParaView the
 tests that need it are skipped; set `INSHIMTU_TESTS_NO_SKIP=1` to make any

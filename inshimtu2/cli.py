@@ -58,8 +58,12 @@ def parse_args(argv=None):
                    help="time = step * dt, when neither the name nor the data carries a time")
     g.add_argument("--delete", action="store_true",
                    help="delete each file (and its pieces) once Catalyst is done with it")
+    g = p.add_argument_group("backend")
+    g.add_argument("--backend", choices=("catalyst", "ascent"), default="catalyst",
+                   help="'catalyst' (default): Catalyst scripts; 'ascent': Ascent actions")
+    g.add_argument("--actions", help="Ascent actions file (YAML, or JSON if it ends in .json)")
     g = p.add_argument_group("Catalyst")
-    g.add_argument("--script", action="append", required=True, help="Catalyst script (repeatable)")
+    g.add_argument("--script", action="append", default=[], help="Catalyst script (repeatable)")
     g.add_argument("--script-arg", action="append", default=[],
                    help="argument passed to every script (repeatable)")
     g.add_argument("--channel", default="grid", help="channel name the scripts expect (default grid)")
@@ -106,6 +110,22 @@ def parse_args(argv=None):
             a.marker.format(path="p", dir="d", stem="s", step=0)
         except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
             p.error(f"--marker: bad template ({e!r}); use {{path}}, {{dir}}, {{stem}}, {{step}}")
+    if a.backend == "catalyst":
+        if not a.script:
+            p.error("--script is needed (or --backend ascent with --actions)")
+        if a.actions:
+            p.error("--actions is for --backend ascent")
+    else:
+        if not a.actions:
+            p.error("--backend ascent needs --actions")
+        catalyst_only = [opt for opt, given in (
+            ("--script", a.script), ("--script-arg", a.script_arg),
+            ("--channel", a.channel != "grid"), ("--implementation", a.implementation != "paraview"),
+            ("--catalyst-lib", a.catalyst_lib is not None)) if given]
+        if catalyst_only:
+            p.error(f"{', '.join(catalyst_only)}: for --backend catalyst; Ascent takes --actions")
+        if not os.path.isfile(a.actions):
+            p.error(f"--actions: no such file: {a.actions}")
     for s in a.script:
         if not os.path.isfile(s):
             p.error(f"--script: no such file: {s}")
@@ -218,8 +238,12 @@ def _run(a, comm):
                           existing=a.existing, recursive=a.recursive)
         ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
 
-    driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
-                    search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
+    if a.backend == "ascent":
+        from .ascent_driver import AscentDriver
+        driver = AscentDriver(a.actions, comm=comm)
+    else:
+        driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
+                        search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
     perf.metadata(options=vars(a), ranks=size, catalyst_implementation=driver.implementation_path)
     policy = Policy(a.policy, a.every)
     if rank == 0:

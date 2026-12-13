@@ -425,3 +425,71 @@ def test_multiblock_whose_blocks_cannot_be_read_is_a_failure(tmp_path):
     p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--replay")
     assert p.returncode == 1, p.stdout + p.stderr
     assert records(rec) == []
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("localhost", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(cond, timeout=60):
+    deadline = time.time() + timeout
+    while not cond():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def test_catalyst_live_connect_extract_pause_resume(tmp_path):
+    """The ParaView GUI's Catalyst Live, played by a script: it sees the data,
+    and pausing it holds Inshimtu at the step in hand until it resumes."""
+    port = free_port()
+    client = subprocess.Popen([pvbin("pvpython"), os.path.join(ROOT, "tests", "live_client.py"),
+                               str(port), str(tmp_path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+    try:
+        assert wait_for(lambda: (tmp_path / "client_ready").exists()), "Live client did not start"
+        w = tmp_path / "in"
+        w.mkdir()
+        proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--idle", "600",
+                        "--script-arg", f"live=localhost:{port}", background=True)
+        wait_until_watching(tmp_path, proc)
+        copy_step(w, 10)
+        assert wait_for(lambda: len(records(rec)) == 1)
+        (tmp_path / "extract").write_text("")
+        copy_step(w, 20)
+        assert wait_for(lambda: len(records(rec)) == 2)
+
+        def extracted():
+            try:
+                return json.loads((tmp_path / "extract.json").read_text())["points"]
+            except (OSError, ValueError):
+                return None
+        # the client sees the whole grid (it updates its extract as steps arrive)
+        assert wait_for(lambda: extracted() == 65 ** 3), extracted()
+
+        (tmp_path / "pause").write_text("")
+        assert wait_for(lambda: (tmp_path / "paused").exists())
+        copy_step(w, 30)
+        copy_step(w, 40)
+        time.sleep(4)
+        held = len(records(rec))
+        assert held <= 3                                # the step in hand may finish its script
+        time.sleep(2)
+        assert len(records(rec)) == held                # and nothing more while paused
+        (tmp_path / "resume").write_text("")
+        assert wait_for(lambda: len(records(rec)) == 4)
+        assert [x["step"] for x in records(rec)] == [10, 20, 30, 40]
+
+        signal_group(proc, signal.SIGTERM)
+        out, _ = finish(proc, timeout=60)
+        assert proc.returncode == 0, out
+    finally:
+        (tmp_path / "client_stop").write_text("")
+        try:
+            client.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            client.kill()

@@ -325,3 +325,22 @@ def test_unexpected_error_on_one_rank_alone_still_finalizes(tmp_path, monkeypatc
     with pytest.raises(OSError):
         cli.main(BASE[:1] + [str(tmp_path)] + BASE[2:] + ["--replay"])
     assert calls == ["finalize"]
+
+
+def test_ascent_backend_needs_actions_and_no_scripts(tmp_path):
+    actions = tmp_path / "a.yaml"
+    actions.write_text("-\n  action: save_info\n")
+    base = ["--watch", "w", "--pattern", "x", "--replay"]
+    a = parse_args(base + ["--backend", "ascent", "--actions", str(actions)])
+    assert (a.backend, a.actions, a.script) == ("ascent", str(actions), [])
+    for bad in (["--backend", "ascent"],
+                ["--backend", "ascent", "--actions", str(tmp_path / "missing.yaml")],
+                ["--backend", "ascent", "--actions", str(actions), "--script", __file__],
+                ["--backend", "ascent", "--actions", str(actions), "--script-arg", "x=1"],
+                ["--backend", "ascent", "--actions", str(actions), "--channel", "mesh"],
+                ["--backend", "ascent", "--actions", str(actions), "--implementation", "other"],
+                ["--backend", "ascent", "--actions", str(actions), "--catalyst-lib", "/x"],
+                ["--actions", str(actions), "--script", __file__],
+                []):
+        with pytest.raises(SystemExit):
+            parse_args(base + bad)

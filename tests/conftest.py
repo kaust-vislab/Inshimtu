@@ -26,6 +26,11 @@ needs_catalyst = pytest.mark.skipif(
     not HAVE_CATALYST, reason="needs Catalyst Python bindings and INSHIMTU_CATALYST_LIB")
 
 
+HAVE_ASCENT = HAVE_VTK and _have("ascent", "conduit")
+# Ascent is an optional backend: CI without it may skip these
+needs_ascent = pytest.mark.skipif(not HAVE_ASCENT, reason="optional: needs Ascent's and Conduit's Python modules")
+
+
 def pvbin(name):
     exe = shutil.which(name)
     if exe is None and os.environ.get("PARAVIEW_INSTALL"):
@@ -40,6 +45,9 @@ def pytest_sessionfinish(session, exitstatus):
         return
     tr = session.config.pluginmanager.get_plugin("terminalreporter")
     skipped = tr.stats.get("skipped", []) if tr else []
+    # tests of optional backends may skip, unless INSHIMTU_TESTS_NO_SKIP=all
+    if os.environ["INSHIMTU_TESTS_NO_SKIP"] != "all":
+        skipped = [r for r in skipped if "optional:" not in str(r.longrepr)]
     if skipped:
         for r in skipped:
             print(f"SKIPPED (not allowed here): {r.nodeid}: {r.longrepr[-1] if r.longrepr else ''}")
