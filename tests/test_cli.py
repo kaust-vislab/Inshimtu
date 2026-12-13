@@ -957,7 +957,7 @@ def test_restore_without_hard_links_never_replaces_a_newer_file(tmp_path, monkey
     monkeypatch.setattr(os.path, "exists",
                         lambda p: False if str(p) == str(f) else real_exists(p))
     f.write_text("newest")                                  # published "after the check"
-    assert cli._restore(str(claim), str(f)) is False
+    assert cli._restore(str(claim), str(f)) == "taken"
     assert f.read_text() == "newest"
 
 
@@ -968,7 +968,7 @@ def test_restore_without_hard_links_puts_the_file_back(tmp_path, monkeypatch):
     def no_links(*a, **kw):
         raise PermissionError(1, "hard links not supported")
     monkeypatch.setattr(os, "link", no_links)
-    assert cli._restore(str(claim), str(f)) is True
+    assert cli._restore(str(claim), str(f)) == "restored"
     assert f.read_text() == "claimed" and not claim.exists()
 
 
@@ -1082,3 +1082,44 @@ def test_a_run_with_delete_keeps_a_piece_an_older_header_names(tmp_path, monkeyp
                    "--done", str(tmp_path / "done"), "--poll", "0.01", "--quiet", "--delete"])
     assert rc == 0 and executed == [1]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-2.pvti", "shared.vti"]
+
+
+def test_a_claim_that_cannot_be_put_back_safely_is_reported_as_left(tmp_path, monkeypatch, capsys):
+    """Neither hard links nor a no-replace rename: the file stays under the
+    claim name, and the message must not say it was put back."""
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("data")
+
+    def no(*a, **kw):
+        raise PermissionError(1, "not supported")
+    monkeypatch.setattr(os, "link", no)
+    monkeypatch.setattr(cli, "_rename_noreplace", no)
+    cli._recover_claims(str(tmp_path))
+    err = capsys.readouterr().err
+    assert claim.exists() and not (tmp_path / "s_1.vti").exists()
+    assert "put back" not in err and str(claim) in err
+
+
+def test_a_header_published_again_during_cleanup_keeps_the_pieces(tmp_path, monkeypatch):
+    """The old header is gone; a new one with the same name appears before the
+    pieces are removed: it may name them."""
+    from inshimtu2.watch import piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    real = cli._remove_if_unchanged
+
+    def then_publish(f, expected):
+        out = real(f, expected)
+        if f == a:
+            _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")    # the simulation, again
+        return out
+    monkeypatch.setattr(cli, "_remove_if_unchanged", then_publish)
+    cli._delete(it, str(tmp_path))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti", "p2.vti"]
+
+
+def test_replay_without_a_marker_is_allowed():
+    """Replaying a finished run's files is the main use: a marker is checked
+    when one is given, not required."""
+    a = parse_args(["--watch", "w", "--pattern", "x", "--script", __file__, "--replay"])
+    assert a.replay and a.marker is None

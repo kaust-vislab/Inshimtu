@@ -50,7 +50,7 @@ def parse_args(argv=None):
     g.add_argument("--idle", type=float, help="stop after this many seconds without a new file")
     g.add_argument("--replay", action="store_true",
                    help="process the files already there, in step order, then stop (finished files: "
-                        "--settle is not waited for; a --marker is required)")
+                        "--settle is not waited for; a --marker, if given, still is)")
     g.add_argument("--drain-timeout", type=float, default=60.0,
                    help="after a stop, seconds to wait for files still being written (default 60)")
     g = p.add_argument_group("what to process")
@@ -183,7 +183,7 @@ def _remove_if_unchanged(f, expected):
         os.remove(claim)
         return True
     print(f"inshimtu2: not deleting {f}: rewritten since it was read", file=sys.stderr, flush=True)
-    if _restore(claim, f):
+    if _restore(claim, f) != "taken":        # put back, or left under the claim name
         return False
     try:
         os.remove(claim)                     # an even newer one has the name: it is kept
@@ -197,26 +197,26 @@ CLAIM = re.compile(r"(.+)\.inshimtu-deleting-(\d+)$")
 
 def _restore(claim, f):
     """Put ``claim`` back under ``f``, never replacing a file there (one the
-    simulation published meanwhile). True if restored, False if ``f`` is
-    taken; on a file system that can do neither, the claim is left and
-    reported."""
+    simulation published meanwhile). Returns "restored"; "taken" if a file has
+    the name; or "left" where the file system can do neither safely, with the
+    claim left under its name and reported (it may be the only copy)."""
     try:
         os.link(claim, f)                    # never replaces a file already there
         os.remove(claim)
-        return True
+        return "restored"
     except FileExistsError:
-        return False
+        return "taken"
     except OSError:
         pass                                 # no hard links on this file system
     try:
         _rename_noreplace(claim, f)
-        return True
+        return "restored"
     except FileExistsError:
-        return False
+        return "taken"
     except OSError as e:
         print(f"inshimtu2: cannot put {claim} back as {f} without risking a newer file "
               f"({e}); it is left under that name", file=sys.stderr, flush=True)
-        return True                          # not ours to remove: it may be the only copy
+        return "left"
 
 
 def _rename_noreplace(src, dst):
@@ -252,10 +252,11 @@ def _recover_claims(root, recursive=False):
             except PermissionError:
                 continue                     # someone else's live process
             claim, f = os.path.join(d, name), os.path.join(d, m.group(1))
-            if _restore(claim, f):
+            outcome = _restore(claim, f)
+            if outcome == "restored":
                 print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
                       file=sys.stderr, flush=True)
-            else:
+            elif outcome == "taken":
                 print(f"inshimtu2: {claim} was left by a run that was stopped, and {f} has "
                       "been written since: left for you to check", file=sys.stderr, flush=True)
 
@@ -321,6 +322,12 @@ def _delete(item, root=None, keep=()):
         return False
     dirs = set()
     for f in item.pieces:
+        if os.path.lexists(item.path):
+            # a header published again under the name since: it may name
+            # these pieces (checked before each one; see README, Deleting)
+            print(f"inshimtu2: not deleting the rest of {item.path}'s pieces: a new "
+                  f"{os.path.basename(item.path)} appeared", file=sys.stderr, flush=True)
+            break
         if _delete_one(item, f, root, keep):
             dirs.add(os.path.dirname(f))
     base = os.path.dirname(item.path)

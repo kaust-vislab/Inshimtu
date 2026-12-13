@@ -624,3 +624,39 @@ def test_piece_owners_names_every_header_there(tmp_path):
     shared = os.path.realpath(tmp_path / "shared.vti")
     assert owners[shared] == {str(tmp_path / "a-1.pvti"), str(tmp_path / "a-2.pvti")}
     assert owners[os.path.realpath(tmp_path / "p1.vti")] == {str(tmp_path / "a-1.pvti")}
+
+
+def test_a_name_with_a_superscript_digit_does_not_stop_discovery(tmp_path):
+    write(tmp_path / "f1²2.vti")                        # "²": isdigit, but not int()
+    write(tmp_path / "a-1.vti")
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", existing=True)
+    assert [it.step for it in w.scan(force=True)] == [1]
+
+
+def test_the_closing_tag_must_end_the_file(tmp_path):
+    from inshimtu2.watch import xml_complete
+    write(tmp_path / "a.vti", '<VTKFile><!-- </VTKFile> -->\n<ImageData>')   # still open
+    assert not xml_complete(str(tmp_path / "a.vti"))
+    write(tmp_path / "b.vti", XML + "\n  \n")
+    assert xml_complete(str(tmp_path / "b.vti"))
+
+
+def test_a_header_replaced_while_the_start_snapshot_lists_its_pieces_stays_pending(tmp_path,
+                                                                               monkeypatch):
+    """The snapshot must not pair the new header with the old one's pieces:
+    that would hide the new header for good."""
+    from inshimtu2 import watch
+    write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="old.vti"/>'), mtime=1000)
+    write(tmp_path / "old.vti")
+    real = watch.piece_files
+
+    def replaced_meanwhile(path, partial=False):
+        out = real(path, partial)
+        write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="new.vti"/>'), mtime=2000)
+        return out
+    monkeypatch.setattr(watch, "piece_files", replaced_meanwhile)
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti")
+    monkeypatch.setattr(watch, "piece_files", real)
+    assert str(tmp_path / "a-1.pvti") not in w.done
+    write(tmp_path / "new.vti")
+    assert [it.step for it in w.scan(force=True)] == [1]

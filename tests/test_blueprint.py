@@ -704,3 +704,41 @@ def test_split_cells_match_vtk_and_keep_their_cell_data():
     af2.Update()
     assert ours == cells(af2.GetOutput())
     assert len(ours) == 3 + 3 + 4
+
+
+def _ug(pd):
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter
+    af = vtkAppendFilter()
+    af.SetInputData(pd)
+    af.Update()
+    return af.GetOutput()
+
+
+def test_a_polyline_in_an_unstructured_grid_is_split():
+    """A .vtu may hold the multi-cells a .vtp does."""
+    ug = _ug(_cell_field(_poly(SIX, Lines=[[3, 4, 5]], Polys=[[0, 1, 2]]), [7.0, 9.0]))
+    n, _ = describe(ug)
+    assert n["topologies/mesh/elements/shape"] == "mixed"
+    assert sorted(n["fields/c/values"]) == [7.0, 7.0, 9.0]
+
+
+def test_polygons_beside_other_shapes_in_an_unstructured_grid_are_triangulated():
+    pts = PENTAGON + [(5, 0, 0), (6, 0, 0), (5, 1, 0)]
+    ug = _ug(_cell_field(_poly(pts, Polys=[[0, 1, 2, 3, 4], [5, 6, 7]]), [4.0, 6.0]))
+    n, _ = describe(ug)
+    assert n["topologies/mesh/elements/shape"] == "tri"
+    assert sorted(n["fields/c/values"]) == [4.0, 4.0, 4.0, 6.0]   # three triangles + one
+
+
+def test_a_bit_array_keeps_its_values_when_cells_are_split():
+    """Unpacked bit values are bytes: as VTK_BIT they were read as packed bits."""
+    from vtkmodules.vtkCommonCore import vtkBitArray
+    from inshimtu2 import blueprint
+    pd = _poly(SIX, Lines=[[3, 4, 5]])
+    bits = vtkBitArray()
+    bits.SetName("b")
+    bits.InsertNextValue(1)
+    pd.GetCellData().AddArray(bits)
+    out = blueprint._split_cells(_ug(pd))
+    b = out.GetCellData().GetArray("b")
+    assert [b.GetValue(i) for i in range(out.GetNumberOfCells())] == [1, 1]

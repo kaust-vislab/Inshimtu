@@ -77,7 +77,8 @@ A matching file is read only when all of these hold:
   for a file rewritten under the same name, the marker must be written again.
 
 `--replay` is for files that are finished: it does not wait for `--settle`, but
-it does require the other checks, a `--marker` included. Do not replay a
+it does require the other checks, and a `--marker` if one is given (to replay
+only what a simulation released). Do not replay a
 directory a simulation is still writing to; watch it instead.
 
 With `--marker`, write each step under a new name if you can. A file rewritten
@@ -102,7 +103,7 @@ name per step.
 | `--pid P` | stop when process `P` exits (same node) |
 | `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
 | `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
-| `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker` is still required) |
+| `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker`, if given, is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
@@ -195,7 +196,9 @@ workflow has been checked.
   cannot be protected.
 * A file is claimed by renaming it to `NAME.inshimtu-deleting-PID`, checked,
   then removed or put back. The header goes first and its pieces only after
-  it, so a header replaced meanwhile keeps the pieces it names, and an
+  it, so a header replaced meanwhile keeps the pieces it names (one published
+  again under the name stops the cleanup of the pieces; only one that appears
+  in the instant between that check and a piece's removal is not seen), and an
   interrupted cleanup leaves pieces without a header, never a header without
   its pieces. A run that is stopped while a file is claimed leaves that name;
   the next run in the directory puts it back (and processes it again) if the

@@ -5,7 +5,8 @@ Any one of these ends the watch; Inshimtu then processes what is still pending
 
 * ``done``: a file appears, or is touched if it already existed at start;
 * ``pid``: a process (the simulation, on the same node) has exited;
-* ``slurm_job``: a Slurm job or step (``123``, ``123.4``) is no longer running;
+* ``slurm_job``: a Slurm job or step (``123``, ``123.4``) has ended (a state in
+  ``SLURM_ENDED``, or no longer listed); a stopped, suspended or held job has not;
 * ``idle``: no new matching file for this many seconds, once at least one arrived.
 """
 import os
@@ -13,8 +14,10 @@ import shutil
 import subprocess
 import time
 
-SLURM_ACTIVE = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED",
-                "REQUEUED", "RESIZING", "SIGNALING", "STAGE_OUT"}
+# states a job does not come back from; any other (STOPPED, SUSPENDED, a hold,
+# one Slurm adds later) keeps the watch going
+SLURM_ENDED = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
+               "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT"}
 
 
 class Ending:
@@ -58,7 +61,7 @@ class Ending:
             if now - self._last_slurm >= self.slurm_every:
                 self._last_slurm = now
                 state = _slurm_state(self.slurm_job)
-                if state is not None and state not in SLURM_ACTIVE:
+                if state is not None and (state == "" or state in SLURM_ENDED):
                     self.reason = f"Slurm job {self.slurm_job} is {state or 'gone'}"
         if (not self.reason and self.idle is not None and last_arrival is not None
                 and self.clock() - last_arrival >= self.idle):
@@ -88,8 +91,10 @@ def _slurm_state(job):
         step = "." in str(job)
         # long options with "=": -j and -s take an optional argument, so
         # "-s 123.4" would not reliably select that step
-        out = subprocess.run(["squeue", "-h", f"--steps={job}" if step else f"--jobs={job}",
-                              "-o", "%i" if step else "%T"],
+        # --states=all: squeue lists only some states by default, and a job it
+        # leaves out must not read as gone
+        args = [f"--steps={job}"] if step else [f"--jobs={job}", "--states=all"]
+        out = subprocess.run(["squeue", "-h", *args, "-o", "%i" if step else "%T"],
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None

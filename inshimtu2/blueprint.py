@@ -205,8 +205,12 @@ def _describe_dataset(ds, mesh):
             for k, d in zip("ijk", [d for d in dims if d > 1]):
                 topo[f"elements/dims/{k}"] = d - 1
     elif ds.IsA("vtkUnstructuredGrid"):
-        keep += _explicit_coords(ds, mesh)
-        keep += _unstructured(ds, mesh)
+        ug = _normalize_unstructured(ds)
+        keep += _explicit_coords(ug, mesh)
+        keep += _unstructured(ug, mesh)
+        if ug is not ds:
+            keep.append(ug)  # its arrays are referenced below
+            ds = ug
     elif ds.IsA("vtkPolyData"):
         ug = _polydata_to_unstructured(ds)
         keep += _explicit_coords(ug, mesh)
@@ -305,8 +309,6 @@ _SPLIT = {2: (1, 1, 0), 4: (3, 2, 1), 6: (5, 3, 2)}
 def _split_cells(ug):
     """``ug`` with each poly-vertex, polyline and triangle strip as its single
     cells, which carry its cell data; other cells unchanged, all in order."""
-    from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
-    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid
     cells = ug.GetCells()
     conn = vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
     offsets = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
@@ -331,23 +333,79 @@ def _split_cells(ug):
     local[flip] = 1 - local[flip]
     base = offsets[:-1][src] + np.where(split[src], k, 0)
     idx = base[cell] + local
+    return _rebuild(ug, src, new_type[src], new_offsets, conn[idx])
+
+
+def _triangulate_polygons(ug):
+    """``ug`` with each polygon (VTK_POLYGON) as triangles (VTK's own
+    triangulation of it), which carry its cell data; other cells unchanged."""
+    from vtkmodules.vtkCommonCore import vtkIdList
+    cells = ug.GetCells()
+    conn = vtk_to_numpy(cells.GetConnectivityArray()).astype(np.int64)
+    offsets = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
+    types = vtk_to_numpy(_cell_types(ug)).astype(np.int64)
+    sizes = np.diff(offsets)
+    polys = np.nonzero(types == 7)[0]
+    tris, local = [], vtkIdList()
+    for i in polys:
+        cell = ug.GetCell(int(i))
+        cell.TriangulateIds(0, local)       # indices into the cell's own points
+        own = conn[offsets[i]:offsets[i + 1]]
+        tris.append(own[[local.GetId(j) for j in range(local.GetNumberOfIds())]])
+    count = np.ones_like(types)
+    count[polys] = [t.size // 3 for t in tris]
+    src = np.repeat(np.arange(types.size), count)
+    is_poly = types[src] == 7
+    new_sizes = np.where(is_poly, 3, sizes[src])
+    new_offsets = np.concatenate([[0], np.cumsum(new_sizes)])
+    cell = np.repeat(np.arange(src.size), new_sizes)
+    local_i = np.arange(new_offsets[-1]) - np.repeat(new_offsets[:-1], new_sizes)
+    new_conn = conn[np.minimum(offsets[:-1][src][cell] + local_i, max(conn.size - 1, 0))]
+    point_of_poly = is_poly[cell]
+    if tris:
+        new_conn[point_of_poly] = np.concatenate(tris)
+    return _rebuild(ug, src, np.where(is_poly, 5, types[src]), new_offsets, new_conn)
+
+
+def _rebuild(ug, src, types, offsets, conn):
+    """An unstructured grid on ``ug``'s points with the given cells, cell ``i``
+    carrying the cell data of ``ug``'s cell ``src[i]``."""
+    from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkUnstructuredGrid
     ca = vtkCellArray()
-    ca.SetData(numpy_to_vtkIdTypeArray(new_offsets.astype(np.int64), deep=1),
-               numpy_to_vtkIdTypeArray(np.ascontiguousarray(conn[idx]), deep=1))
+    ca.SetData(numpy_to_vtkIdTypeArray(np.ascontiguousarray(offsets, dtype=np.int64), deep=1),
+               numpy_to_vtkIdTypeArray(np.ascontiguousarray(conn, dtype=np.int64), deep=1))
     out = vtkUnstructuredGrid()
     out.SetPoints(ug.GetPoints())
     out.GetPointData().ShallowCopy(ug.GetPointData())
-    out.SetCells(numpy_to_vtk(new_type[src].astype(np.uint8), deep=1), ca)
+    out.SetCells(numpy_to_vtk(np.asarray(types).astype(np.uint8), deep=1), ca)
     cd = ug.GetCellData()
     for j in range(cd.GetNumberOfArrays()):
         arr = cd.GetAbstractArray(j)
         if arr is None or not arr.IsA("vtkDataArray"):
             continue
-        new = numpy_to_vtk(np.ascontiguousarray(vtk_to_numpy(arr)[src]), deep=1,
-                           array_type=arr.GetDataType())
+        # a bit array comes out of numpy one value per byte: kept as bytes
+        # (as VTK_BIT, those bytes would be read as packed bits)
+        kind = 3 if arr.GetDataType() == 1 else arr.GetDataType()   # VTK_BIT -> UNSIGNED_CHAR
+        new = numpy_to_vtk(np.ascontiguousarray(vtk_to_numpy(arr)[src]), deep=1, array_type=kind)
         new.SetName(arr.GetName())
         out.GetCellData().AddArray(new)
     return out
+
+
+def _normalize_unstructured(ug):
+    """``ug`` with only shapes Blueprint holds: poly-vertices, polylines and
+    strips split, and polygons triangulated when other shapes are beside them.
+    The same grid when nothing needs changing."""
+    if not ug.GetNumberOfCells():
+        return ug
+    types = set(np.unique(vtk_to_numpy(_cell_types(ug))).tolist())
+    if types & set(_SPLIT):
+        ug = _split_cells(ug)
+        types = set(np.unique(vtk_to_numpy(_cell_types(ug))).tolist())
+    if 7 in types and len(types) > 1:
+        ug = _triangulate_polygons(ug)
+    return ug
 
 
 def _cell_types(ug):

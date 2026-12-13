@@ -138,6 +138,8 @@ case "$FAKE_SQUEUE_MODE" in
   pending) echo PENDING ;;
   completed) echo COMPLETED ;;
   failed) echo FAILED ;;
+  stopped) echo STOPPED ;;
+  held) echo RESV_DEL_HOLD ;;
   empty) ;;
   gone) echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1 ;;
   broken) echo "slurm_load_jobs error: Unable to contact slurm controller" >&2; exit 1 ;;
@@ -171,8 +173,10 @@ def test_slurm_job_needs_squeue(monkeypatch, tmp_path):
         Ending(slurm_job="123")
 
 
-@pytest.mark.parametrize("mode", ["running", "pending"])
+@pytest.mark.parametrize("mode", ["running", "pending", "stopped", "held"])
 def test_slurm_job_active_keeps_watching(squeue, mode):
+    """Only a state a job does not come back from ends the watch: a STOPPED
+    job keeps its allocation and can resume."""
     squeue(mode)
     assert Ending(slurm_job="123").check() is None
 
@@ -196,7 +200,7 @@ def test_squeue_asks_for_the_job_unambiguously(squeue):
     Ending(slurm_job="123").check()
     Ending(slurm_job="123.4").check()
     calls = squeue.log.read_text().splitlines()
-    assert "--jobs=123" in calls[0].split()
+    assert "--jobs=123" in calls[0].split() and "--states=all" in calls[0].split()
     assert "--steps=123.4" in calls[1].split()
 
 
