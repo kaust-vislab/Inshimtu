@@ -1,6 +1,7 @@
 """The batch helper: Inshimtu and a simulation side by side."""
 import json
 import os
+import shlex
 import subprocess
 import sys
 
@@ -192,3 +193,65 @@ def test_shell_rc():
 def test_has_reads_abbreviations_like_argparse(given):
     assert launch._has([given, "x"], "--watch")
     assert not launch._has(["--pattern", "--watch-me"], "--watch")
+
+
+def test_stop_ends_what_an_exited_leader_left_behind(tmp_path):
+    """The leader exits on SIGTERM, its child ignores it: the child is still
+    stopped (SIGKILL after the grace period)."""
+    import time
+    child = (f"import signal, os, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+             f"open({str(tmp_path / 'child')!r}, 'w').write(str(os.getpid())); time.sleep(60)")
+    leader = subprocess.Popen(["bash", "-c", f"{shlex.quote(sys.executable)} -c {shlex.quote(child)} & "
+                               "trap 'exit 0' TERM; wait"], start_new_session=True)
+    deadline = time.time() + 30
+    while not (tmp_path / "child").exists() or not (tmp_path / "child").read_text():
+        assert time.time() < deadline
+        time.sleep(0.1)
+    pid = int((tmp_path / "child").read_text())
+    launch._stop(leader, grace=1)
+    time.sleep(0.5)
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/stat") as f:
+            alive = f.read().split(") ", 1)[1][:1] != "Z"
+    except (ProcessLookupError, FileNotFoundError):
+        alive = False
+    assert not alive
+
+
+def test_touch_always_changes_the_time(tmp_path):
+    f = tmp_path / "done"
+    launch._touch(str(f))
+    t0 = os.stat(f).st_mtime_ns
+    os.utime(f, ns=(t0 + 10**12, t0 + 10**12))         # a clock ahead: still changes
+    launch._touch(str(f))
+    assert os.stat(f).st_mtime_ns != t0 + 10**12
+
+
+@needs_catalyst
+def test_sigterm_while_inshimtu_starts(tmp_path):
+    """A SIGTERM before Inshimtu watches: the done file made then is not news to
+    it, so it is touched again once Inshimtu watches; the simulation never starts."""
+    import signal
+    import time
+    slow = tmp_path / "pvpython"
+    slow.write_text(f"#!/bin/bash\nsleep 3\nexec {shlex.quote(pvbin('pvpython'))} \"$@\"\n")
+    slow.chmod(0o755)
+    out = tmp_path / "out"
+    out.mkdir()
+    cmd = [sys.executable, "-m", "inshimtu2.launch", "--pvpython", str(slow), "--finish-timeout", "120",
+           "--", sys.executable, "-c", "open('sim_ran', 'w')",
+           "--", "--watch", str(out), "--pattern", PATTERN, "--poll", "0.2",
+           "--script", os.path.join(PIPELINES, "record.py"),
+           "--catalyst-lib", os.environ.get("INSHIMTU_CATALYST_LIB", "")]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([ROOT, os.environ.get("PYTHONPATH", "")]))
+    p = subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    time.sleep(1)
+    t0 = time.time()
+    p.send_signal(signal.SIGTERM)
+    text, _ = p.communicate(timeout=180)
+    assert time.time() - t0 < 60, text
+    assert "stopping: done file" in text, text
+    assert p.returncode == 128 + signal.SIGTERM, text
+    assert not (tmp_path / "sim_ran").exists()

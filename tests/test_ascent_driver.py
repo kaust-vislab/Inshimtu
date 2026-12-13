@@ -80,6 +80,7 @@ def test_open_options(actions):
     _, fake = make(actions, comm=FakeComm(0, 2))
     opts = fake.calls[0][1]
     assert 'exceptions: "forward"' in opts and "mpi_comm: 7" in opts
+    assert 'actions_file: ""' in opts            # no stray ascent_actions.yaml takes over
 
 
 def test_actions_from_yaml_and_json(actions, tmp_path):
@@ -142,6 +143,17 @@ def test_errors_vote_no_and_raise(actions, monkeypatch):
     with pytest.raises(ExecuteError, match="bad data"):
         d.execute(1, 1.0, wavelet(), agree=lambda ok: votes.append(ok) or ok)
     assert votes == [False] and [c[0] for c in fake.calls] == ["open"]
+
+
+def test_ascent_failure_with_several_ranks_ends_the_run(actions):
+    """Past the vote, other ranks may wait for this one inside Ascent: not a
+    step error (which would carry on), but one that makes main() abort."""
+    from inshimtu2.catalyst_driver import ExecuteError
+    d, fake = make(actions, comm=FakeComm(0, 2))
+    fake.fail = True
+    with pytest.raises(RuntimeError, match="rank 0") as e:
+        d.execute(1, 1.0, wavelet(), agree=lambda ok: ok)
+    assert not isinstance(e.value, ExecuteError)
 
 
 def test_ascent_failure_is_an_execute_error(actions):
@@ -259,3 +271,18 @@ def test_ascent_images_do_not_depend_on_rank_count(tmp_path, ranks):
     assert images[1][0].std() > 5 and np.abs(images[1][0] - images[1][1]).max() > 0
     for a, b in zip(images[1], images[ranks]):
         assert np.abs(a - b).max() <= 2
+
+
+@needs_ascent
+def test_an_ascent_actions_file_in_the_directory_is_not_used(tmp_path, monkeypatch):
+    """Ascent 0.9.6 would replace --actions with ./ascent_actions.yaml."""
+    from inshimtu2.ascent_driver import AscentDriver
+    monkeypatch.chdir(tmp_path)
+    scene = ('-\n  action: "add_scenes"\n  scenes:\n    s1:\n      plots:\n        p1:\n'
+             '          type: "pseudocolor"\n          field: "RTData"\n      image_prefix: "{}_%04d"\n')
+    (tmp_path / "mine.yaml").write_text(scene.format("mine"))
+    (tmp_path / "ascent_actions.yaml").write_text(scene.format("stray"))
+    d = AscentDriver(str(tmp_path / "mine.yaml"))
+    d.execute(3, 3.0, wavelet((0, 8, 0, 8, 0, 8)))
+    d.finalize()
+    assert (tmp_path / "mine_0003.png").exists() and not (tmp_path / "stray_0003.png").exists()

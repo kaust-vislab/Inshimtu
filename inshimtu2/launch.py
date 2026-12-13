@@ -143,7 +143,19 @@ def shell_rc(rc):
     return 128 - rc if rc < 0 else rc
 
 
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _stop(proc, grace=30):
+    """Stop a child and everything it started. The leader may already have
+    exited while processes it started live on: they are stopped too."""
     if proc.poll() is None:
         _signal(proc, signal.SIGTERM)
         try:
@@ -151,6 +163,28 @@ def _stop(proc, grace=30):
         except subprocess.TimeoutExpired:
             _signal(proc, signal.SIGKILL)
             proc.wait()
+    # (a group id is not reused while the group has members; the window
+    # between this check and the signal is accepted)
+    if not _group_alive(proc.pid):
+        return
+    _signal(proc, signal.SIGTERM)
+    deadline = time.time() + grace
+    while _group_alive(proc.pid) and time.time() < deadline:
+        time.sleep(0.1)
+    if _group_alive(proc.pid):
+        _signal(proc, signal.SIGKILL)
+
+
+def _touch(path):
+    """Create or touch a file with a modification time it has not had before:
+    Inshimtu notices a done file by its time changing."""
+    try:
+        old = os.stat(path).st_mtime_ns
+    except FileNotFoundError:
+        open(path, "w").close()
+        return
+    new = max(time.time_ns(), old + 10_000_000)
+    os.utime(path, ns=(new, new))
 
 
 def main(argv=None):
@@ -170,15 +204,7 @@ def main(argv=None):
         # mpirun must not take it for the job it belongs to
         shim_env = {k: v for k, v in env.items() if not k.startswith(MPI_ENV)}
     print("inshimtu2.launch: inshimtu:", shlex.join(cmd), flush=True)
-    try:
-        # each child in its own process group: a terminal's Ctrl-C reaches them
-        # only through forward() below
-        shim = subprocess.Popen(cmd, env=shim_env, start_new_session=True)
-    except OSError as e:
-        print(f"inshimtu2.launch: cannot start Inshimtu: {e}", file=sys.stderr, flush=True)
-        shutil.rmtree(workdir, ignore_errors=True)
-        return 127
-    sim = None
+    shim = sim = None
     forwarded = {}
 
     def forward(signum, _frame):
@@ -186,32 +212,49 @@ def main(argv=None):
         # Inshimtu is told through its done file instead: a signal would also hit
         # mpirun (which turns it into an abort) or a ParaView launcher (which
         # dies of it), and either hides Inshimtu's exit code.
-        forwarded.setdefault("signal", signal.Signals(signum).name)
+        forwarded.setdefault("signal", signum)
         if sim is not None and sim.poll() is None:
             _signal(sim, signum)
-        with open(done, "w"):
-            pass
+            forwarded["to_sim"] = True
+        _touch(done)
+
+    # handlers first, so no signal falls between starting a child and knowing it
     previous = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
-        if not _wait_for(ready, shim, a.start_timeout) or forwarded:
-            if forwarded:
-                print(f"inshimtu2.launch: {forwarded['signal']} before the simulation started; "
-                      "not starting it", file=sys.stderr, flush=True)
+        try:
+            # each child in its own process group: a terminal's Ctrl-C reaches
+            # them only through forward()
+            shim = subprocess.Popen(cmd, env=shim_env, start_new_session=True)
+        except OSError as e:
+            print(f"inshimtu2.launch: cannot start Inshimtu: {e}", file=sys.stderr, flush=True)
+            return 127
+        watching = _wait_for(ready, shim, a.start_timeout)
+        if forwarded:
+            name = signal.Signals(forwarded["signal"]).name
+            print(f"inshimtu2.launch: {name} before the simulation started; not starting it",
+                  file=sys.stderr, flush=True)
+            if watching:
+                # a done file made before Inshimtu looked at it is not news to
+                # it: touch it again now that it is watching
+                _touch(done)
                 try:
                     shim.wait(timeout=a.finish_timeout)
                 except subprocess.TimeoutExpired:
                     pass
-            else:
-                print("inshimtu2.launch: Inshimtu did not start watching; not starting the simulation",
-                      file=sys.stderr, flush=True)
+            _stop(shim)
+            return 128 + forwarded["signal"]
+        if not watching:
+            print("inshimtu2.launch: Inshimtu did not start watching; not starting the simulation",
+                  file=sys.stderr, flush=True)
             _stop(shim)
             return shell_rc(shim.returncode) or 1
         scmd = simulation_command(a)
         print("inshimtu2.launch: simulation:", shlex.join(scmd), flush=True)
         sim = subprocess.Popen(scmd, env=env, start_new_session=True)
+        if forwarded and not forwarded.get("to_sim"):   # arrived while it was being started
+            _signal(sim, forwarded["signal"])
         sim_rc = sim.wait()
-        with open(done, "w"):
-            pass
+        _touch(done)
         try:
             shim_rc = shim.wait(timeout=a.finish_timeout)
         except subprocess.TimeoutExpired:

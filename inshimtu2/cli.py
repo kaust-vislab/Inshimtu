@@ -180,15 +180,31 @@ def _inside(path, root):
     return os.path.commonpath([path, root]) == root
 
 
-def _delete(item, root=None):
+def _delete(item, root=None, keep=()):
     """Delete a file and its pieces, and the piece directories left empty. Only
     under ``root`` (the watched directory): a header may name files elsewhere.
-    Problems are reported, not raised: under MPI only rank 0 deletes."""
+    Not a piece in ``keep`` (real paths another pending header names), and not a
+    file rewritten since it was handed out (``item.stats``): that newer
+    generation has not been visualized yet. Problems are reported, not raised:
+    under MPI only rank 0 deletes."""
     dirs = set()
     for f in item.pieces + [item.path]:
         if root is not None and not _inside(f, root):
             print(f"inshimtu2: not deleting {f}: outside {root}", file=sys.stderr, flush=True)
             continue
+        if f != item.path and os.path.realpath(f) in keep:
+            continue
+        if f in item.stats:
+            # stats from when it was found ready: a rewrite between then and the
+            # read is read, kept and found again (shown twice, never lost)
+            try:
+                st = os.stat(f)
+                if (st.st_ino, st.st_size, st.st_mtime_ns) != item.stats[f]:
+                    print(f"inshimtu2: not deleting {f}: rewritten since it was read",
+                          file=sys.stderr, flush=True)
+                    continue
+            except FileNotFoundError:
+                continue
         try:
             os.remove(f)
             dirs.add(os.path.dirname(f))
@@ -258,32 +274,47 @@ def _run(a, comm):
         stop.setdefault("signal", signal.Signals(signum).name)
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
 
+    def pieces_of(items_):
+        return {os.path.realpath(f) for it_ in items_ for f in it_.pieces}
+
     t_start = time.time()
     crashed = False
     processed = skipped = failed = 0
     last_arrival = None
     reason = None
     drain_until = None
+    signalled = False
 
     try:
         while True:
             items, skip, finished = [], [], False
             if rank == 0:
-                if reason is None and "signal" in stop:
-                    # a scheduler's SIGTERM leaves little time: no waiting for files
-                    reason = f"signal {stop['signal']}"
-                    drain_until = time.time()
+                if "signal" in stop and not signalled:
+                    # a scheduler's SIGTERM leaves little time: finish the step in
+                    # hand only, even during a drain the done file started
+                    signalled = True
+                    reason = f"signal {stop['signal']}" + (f" (after {reason})" if reason else "")
                     say(f"stopping: {reason}")
-                if reason is None:
+                    left = watcher.waiting()
+                    for p in left:
+                        print(f"inshimtu2: {os.path.basename(p)} not processed: stopped by a signal",
+                              file=sys.stderr, flush=True)
+                    failed += len(left)              # not visualized: not a success
+                    finished = True
+                elif reason is None:
                     reason = "replay finished" if a.replay else ending.check(last_arrival)
                     if reason:
                         drain_until = time.time() + a.drain_timeout
                         say(f"stopping: {reason}; finishing pending files")
-                ready = watcher.scan(force=a.replay)
+                ready = [] if finished else watcher.scan(force=a.replay)
                 if ready:
                     last_arrival = time.time()
+                if watcher.last_discovery is not None:
+                    # idle counts from the last file found, ready or not: a file
+                    # that never completes must not keep the run waiting forever
+                    last_arrival = max(last_arrival or 0.0, watcher.last_discovery)
                 items, skip = policy.select(ready)
-                if reason:
+                if reason and not finished:
                     left = watcher.waiting()
                     if not left:
                         finished = True
@@ -293,14 +324,25 @@ def _run(a, comm):
                                   file=sys.stderr, flush=True)
                         failed += len(left)          # not visualized: not a success
                         finished = True
+                keep = (pieces_of(items) | watcher.waiting_pieces()) if a.delete and skip else set()
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
                     if a.delete:
-                        _delete(it, a.watch)
+                        _delete(it, a.watch, keep)
                 skipped += len(skip)
             items, finished = bcast((items, finished))
 
-            for it in items:
+            halted = False
+            for i, it in enumerate(items):
+                if i and bcast(rank == 0 and "signal" in stop):
+                    # a signal between steps: the rest of this batch is not run
+                    if rank == 0:
+                        for rest in items[i:]:
+                            print(f"inshimtu2: {os.path.basename(rest.path)} not processed: "
+                                  "stopped by a signal", file=sys.stderr, flush=True)
+                    failed += len(items) - i
+                    halted = True                # the next pass records why and stops
+                    break
                 driver.release()                 # the previous step, before reading this one
                 t0 = time.time()
                 ok, data, blocks = True, None, None
@@ -361,7 +403,7 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        _delete(it, a.watch)
+                        _delete(it, a.watch, pieces_of(items[i + 1:]) | watcher.waiting_pieces())
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
@@ -372,7 +414,7 @@ def _run(a, comm):
                 say(f"step {it.step} <- {os.path.basename(it.path)} "
                     f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
 
-            if finished:
+            if finished and not halted:
                 break
             if not items:
                 time.sleep(a.poll)
@@ -393,6 +435,7 @@ def _run(a, comm):
         perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
                      ended_because=reason, ranks=size)
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
+    failed = bcast(failed)          # rank 0 also counts files never handed out
     return 0 if failed == 0 else 1
 
 

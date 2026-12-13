@@ -2,7 +2,8 @@
 
 Written to $INSHIMTU_TEST_RECORD (default record.jsonl) by rank 0, and to
 <that>.rankN by rank N > 0: what each rank holds. Arguments: channel=<name>
-(default grid); live=<host:port> connects to a Catalyst Live client there.
+(default grid); sleep=<s> makes each step take that long; live=<host:port>
+connects to a Catalyst Live client there.
 """
 import json
 import os
@@ -12,10 +13,13 @@ from paraview.catalyst import get_args
 from paraview.simple import TrivialProducer
 
 channel = "grid"
+pause = 0.0
 live_url = None
 for a in get_args():
     if a.startswith("channel="):
         channel = a.split("=", 1)[1]
+    elif a.startswith("sleep="):
+        pause = float(a.split("=", 1)[1])
     elif a.startswith("live="):
         live_url = a.split("=", 1)[1]
 
@@ -29,7 +33,9 @@ producer = TrivialProducer(registrationName=channel)
 
 
 def catalyst_execute(info):
+    import time
     from vtkmodules.vtkParallelCore import vtkMultiProcessController
+    time.sleep(pause)
     producer.UpdatePipeline(info.time)
     di = producer.GetDataInformation()
     pdi = di.GetPointDataInformation()

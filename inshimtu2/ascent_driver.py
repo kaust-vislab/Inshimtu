@@ -45,6 +45,9 @@ class AscentDriver:
         self.actions = load_actions(self.conduit, actions)
         opts = self.conduit.Node()
         opts["exceptions"] = "forward"       # errors as Python exceptions, not aborts
+        # Ascent otherwise replaces the actions given to execute() with an
+        # ascent_actions.json/.yaml it finds in the working directory
+        opts["actions_file"] = ""
         for key, value in (options or {}).items():
             opts[key] = value
         if comm is not None:
@@ -84,6 +87,11 @@ class AscentDriver:
             self.ascent.publish(mesh)
             self.ascent.execute(self.actions)
         except Exception as e:
+            if self.size > 1:
+                # past the vote: other ranks may be waiting in Ascent's
+                # compositing for this one. Not a step error: the run ends
+                # (main() aborts every rank).
+                raise RuntimeError(f"Ascent failed on rank {self.rank}: {e}") from e
             raise ExecuteError(f"Ascent failed: {e}") from e
         t2 = time.time()
         self._held = (mesh, keep, data)
