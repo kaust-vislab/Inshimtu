@@ -209,9 +209,11 @@ gives it), so each file is read once in total and the Catalyst script sees the
 data spread over the ranks, as from a parallel simulation. A reader that cannot
 split its data is read by rank 0 alone.
 
-A Catalyst script that fails on every rank fails that step and the run goes on.
-One that fails on some ranks only ends the run (a fatal error): those ranks'
-pipelines no longer match the others', and the next step could hang.
+With several ranks, a Catalyst script that fails ends the run (a fatal error),
+whether it failed on some ranks or on all: nothing shows that the ranks'
+pipelines still match (with several `--script`, ParaView may have disabled a
+different one on each rank), and the next step could hang. With one rank it fails
+that step only.
 
 ## Ascent
 
@@ -279,11 +281,13 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
   `lag` (first seen until done).
 
-Both JSON files carry the launch's `run_id` and `started_utc`. A launch stopped
-before it starts logging leaves the previous launch's files: a summary whose
-`run_id` is not the metadata's, or whose `started_utc` is before your job
-started, is not this launch's. A fresh `--perf-dir` per launch avoids the
-question.
+Both JSON files carry the launch's `run_id` and `started_utc`, and under Slurm
+`launch`: the job id, step id and restart count. A launch stopped before it
+starts logging leaves the previous launch's files: a summary whose `run_id` is
+not the metadata's, or whose `started_utc` is before your job started, is not
+this launch's. A requeued job's attempts share the job id and start time, so
+compare `launch` with your own attempt's (`SLURM_RESTART_COUNT`), or, simplest,
+give each launch a fresh `--perf-dir`.
 
 ## Deleting
 
@@ -301,10 +305,19 @@ workflow has been checked.
   again under the name stops the cleanup of the pieces; only one that appears
   in the instant between that check and a piece's removal is not seen), and an
   interrupted cleanup leaves pieces without a header, never a header without
-  its pieces. A run that is stopped while a file is claimed leaves that name;
-  the next run in the directory puts it back (and processes it again) if the
-  name is free, or reports it if a newer file has the name. (One Inshimtu per
-  watched directory: the check that a claim's run has ended looks at this
+  its pieces. A header stays if one of its pieces was rewritten since the step
+  was read (the watcher counts that as a new step, found through the header);
+  a piece rewritten in the instant after the header went is kept, but no
+  header names it. A claim never replaces an earlier claim of the same name.
+  A run that is stopped while a file is claimed leaves that name; the next run
+  with `--delete` in the directory puts it back (and processes it again) if the
+  name is free, or reports it if a newer file has the name; a run without
+  `--delete` changes nothing there and reports it. It looks in every
+  subdirectory, with or without `--recursive`, since pieces are often in one.
+  A claimed symbolic link is put back as the link. A claim whose process
+  may still be running is left alone and reported; a process with that pid
+  whose command line does not mention Inshimtu is not that run. (One Inshimtu
+  per watched directory: the check that a claim's run has ended looks at this
   node's processes.)
 * A file the simulation rewrote under the same name meanwhile is kept, if the
   simulation replaces it (a new file, or writing it again after closing it). A

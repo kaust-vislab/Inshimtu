@@ -13,8 +13,10 @@ def test_logs_of_ranks_an_earlier_run_had_are_removed(tmp_path):
     log.metadata(ranks=2)
     log.step(step=1)
     log.summary(processed=1)
-    assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl", "rank_00001.jsonl"]
+    # rank 1's old log too: this run's rank 1 opens its own after rank 0 cleared
+    assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
     log1 = PerfLog(str(tmp_path), rank=1)                    # rank 1 of this run: its own log
+    assert (steps / "rank_00001.jsonl").read_text() == ""
     log1.summary(processed=99)                               # must not write the summary
     assert json.loads((tmp_path / "inshimtu_timers" / "summary.json").read_text())["processed"] == 1
 
@@ -42,3 +44,46 @@ def test_a_new_start_leaves_nothing_of_an_earlier_larger_run(tmp_path):
     PerfLog(str(tmp_path), rank=0, size=1)                  # before anything can fail
     assert not (timers / "metadata.json").exists()
     assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
+
+
+def test_a_new_start_clears_every_rank_log_before_any_rank_opens_one(tmp_path):
+    """Same rank count: rank 1's old log must not stand beside this run's
+    summary if this run stops before rank 1 reopens it."""
+    steps = tmp_path / "inshimtu_timers" / "steps"
+    steps.mkdir(parents=True)
+    (steps / "rank_00001.jsonl").write_text('{"old": 1}\n')
+    order = []
+
+    class Comm:
+        def Barrier(self):
+            order.append(sorted(p.name for p in steps.iterdir()))
+    PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
+    assert order == [[]]                    # cleared before the barrier, nothing opened yet
+    assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
+
+
+def test_the_batch_attempt_is_recorded(tmp_path, monkeypatch):
+    """A requeued job's attempts share the job id and start time."""
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    monkeypatch.delenv("SLURM_STEP_ID", raising=False)
+    log = PerfLog(str(tmp_path), rank=0)
+    log.metadata()
+    log.summary(processed=0)
+    for name in ("metadata.json", "summary.json"):
+        rec = json.loads((tmp_path / "inshimtu_timers" / name).read_text())
+        assert rec["launch"] == {"slurm_job_id": "123", "slurm_restart_count": "2"}
+
+
+def test_the_summary_is_written_when_the_step_log_cannot_close(tmp_path):
+    import pytest
+    log = PerfLog(str(tmp_path), rank=0)
+
+    class Full:
+        def close(self):
+            raise OSError(27, "File too large")
+    log._steps.close()
+    log._steps = Full()
+    with pytest.raises(OSError, match="too large"):
+        log.summary(processed=3, complete=False)
+    assert json.loads((tmp_path / "inshimtu_timers" / "summary.json").read_text())["processed"] == 3

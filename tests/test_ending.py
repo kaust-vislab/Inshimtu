@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 
@@ -271,3 +272,16 @@ def test_a_done_file_published_again_with_the_same_time_ends(tmp_path):
     os.utime(new, ns=(10**18, 10**18))
     os.replace(new, done)
     assert e.check() is not None
+
+
+def test_a_process_whose_name_is_not_utf8_is_alive(tmp_path):
+    import subprocess
+    from inshimtu2.ending import _alive
+    exe = os.path.join(os.fsencode(str(tmp_path)), b"\xe9\xe9\xe9sleep")
+    os.symlink(shutil.which("sleep"), exe)
+    p = subprocess.Popen([exe, "30"])
+    try:
+        assert _alive(p.pid)
+    finally:
+        p.kill()
+        p.wait()

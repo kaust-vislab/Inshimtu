@@ -7,7 +7,8 @@
   it ended, and ``complete`` (false after a fatal error or a failed finalize: the
   counts are then not the whole run);
 
-Both carry the launch's ``run_id`` and ``started_utc``: a summary whose
+Both carry the launch's ``run_id``, ``started_utc`` and ``launch`` (Slurm job,
+step and restart count, when set): a summary whose
 ``run_id`` is not the metadata's, or that started before the batch job did, is
 from an earlier launch (one stopped before it could clear them).
 * ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
@@ -26,25 +27,32 @@ SCHEMA_VERSION = 1
 
 
 class PerfLog:
-    def __init__(self, perf_dir, rank=0, size=None):
+    def __init__(self, perf_dir, rank=0, size=None, comm=None):
         self.rank = rank
         self.run_id = uuid.uuid4().hex                    # rank 0's is the one written
         self.started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # which batch attempt this is (a requeued job's attempts share the rest)
+        self.launch = {k.lower(): os.environ[k] for k in
+                       ("SLURM_JOB_ID", "SLURM_STEP_ID", "SLURM_RESTART_COUNT") if k in os.environ}
         self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
         self._steps = None
         if self.dir:
             os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
             if rank == 0:
                 # nothing of an earlier run may stand beside this run's logs,
-                # even if this one fails before writing its own: its summary,
-                # metadata, and the logs of ranks this run does not have
+                # even if this one fails before writing its own: its summary
+                # and metadata
                 for name in ("summary.json", "metadata.json"):
                     try:
                         os.remove(os.path.join(self.dir, name))
                     except FileNotFoundError:
                         pass
-                if size is not None:
-                    _remove_rank_logs(os.path.join(self.dir, "steps"), size)
+                # and every rank's log: one this run's rank never reopens (it
+                # stopped first) must not pass for this run's
+                _remove_rank_logs(os.path.join(self.dir, "steps"), 0)
+        if comm is not None and self.dir:
+            comm.Barrier()                   # rank 0 has cleared, before any rank opens
+        if self.dir:
             self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
 
     def metadata(self, **fields):
@@ -60,6 +68,7 @@ class PerfLog:
             "host": {"hostname": socket.gethostname(), "platform": platform.platform()},
             "run_id": self.run_id,
             "started_utc": self.started_utc,
+            "launch": self.launch,
         }
         record.update(fields)
         _write_json(os.path.join(self.dir, "metadata.json"), record)
@@ -73,13 +82,19 @@ class PerfLog:
             self._steps.flush()
 
     def summary(self, **fields):
+        error = None
         if self._steps:
-            self._steps.close()
+            try:
+                self._steps.close()
+            except OSError as e:
+                error = e                    # the summary still goes out, then this
             self._steps = None
         if self.dir and self.rank == 0:
             _write_json(os.path.join(self.dir, "summary.json"),
                         {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
-                         "started_utc": self.started_utc, **fields})
+                         "started_utc": self.started_utc, "launch": self.launch, **fields})
+        if error is not None:
+            raise error
 
 
 def _write_json(path, obj):
@@ -91,7 +106,7 @@ def _write_json(path, obj):
 
 
 def _remove_rank_logs(steps, ranks):
-    """Remove the step logs of ranks ``ranks`` and up (an earlier, larger run's)."""
+    """Remove the step logs of ranks ``ranks`` and up (0: all of them)."""
     for name in os.listdir(steps):
         if name.startswith("rank_") and name.endswith(".jsonl"):
             try:

@@ -81,9 +81,10 @@ def _alive(pid):
         return True
     # a zombie child still answers kill(0); check its state where /proc exists
     try:
-        with open(f"/proc/{pid}/stat") as f:
-            # after the last ") ": the name in between may contain one
-            return f.read().rsplit(") ", 1)[1][:1] != "Z"
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            # after the last ") ": the name in between may contain one (and
+            # any bytes, not only UTF-8)
+            return f.read().rsplit(b") ", 1)[1][:1] != b"Z"
     except (OSError, IndexError):
         return True
 
