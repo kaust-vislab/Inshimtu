@@ -1,7 +1,7 @@
 {
     "input": {
       "watch": {
-        "directory_path": "/scratch/kressjm/inshimtu-paper/runs/gray-scott-1024grid-256procs",
+        "directory_path": "/path/to/runs/gray-scott-1024grid-256procs",
         "files_regex": ".*_step-\\d+\\.pvti"
       }
     },
@@ -14,7 +14,7 @@
         ]
       },
     "control": {
-      "catalyst_lib": "/scratch/kressjm/inshimtu-paper/paraview/build/install/lib/catalyst",
+      "catalyst_lib": "/path/to/paraview/install/lib/catalyst",
       "done_watchfile": "testing.done",
       "initial_connection_wait_secs": 0,
       "catalyst_inporter_nodes": [ 

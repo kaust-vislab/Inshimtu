@@ -34,12 +34,12 @@ cmake ../paraview-superbuild -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBUI
 
 # Inshimtu build #
 
-export PATH=/scratch/kressjm/inshimtu-paper/paraview/build/install/bin:$PATH
-export ParaView_DIR=/scratch/kressjm/inshimtu-paper/paraview/build/install
+export PATH=${PARAVIEW_INSTALL}/bin:$PATH
+export ParaView_DIR=${PARAVIEW_INSTALL}
 cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-      -Dcatalyst_DIR=/scratch/kressjm/inshimtu-paper/paraview/build/install/lib/cmake/catalyst-2.0 \
-      -DVTK_DIR=/scratch/kressjm/inshimtu-paper/paraview/build/install/lib/cmake/paraview-5.13/vtk  \
-      -DBOOST_ROOT=/scratch/kressjm/inshimtu-paper/boost_1_85_0 \
+      -Dcatalyst_DIR=${PARAVIEW_INSTALL}/lib/cmake/catalyst-2.0 \
+      -DVTK_DIR=${PARAVIEW_INSTALL}/lib/cmake/paraview-5.13/vtk  \
+      -DBOOST_ROOT=${BOOST_ROOT} \
       -DBoost_NO_BOOST_CMAKE=TRUE \
       -DBoost_NO_SYSTEM_PATHS=TRUE \
       ../.
@@ -51,12 +51,12 @@ export CXX=/usr/bin/g++-13
 export CC=/usr/bin/gcc-13
 ccmake -DCMAKE_INSTALL_PREFIX=../install \
   -DENABLE_TIMERS=ON \
-  -Dcatalyst_DIR=/scratch/kressjm/inshimtu-paper/paraview/build/install/lib/cmake/catalyst-2.0 \
-  -DVTK_DIR=/scratch/kressjm/inshimtu-paper/paraview/build/install/lib/cmake/paraview-5.13/vtk \
+  -Dcatalyst_DIR=${PARAVIEW_INSTALL}/lib/cmake/catalyst-2.0 \
+  -DVTK_DIR=${PARAVIEW_INSTALL}/lib/cmake/paraview-5.13/vtk \
   ../.
 
 - to run, export the following:
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/scratch/kressjm/inshimtu-paper/paraview/build/install/lib
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${PARAVIEW_INSTALL}/lib
 
 ## Ibex CPU Build ##
 
