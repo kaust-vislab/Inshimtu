@@ -88,6 +88,10 @@ class PerfLog:
                 self._steps.close()
             except OSError as e:
                 error = e                    # the summary still goes out, then this
+                # the step records are not all there: not a complete run (why it
+                # ended, and whether Catalyst finalized, stay as they are)
+                fields["complete"] = False
+                fields["step_log_error"] = f"{type(e).__name__}: {e}"
             self._steps = None
         if self.dir and self.rank == 0:
             _write_json(os.path.join(self.dir, "summary.json"),

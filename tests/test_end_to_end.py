@@ -207,16 +207,36 @@ def test_overwritten_file_is_processed_each_time(tmp_path):
                     background=True)
     wait_until_watching(tmp_path, proc)
     src = os.path.join(GS, "grayScott_step-000010", "grayScott_step-000010_0.vti")
-    for _ in range(3):
+    for i in range(3):
         tmp = w / "tmp.part"
         shutil.copy(src, tmp)
         os.replace(tmp, w / "last.vti")
         os.utime(w / "last.vti")
-        time.sleep(1.5)
+        # the next generation only once this one was processed (rewrites
+        # between two scans may be seen as one)
+        deadline = time.time() + 60
+        while len(records(rec)) <= i:
+            assert time.time() < deadline and proc.poll() is None, f"generation {i} not processed"
+            time.sleep(0.1)
     done.write_text("")
     out, _ = finish(proc)
     assert proc.returncode == 0, out
     assert [x["step"] for x in records(rec)] == [0, 1, 2]
+
+
+def test_with_one_rank_a_script_failure_ends_the_run(tmp_path):
+    """ParaView disables a script that raised: later steps would fail without
+    it running, so the run ends at the first failure."""
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS[:3]:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--script-arg", "fail=0", "--perf-dir", str(tmp_path / "perf"))
+    assert p.returncode != 0
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["processed"] == 0 and s["complete"] is False, s
+    assert "catalyst_execute failed" in s["ended_because"], s
 
 
 def test_other_formats_go_through_paraview_readers(tmp_path):
@@ -289,7 +309,7 @@ def test_with_several_ranks_a_script_failure_ends_the_run(tmp_path, fail):
     assert p.returncode != 0
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 0
-    assert s["complete"] is False and "several ranks" in s["ended_because"], s
+    assert s["complete"] is False and "CatalystFailed" in s["ended_because"], s
 
 
 def test_wrf_replay(tmp_path):
@@ -502,7 +522,11 @@ def test_signal_cuts_a_done_file_drain_short(tmp_path):
     (w / "grayScott_step-000010.pvti").write_text('<?xml version="1.0"?>\n<VTKFile>')
     time.sleep(1)
     done.write_text("")
-    time.sleep(3)                     # (output is held back: nothing to wait for)
+    # the drain has begun once the ready file says so (stdout is held back)
+    deadline = time.time() + 60
+    while "stopping: done file" not in (tmp_path / "ready").read_text():
+        assert time.time() < deadline and proc.poll() is None, "the drain never began"
+        time.sleep(0.1)
     t0 = time.time()
     signal_group(proc, signal.SIGTERM)
     out, _ = finish(proc, timeout=60)

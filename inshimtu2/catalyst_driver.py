@@ -25,12 +25,14 @@ class ExecuteError(Exception):
     """A step could not be handed to Catalyst; the run can go on."""
 
 
-class PipelinesDiverged(RuntimeError):
-    """catalyst_execute failed with several ranks: nothing shows that the
-    ranks' pipelines still match (ParaView may have disabled a different
-    script on each), so the run cannot go on: the next step's collectives
-    could hang. Every rank raises it together."""
+class CatalystFailed(RuntimeError):
+    """catalyst_execute failed: the run cannot go on. ParaView disables a
+    script that raised, for the rest of the session (later steps fail without
+    running it), and with several ranks nothing shows that their pipelines
+    still match (the next step's collectives could hang). With several ranks
+    every rank raises it together."""
     agreed = True
+
 
 
 class Driver:
@@ -74,7 +76,8 @@ class Driver:
         that no rank enters ``catalyst_execute`` alone.
 
         Returns the seconds spent describing the data and in ``catalyst_execute``.
-        Raises ExecuteError if this step could not be run.
+        Raises ExecuteError if this step could not be described (the run can
+        go on), CatalystFailed if catalyst_execute failed (it cannot).
         """
         t0 = time.time()
         ex = self.conduit.Node()
@@ -113,14 +116,14 @@ class Driver:
         except Exception as e:  # the bindings raise ValueError for a failed status
             error = f"catalyst_execute failed: {e}"
         if agree is not None and not agree(error is None):
-            # with several ranks, a failed execute ends the run, on every rank
-            # or some: even when all failed, each may have failed in another
-            # script (with several --script) or at another point of one
-            raise PipelinesDiverged(
-                f"step {step}: catalyst_execute failed with several ranks"
-                + (f" (here: {error})" if error else " (on another rank)"))
+            # with several ranks, on every rank or some: even when all failed,
+            # each may have failed in another script or at another point
+            raise CatalystFailed(f"step {step}: "
+                                 + (error if error else "catalyst_execute failed on another rank"))
         if error:
-            raise ExecuteError(error)
+            # one rank: ParaView has disabled the script that raised, so later
+            # steps would only fail without it running
+            raise CatalystFailed(f"step {step}: {error}")
         t2 = time.time()
         return t1 - t0, t2 - t1
 

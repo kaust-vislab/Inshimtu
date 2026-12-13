@@ -106,7 +106,6 @@ def test_composite_without_data_on_this_rank(make):
 
 
 def test_unsupported_data_raises_execute_error_and_ranks_agree_first(make):
-    from inshimtu2.catalyst_driver import ExecuteError
     from vtkmodules.vtkCommonDataModel import vtkHyperTreeGrid
     d, fake = make(scripts=[])
     votes = []
@@ -120,7 +119,6 @@ def test_any_error_describing_the_data_still_reaches_the_vote(make, monkeypatch)
     """Under MPI the other ranks wait in the vote: an unexpected error on one
     rank must vote 'no', not skip the vote."""
     from inshimtu2 import blueprint
-    from inshimtu2.catalyst_driver import ExecuteError
 
     def broken(ds, mesh):
         raise ValueError("numpy said no")
@@ -133,18 +131,12 @@ def test_any_error_describing_the_data_still_reaches_the_vote(make, monkeypatch)
 
 
 def test_another_rank_saying_no_stops_this_one(make):
-    from inshimtu2.catalyst_driver import ExecuteError
     d, fake = make(scripts=[])
     with pytest.raises(ExecuteError, match="another rank"):
         d.execute(1, 1.0, wavelet(), agree=lambda ok: False)
     assert not any(c[0] == "execute" for c in fake.calls)
 
 
-def test_catalyst_execute_failure_is_an_execute_error(make):
-    from inshimtu2.catalyst_driver import ExecuteError
-    d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
-    with pytest.raises(ExecuteError, match="catalyst_execute failed"):
-        d.execute(1, 1.0, wavelet())
 
 
 def test_execute_returns_two_durations(make):
@@ -225,9 +217,10 @@ def test_release_drops_the_last_step(make):
 def test_a_failed_execute_keeps_what_catalyst_was_given(make):
     """execute installs the input before the scripts run: a script error after
     that must not free the memory ParaView points into."""
+    from inshimtu2.catalyst_driver import CatalystFailed
     d, fake = make(FakeCatalyst(fail_execute=True), scripts=[])
     data = wavelet()
-    with pytest.raises(ExecuteError):
+    with pytest.raises(CatalystFailed):            # finalize still runs, and may use it
         d.execute(1, 1.0, data)
     assert d._held is not None and d._held[2] is data and d._held[0] is fake.calls[-1][1]
 
@@ -235,14 +228,14 @@ def test_a_failed_execute_keeps_what_catalyst_was_given(make):
 def test_with_several_ranks_a_script_failing_on_another_rank_ends_the_run(make):
     """This rank's script ran, another's failed: the pipelines differ, so the
     run cannot go on (the next step's collectives would not match)."""
-    from inshimtu2.catalyst_driver import PipelinesDiverged
+    from inshimtu2.catalyst_driver import CatalystFailed
     d, _ = make(scripts=[])
     votes = []
 
     def agree(ok):          # describe agreed; execute: not on every rank
         votes.append(ok)
         return ok and len(votes) == 1
-    with pytest.raises(PipelinesDiverged, match="several ranks .on another rank"):
+    with pytest.raises(CatalystFailed, match="failed on another rank"):
         d.execute(1, 1.0, wavelet(), agree=agree)
     assert votes == [True, True]
 
@@ -250,15 +243,18 @@ def test_with_several_ranks_a_script_failing_on_another_rank_ends_the_run(make):
 def test_with_several_ranks_a_script_failing_everywhere_ends_the_run_too(make):
     """All failed, but each rank may have failed in another script (or at
     another point): nothing shows the pipelines still match."""
-    from inshimtu2.catalyst_driver import PipelinesDiverged
+    from inshimtu2.catalyst_driver import CatalystFailed
     d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
     votes = []
-    with pytest.raises(PipelinesDiverged, match="returned 3"):
+    with pytest.raises(CatalystFailed, match="returned 3"):
         d.execute(1, 1.0, wavelet(), agree=lambda ok: votes.append(ok) or ok)
     assert votes == [True, False]
 
 
-def test_with_one_rank_a_script_failure_fails_the_step_only(make):
+def test_with_one_rank_a_script_failure_ends_the_run_too(make):
+    """ParaView disables a script that raised, for the rest of the session:
+    later steps would fail without it running (probed with ParaView 6.2.1)."""
+    from inshimtu2.catalyst_driver import CatalystFailed
     d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
-    with pytest.raises(ExecuteError, match="returned 3"):
+    with pytest.raises(CatalystFailed, match="returned 3"):
         d.execute(1, 1.0, wavelet())
