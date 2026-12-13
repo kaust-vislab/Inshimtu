@@ -5,8 +5,8 @@
 * ``metadata.json`` (rank 0): version, command line, options, Catalyst library;
 * ``summary.json`` (rank 0): files processed and skipped, wall time, why it ended;
 * ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
-  ``wait_ready`` (first seen to ready), ``read``, ``wrap`` (Blueprint),
-  ``execute`` (Catalyst), ``delete``, and ``lag`` (first seen to done).
+  ``read``, ``wrap`` (Blueprint), ``execute`` (Catalyst), ``delete``, and on rank 0
+  only ``wait_ready`` (first seen to ready) and ``lag`` (first seen to done).
 """
 import json
 import os

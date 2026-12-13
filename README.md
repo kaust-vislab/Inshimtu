@@ -108,20 +108,22 @@ A matching file is read only when all of these hold:
   for a file rewritten under the same name, the marker must be written again.
 
 A file the simulation rewrites under the same name (one output file overwritten
-every step) is processed again each time it changes.
+every step) is processed again each time a scan finds it changed: two rewrites
+between scans are seen as one. When every step must be processed, write a new
+name per step.
 
 ## Options
 
 | Option | Meaning |
 | :--- | :--- |
 | `--watch DIR` | directory the simulation writes into (`--recursive` for subdirectories) |
-| `--pattern RE` | regular expression for the whole file name. Named group `step`, else group 1, is the step; named group `time`, if present, the time. With no step in the name, files are numbered from 0 in name order (numbers by value) |
+| `--pattern RE` | regular expression for the whole file name. Named group `step`, else group 1 if it has no name, is the step; named group `time`, if present, the time. With no step in the name, files are numbered from 0 in the order they are found (name order, numbers by value, among files found in the same scan) |
 | `--existing` | also process matching files already there at start |
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
 | `--pid P` | stop when process `P` exits (same node) |
 | `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
-| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not) |
+| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
 | `--replay` | process the files already there, then stop |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
@@ -243,9 +245,10 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 
 * `metadata.json`: version, command line, options, the Catalyst library;
 * `summary.json`: files processed, skipped and failed, wall time, why it stopped;
-* `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds:
-  `wait_ready` (first seen until complete), `read`, `wrap` (describing the data),
-  `execute` (Catalyst), `delete`, and on rank 0 `lag` (first seen until done).
+* `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
+  `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
+  only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
+  `lag` (first seen until done).
 
 ## Tests
 

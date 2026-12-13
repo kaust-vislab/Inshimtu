@@ -449,7 +449,7 @@ class _FakeData:
         return None
 
 
-def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None):
+def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None):
     """Run cli.main in-process. ``scans`` is a list of (ready steps, waiting
     steps) per scan, or a callable returning that; the last entry repeats."""
     import os
@@ -502,7 +502,7 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None):
     monkeypatch.setattr(cli, "_comm", lambda mode: None)
     monkeypatch.setattr(cli, "Driver", FakeDriver)
     monkeypatch.setattr(cli, "Watcher", FakeWatcher)
-    monkeypatch.setattr(cli, "read", lambda path, rank=0, size=1: _FakeData())
+    monkeypatch.setattr(cli, "read", read or (lambda path, rank=0, size=1: _FakeData()))
     if ending is not None:
         monkeypatch.setattr(cli, "Ending", ending)
     rc = cli.main(["--watch", str(tmp_path), "--pattern", "x", "--script", __file__,
@@ -546,3 +546,28 @@ def test_idle_is_judged_after_the_scan_that_found_a_file(tmp_path, monkeypatch):
     rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([2], []), ([], [])],
                                  "--idle", "1", ending=FakeEnding)
     assert executed == [1, 2] and rc == 0
+
+
+def test_replay_held_steps_keep_their_pieces(tmp_path, monkeypatch):
+    """Step 3 is held for step 2 while step 1 runs; with --delete, a block
+    file both name must outlive step 1."""
+    shared = tmp_path / "shared.vti"
+    shared.write_text("x")
+    from inshimtu2 import watch
+    real_item = watch.Item
+
+    def item_with_pieces(**kw):
+        kw.setdefault("pieces", []).append(str(shared))
+        return real_item(**kw)
+    monkeypatch.setattr(watch, "Item", item_with_pieces)
+    reads = []
+
+    def read(path, rank=0, size=1):
+        if not shared.exists():
+            raise OSError("block file gone")
+        reads.append(path)
+        return _FakeData()
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 3], [2]), ([2], [])],
+                                 "--replay", "--delete", read=read)
+    assert executed == [1, 2, 3] and rc == 0
+    assert not shared.exists()                           # deleted after the last step
