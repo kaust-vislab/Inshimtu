@@ -3,6 +3,7 @@ in the nodes it passes, and how it reports a step that cannot run."""
 import pytest
 
 from conftest import needs_vtk
+from inshimtu2.catalyst_driver import ExecuteError
 
 pytestmark = needs_vtk
 
@@ -219,3 +220,32 @@ def test_release_drops_the_last_step(make):
     d.execute(1, 1.0, wavelet())
     d.release()
     assert d._held is None
+
+
+def test_a_failed_execute_keeps_what_catalyst_was_given(make):
+    """execute installs the input before the scripts run: a script error after
+    that must not free the memory ParaView points into."""
+    d, fake = make(FakeCatalyst(fail_execute=True), scripts=[])
+    data = wavelet()
+    with pytest.raises(ExecuteError):
+        d.execute(1, 1.0, data)
+    assert d._held is not None and d._held[2] is data and d._held[0] is fake.calls[-1][1]
+
+
+def test_execute_outcome_is_agreed_by_all_ranks(make):
+    """A script failing on another rank only: this rank fails the step too,
+    so no rank goes on to a collective the others skip."""
+    d, _ = make(scripts=[])
+    votes = []
+
+    def agree(ok):
+        votes.append(ok)
+        return ok and len(votes) == 1              # describe agreed, execute not
+    with pytest.raises(ExecuteError, match="another rank"):
+        d.execute(1, 1.0, wavelet(), agree=agree)
+    assert votes == [True, True]
+    d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
+    votes.clear()
+    with pytest.raises(ExecuteError, match="returned 3"):
+        d.execute(1, 1.0, wavelet(), agree=lambda ok: votes.append(ok) or ok)
+    assert votes == [True, False]

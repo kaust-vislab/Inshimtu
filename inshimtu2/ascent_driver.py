@@ -83,6 +83,8 @@ class AscentDriver:
         if not ok:
             raise ExecuteError(problem or "another rank could not describe its data")
         t1 = time.time()
+        # Ascent may point into this memory from publish on, failure or not
+        self._held = (mesh, keep, data)
         try:
             self.ascent.publish(mesh)
             self.ascent.execute(self.actions)
@@ -94,7 +96,6 @@ class AscentDriver:
                 raise RuntimeError(f"Ascent failed on rank {self.rank}: {e}") from e
             raise ExecuteError(f"Ascent failed: {e}") from e
         t2 = time.time()
-        self._held = (mesh, keep, data)
         return t1 - t0, t2 - t1
 
     def _domain(self, mesh, ds, domain_id, step, sim_time):

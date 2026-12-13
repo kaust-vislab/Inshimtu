@@ -6,6 +6,7 @@ the simulation had been instrumented. Run it beside the simulation under pvpytho
 (one rank) or pvbatch (MPI), with Catalyst's Python bindings on PYTHONPATH.
 """
 import argparse
+import math
 import os
 import re
 import shutil
@@ -19,7 +20,7 @@ from .catalyst_driver import Driver, ExecuteError, data_time
 from .ending import Ending
 from .perf import PerfLog
 from .reader import read
-from .watch import Watcher
+from .watch import Watcher, file_generation
 
 
 def parse_args(argv=None):
@@ -99,6 +100,10 @@ def parse_args(argv=None):
         p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):
         p.error("say when to stop: --done, --pid, --slurm-job, --idle or --replay")
+    for name in ("settle", "idle", "drain_timeout", "poll"):
+        v = getattr(a, name)
+        if v is not None and not math.isfinite(v):
+            p.error(f"--{name.replace('_', '-')} must be a finite number")
     for name in ("settle", "idle", "drain_timeout"):
         v = getattr(a, name)
         if v is not None and v < 0:
@@ -180,6 +185,36 @@ def _inside(path, root):
     return os.path.commonpath([path, root]) == root
 
 
+def _remove_if_unchanged(f, expected):
+    """Remove ``f`` only if it is still the generation handed out (stats from
+    when it was found ready): a newer one has not been visualized yet. There is
+    no atomic compare-and-delete, so the file is first claimed by a rename. A
+    file the simulation writes under the name after that is a new file, and is
+    not touched; a claimed file that turns out newer is linked back, unless an
+    even newer one has taken the name. Returns whether it was removed."""
+    # (in the watched directory: a pattern such as '.*' may see it for the
+    # moment it exists, and finds it gone at the next scan)
+    claim = f"{f}.inshimtu-deleting-{os.getpid()}"
+    os.rename(f, claim)                      # FileNotFoundError: already gone
+    if file_generation(claim) == expected:   # a rename keeps inode, size and mtime
+        os.remove(claim)
+        return True
+    print(f"inshimtu2: not deleting {f}: rewritten since it was read", file=sys.stderr, flush=True)
+    try:
+        os.link(claim, f)                    # never replaces a file already there
+    except FileExistsError:
+        pass                                 # an even newer one: that one is kept
+    except OSError:                          # no hard links on this file system
+        if not os.path.exists(f):
+            os.rename(claim, f)
+            return False
+    try:
+        os.remove(claim)
+    except FileNotFoundError:
+        pass
+    return False
+
+
 def _delete(item, root=None, keep=()):
     """Delete a file and its pieces, and the piece directories left empty. Only
     under ``root`` (the watched directory): a header may name files elsewhere.
@@ -192,22 +227,16 @@ def _delete(item, root=None, keep=()):
         if root is not None and not _inside(f, root):
             print(f"inshimtu2: not deleting {f}: outside {root}", file=sys.stderr, flush=True)
             continue
-        if f != item.path and os.path.realpath(f) in keep:
+        if os.path.realpath(f) in keep:     # another selected or pending header needs it
             continue
-        if f in item.stats:
-            # stats from when it was found ready: a rewrite between then and the
-            # read is read, kept and found again (shown twice, never lost)
-            try:
-                st = os.stat(f)
-                if (st.st_ino, st.st_size, st.st_mtime_ns) != item.stats[f]:
-                    print(f"inshimtu2: not deleting {f}: rewritten since it was read",
-                          file=sys.stderr, flush=True)
-                    continue
-            except FileNotFoundError:
-                continue
         try:
-            os.remove(f)
-            dirs.add(os.path.dirname(f))
+            if f in item.stats:
+                removed = _remove_if_unchanged(f, item.stats[f])
+            else:
+                os.remove(f)
+                removed = True
+            if removed:
+                dirs.add(os.path.dirname(f))
         except FileNotFoundError:
             pass
         except OSError as e:
@@ -284,6 +313,7 @@ def _run(a, comm):
     reason = None
     drain_until = None
     signalled = False
+    held = []                    # replay: ready steps waiting for an earlier one
 
     try:
         while True:
@@ -295,17 +325,13 @@ def _run(a, comm):
                     signalled = True
                     reason = f"signal {stop['signal']}" + (f" (after {reason})" if reason else "")
                     say(f"stopping: {reason}")
-                    left = watcher.waiting()
+                    left = watcher.waiting() + [it.path for it in held]
                     for p in left:
                         print(f"inshimtu2: {os.path.basename(p)} not processed: stopped by a signal",
                               file=sys.stderr, flush=True)
                     failed += len(left)              # not visualized: not a success
+                    held = []
                     finished = True
-                elif reason is None:
-                    reason = "replay finished" if a.replay else ending.check(last_arrival)
-                    if reason:
-                        drain_until = time.time() + a.drain_timeout
-                        say(f"stopping: {reason}; finishing pending files")
                 ready = [] if finished else watcher.scan(force=a.replay)
                 if ready:
                     last_arrival = time.time()
@@ -313,10 +339,27 @@ def _run(a, comm):
                     # idle counts from the last file found, ready or not: a file
                     # that never completes must not keep the run waiting forever
                     last_arrival = max(last_arrival or 0.0, watcher.last_discovery)
+                if not finished and reason is None:
+                    # after the scan, so a file found in it counts for --idle
+                    reason = "replay finished" if a.replay else ending.check(last_arrival)
+                    if reason:
+                        drain_until = time.time() + a.drain_timeout
+                        say(f"stopping: {reason}; finishing pending files")
+                if a.replay and not finished:
+                    # replay keeps step order: a step waits while an earlier one
+                    # is still incomplete, until the drain gives up on it
+                    held = sorted(held + ready, key=lambda it: (it.step, it.path))
+                    blocked = watcher.waiting_steps()
+                    if blocked and time.time() < drain_until:
+                        first = min(blocked)
+                        ready = [it for it in held if it.step < first]
+                        held = [it for it in held if it.step >= first]
+                    else:
+                        ready, held = held, []
                 items, skip = policy.select(ready)
                 if reason and not finished:
                     left = watcher.waiting()
-                    if not left:
+                    if not left and not held:
                         finished = True
                     elif time.time() >= drain_until:
                         for p in left:
@@ -334,8 +377,8 @@ def _run(a, comm):
 
             halted = False
             for i, it in enumerate(items):
-                if i and bcast(rank == 0 and "signal" in stop):
-                    # a signal between steps: the rest of this batch is not run
+                if bcast(rank == 0 and "signal" in stop):
+                    # a signal before this step: it and the rest are not run
                     if rank == 0:
                         for rest in items[i:]:
                             print(f"inshimtu2: {os.path.basename(rest.path)} not processed: "

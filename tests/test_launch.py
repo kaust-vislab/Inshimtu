@@ -255,3 +255,69 @@ def test_sigterm_while_inshimtu_starts(tmp_path):
     assert "stopping: done file" in text, text
     assert p.returncode == 128 + signal.SIGTERM, text
     assert not (tmp_path / "sim_ran").exists()
+
+
+class _Proc:
+    def __init__(self, running=True):
+        self.running = running
+
+    def poll(self):
+        return None if self.running else 0
+
+
+@pytest.fixture
+def forwarder(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(launch, "_signal", lambda proc, sig: sent.append((proc, sig)))
+    return launch._Forwarder(str(tmp_path / "done")), sent
+
+
+def test_a_signal_before_the_simulation_is_delivered_once_it_starts(forwarder):
+    import signal
+    fw, sent = forwarder
+    fw(signal.SIGTERM)
+    sim = _Proc()
+    fw.started(sim)
+    fw(signal.SIGINT)
+    assert sent == [(sim, signal.SIGTERM), (sim, signal.SIGINT)]
+    assert fw.first == signal.SIGTERM
+
+
+def test_a_pending_signal_is_not_lost_to_a_later_one(forwarder):
+    """SIGTERM before the simulation exists, SIGINT just after it is known but
+    before the pending one is delivered: both reach it."""
+    import signal
+    fw, sent = forwarder
+    fw(signal.SIGTERM)
+    sim = _Proc()
+    fw.sim = sim                         # Popen has returned ...
+    fw(signal.SIGINT)                    # ... a second signal arrives ...
+    fw.started(sim)                      # ... then the pending one is delivered
+    assert sorted(s for _p, s in sent) == sorted([signal.SIGTERM, signal.SIGINT])
+
+
+def test_an_exited_simulation_is_not_signalled(forwarder, tmp_path):
+    import signal
+    fw, sent = forwarder
+    fw.started(_Proc(running=False))
+    fw(signal.SIGTERM)
+    assert sent == [] and (tmp_path / "done").exists()
+
+
+@needs_catalyst
+def test_a_simulation_that_cannot_start_is_reported(tmp_path):
+    """Inshimtu is told through its done file and finishes; the launcher
+    returns 127, as a shell does for a command it cannot run."""
+    out = tmp_path / "out"
+    rec = tmp_path / "record.jsonl"
+    cmd = [sys.executable, "-m", "inshimtu2.launch", "--pvpython", pvbin("pvpython"),
+           "--", str(tmp_path / "no-such-simulation"),
+           "--", "--watch", str(out), "--pattern", PATTERN, "--poll", "0.2",
+           "--script", os.path.join(PIPELINES, "record.py"),
+           "--catalyst-lib", os.environ.get("INSHIMTU_CATALYST_LIB", "")]
+    p = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, INSHIMTU_TEST_RECORD=str(rec)),
+                       capture_output=True, text=True, timeout=300)
+    text = p.stdout + p.stderr
+    assert p.returncode == 127, text
+    assert "cannot start the simulation" in text and "Traceback" not in text
+    assert "inshimtu exit 0" in text

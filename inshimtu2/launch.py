@@ -187,6 +187,35 @@ def _touch(path):
     os.utime(path, ns=(new, new))
 
 
+class _Forwarder:
+    """The signal handler. A scheduler's SIGTERM, or Ctrl-C: the simulation gets
+    the signal. Inshimtu is told through its done file instead: a signal would
+    also hit mpirun (which turns it into an abort) or a ParaView launcher (which
+    dies of it), and either hides Inshimtu's exit code."""
+
+    def __init__(self, done):
+        self.done = done
+        self.first = None        # the first signal: the exit code if the simulation never ran
+        self.sim = None
+        self.pending = []        # came before the simulation existed
+
+    def __call__(self, signum, _frame=None):
+        if self.first is None:
+            self.first = signum
+        if self.sim is None:
+            self.pending.append(signum)
+        elif self.sim.poll() is None:
+            _signal(self.sim, signum)
+        _touch(self.done)
+
+    def started(self, sim):
+        """The simulation exists: from now on signals go to it directly, and
+        each one that came before is delivered once."""
+        self.sim = sim
+        while self.pending:
+            _signal(sim, self.pending.pop(0))
+
+
 def main(argv=None):
     a = parse_args(sys.argv[1:] if argv is None else argv)
     workdir = tempfile.mkdtemp(prefix="inshimtu2-launch-")
@@ -205,19 +234,7 @@ def main(argv=None):
         shim_env = {k: v for k, v in env.items() if not k.startswith(MPI_ENV)}
     print("inshimtu2.launch: inshimtu:", shlex.join(cmd), flush=True)
     shim = sim = None
-    forwarded = {}
-
-    def forward(signum, _frame):
-        # A scheduler's SIGTERM, or Ctrl-C. The simulation gets the signal.
-        # Inshimtu is told through its done file instead: a signal would also hit
-        # mpirun (which turns it into an abort) or a ParaView launcher (which
-        # dies of it), and either hides Inshimtu's exit code.
-        forwarded.setdefault("signal", signum)
-        if sim is not None and sim.poll() is None:
-            _signal(sim, signum)
-            forwarded["to_sim"] = True
-        _touch(done)
-
+    forward = _Forwarder(done)
     # handlers first, so no signal falls between starting a child and knowing it
     previous = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT)}
     try:
@@ -229,8 +246,8 @@ def main(argv=None):
             print(f"inshimtu2.launch: cannot start Inshimtu: {e}", file=sys.stderr, flush=True)
             return 127
         watching = _wait_for(ready, shim, a.start_timeout)
-        if forwarded:
-            name = signal.Signals(forwarded["signal"]).name
+        if forward.first is not None:
+            name = signal.Signals(forward.first).name
             print(f"inshimtu2.launch: {name} before the simulation started; not starting it",
                   file=sys.stderr, flush=True)
             if watching:
@@ -242,7 +259,7 @@ def main(argv=None):
                 except subprocess.TimeoutExpired:
                     pass
             _stop(shim)
-            return 128 + forwarded["signal"]
+            return 128 + forward.first
         if not watching:
             print("inshimtu2.launch: Inshimtu did not start watching; not starting the simulation",
                   file=sys.stderr, flush=True)
@@ -250,10 +267,14 @@ def main(argv=None):
             return shell_rc(shim.returncode) or 1
         scmd = simulation_command(a)
         print("inshimtu2.launch: simulation:", shlex.join(scmd), flush=True)
-        sim = subprocess.Popen(scmd, env=env, start_new_session=True)
-        if forwarded and not forwarded.get("to_sim"):   # arrived while it was being started
-            _signal(sim, forwarded["signal"])
-        sim_rc = sim.wait()
+        try:
+            sim = subprocess.Popen(scmd, env=env, start_new_session=True)
+        except OSError as e:
+            print(f"inshimtu2.launch: cannot start the simulation: {e}", file=sys.stderr, flush=True)
+            sim_rc = 127                     # as a shell reports a command it cannot run
+        else:
+            forward.started(sim)
+            sim_rc = sim.wait()
         _touch(done)
         try:
             shim_rc = shim.wait(timeout=a.finish_timeout)

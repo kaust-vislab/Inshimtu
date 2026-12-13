@@ -286,3 +286,13 @@ def test_an_ascent_actions_file_in_the_directory_is_not_used(tmp_path, monkeypat
     d.execute(3, 3.0, wavelet((0, 8, 0, 8, 0, 8)))
     d.finalize()
     assert (tmp_path / "mine_0003.png").exists() and not (tmp_path / "stray_0003.png").exists()
+
+
+def test_a_failed_step_keeps_what_ascent_was_given(actions):
+    from inshimtu2.catalyst_driver import ExecuteError
+    d, fake = make(actions)
+    fake.fail = True
+    data = wavelet()
+    with pytest.raises(ExecuteError):
+        d.execute(1, 1.0, data)
+    assert d._held is not None and d._held[2] is data

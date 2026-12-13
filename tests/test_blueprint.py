@@ -546,3 +546,19 @@ def test_unsupported_block_is_refused():
     mine = blueprint.blocks(mb)
     with pytest.raises(blueprint.UnsupportedData):
         blueprint.describe_meshes(mine, conduit.Node(), blueprint.layout([[(k, n) for k, n, _ in mine]]))
+
+
+@pytest.mark.parametrize("kind", ["polyline", "polyvertex"])
+def test_polylines_and_polyvertices_are_split(kind):
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    pts = vtkPoints()
+    for p in ((0, 0, 0), (1, 0, 0), (1, 1, 0)):
+        pts.InsertNextPoint(p)
+    cells = vtkCellArray()
+    cells.InsertNextCell(3, [0, 1, 2])
+    pd = vtkPolyData()
+    pd.SetPoints(pts)
+    (pd.SetLines if kind == "polyline" else pd.SetVerts)(cells)
+    n, _ = describe(pd)
+    assert n["topologies/mesh/elements/shape"] == ("line" if kind == "polyline" else "point")

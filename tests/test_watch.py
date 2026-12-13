@@ -452,7 +452,7 @@ def test_items_carry_the_generation_handed_out(tmp_path):
     write(tmp_path / "a-1.vti", mtime=clock.t)
     it = w.scan(force=True)[0]
     st = os.stat(tmp_path / "a-1.vti")
-    assert it.stats[it.path] == (st.st_ino, st.st_size, st.st_mtime_ns)
+    assert it.stats[it.path] == (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
 def test_discovery_is_recorded_before_a_file_is_ready(tmp_path):
@@ -476,3 +476,58 @@ def test_a_header_still_being_written_protects_its_pieces_so_far(tmp_path):
     w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
     write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>').split("</PImageData>")[0])
     assert w.waiting_pieces() == {os.path.realpath(tmp_path / "shared.vti")}
+
+
+def test_atomic_replacement_with_the_same_size_and_time_is_new(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    write(tmp_path / "a-1.vti", mtime=clock.t)
+    assert len(w.scan(force=True)) == 1
+    write(tmp_path / "tmp", XML.replace("ImageData", "ImageDatA"), mtime=clock.t)  # same size
+    os.replace(tmp_path / "tmp", tmp_path / "a-1.vti")
+    assert len(w.scan(force=True)) == 1
+
+
+def test_a_failed_hand_off_stays_pending(tmp_path, monkeypatch):
+    from inshimtu2 import watch
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    write(tmp_path / "a-1.vti", mtime=clock.t)
+    real = watch.stats
+
+    def gone(files):
+        raise FileNotFoundError(files[0])
+    monkeypatch.setattr(watch, "stats", gone)
+    assert w.scan(force=True) == []
+    assert w.waiting() == [str(tmp_path / "a-1.vti")]       # not marked done
+    monkeypatch.setattr(watch, "stats", real)
+    assert len(w.scan(force=True)) == 1
+
+
+def test_a_rewrite_between_check_and_hand_off_is_not_handed_out(tmp_path, monkeypatch):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    write(tmp_path / "a-1.vti", mtime=clock.t)
+    assert w.scan() == []                                   # first sighting
+    clock.t += 1
+    real = w._is_ready
+
+    def then_rewrite(path, step, now):
+        out = real(path, step, now)
+        write(tmp_path / "a-1.vti", XML + "  ", mtime=clock.t + 7)   # after the check
+        return out
+    monkeypatch.setattr(w, "_is_ready", then_rewrite)
+    assert w.scan() == []
+    monkeypatch.setattr(w, "_is_ready", real)
+    clock.t += 1
+    assert w.scan() == []                                   # new generation: settle again
+    clock.t += 1
+    items = w.scan()
+    assert len(items) == 1 and items[0].stats[items[0].path][2] == len(XML) + 2
+
+
+def test_waiting_steps(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    write(tmp_path / "a-3.vti", '<?xml version="1.0"?>\n<VTKFile>')
+    assert w.waiting_steps() == [3]
