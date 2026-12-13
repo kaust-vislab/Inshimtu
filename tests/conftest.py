@@ -31,3 +31,16 @@ def pvbin(name):
     if exe is None and os.environ.get("PARAVIEW_INSTALL"):
         exe = os.path.join(os.environ["PARAVIEW_INSTALL"], "bin", name)
     return exe if exe and os.path.exists(exe) else None
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """With INSHIMTU_TESTS_NO_SKIP set (the ParaView CI job), a skipped test is
+    a failure: that job exists to run every test."""
+    if not os.environ.get("INSHIMTU_TESTS_NO_SKIP"):
+        return
+    tr = session.config.pluginmanager.get_plugin("terminalreporter")
+    skipped = tr.stats.get("skipped", []) if tr else []
+    if skipped:
+        for r in skipped:
+            print(f"SKIPPED (not allowed here): {r.nodeid}: {r.longrepr[-1] if r.longrepr else ''}")
+        session.exitstatus = 1

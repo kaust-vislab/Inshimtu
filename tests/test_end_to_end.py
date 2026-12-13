@@ -2,6 +2,7 @@
 import glob
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import time
@@ -14,6 +15,8 @@ pytestmark = needs_catalyst
 GS = os.path.join(DATA, "gray-scott", "pvti")
 STEPS = list(range(10, 101, 10))
 PATTERN = r"grayScott_step-(\d+)\.pvti"
+# MPICH (as in the ParaView binaries) has no --oversubscribe and needs none.
+MPIEXEC = shlex.split(os.environ.get("INSHIMTU_MPIEXEC", "mpirun --oversubscribe"))
 
 
 def copy_step(dst, step):
@@ -36,7 +39,7 @@ def run(tmp_path, *args, ranks=1, background=False, timeout=180):
     if ranks == 1:
         cmd = [pvbin("pvpython"), launcher]
     else:
-        cmd = ["mpirun", "--oversubscribe", "-np", str(ranks), pvbin("pvbatch"), "--sym", launcher]
+        cmd = MPIEXEC + ["-np", str(ranks), pvbin("pvbatch"), "--sym", launcher]
     cmd += list(args) + common
     if background:
         return subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
@@ -202,8 +205,8 @@ def test_unreadable_file_is_reported_and_the_run_goes_on(tmp_path):
     assert [x["step"] for x in records(rec)] == [10]
 
 
-@pytest.mark.skipif(shutil.which("mpirun") is None or pvbin("pvbatch") is None,
-                    reason="needs mpirun and pvbatch")
+@pytest.mark.skipif(shutil.which(MPIEXEC[0]) is None or pvbin("pvbatch") is None,
+                    reason=f"needs {MPIEXEC[0]} and pvbatch")
 @pytest.mark.parametrize("ranks", [2, 3])
 def test_mpi_ranks_share_one_copy_of_the_data(tmp_path, ranks):
     w = tmp_path / "in"

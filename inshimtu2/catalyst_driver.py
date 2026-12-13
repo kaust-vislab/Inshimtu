@@ -12,7 +12,7 @@ def _import_catalyst():
     except ImportError as e:
         raise SystemExit(
             "inshimtu2 needs Catalyst 2 built with Python bindings (CATALYST_WRAP_PYTHON=ON) "
-            f"on PYTHONPATH: {e}")
+            f"on PYTHONPATH: {e}") from e
     return catalyst, conduit
 
 

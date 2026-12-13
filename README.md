@@ -140,6 +140,14 @@ pvpython -m pytest tests
 
 The end-to-end tests run Catalyst on the bundled Gray-Scott and WRF files
 (`tests/data`), live and replayed, on one and several MPI ranks.
+The MPI tests start ranks with `mpirun --oversubscribe`; set `INSHIMTU_MPIEXEC`
+for another launcher (MPICH: `INSHIMTU_MPIEXEC=mpiexec`). Without ParaView the
+tests that need it are skipped; set `INSHIMTU_TESTS_NO_SKIP=1` to make any
+skipped test fail the run.
+
+GitHub Actions runs `ruff`, the plain-Python tests on Python 3.10 and 3.12, and
+the whole suite (no skips allowed) under Kitware's ParaView 6.2.1 binary with
+Catalyst 2.1 built with Python bindings.
 
 ## Limitations
 

@@ -21,3 +21,12 @@ packages = ["inshimtu2"]
 
 [tool.setuptools.dynamic]
 version = {attr = "inshimtu2.__version__"}
+
+[tool.ruff]
+line-length = 120
+# The traced ParaView pipelines under tests/pipelines are kept as ParaView
+# writes them; record.py is ours and is checked.
+extend-exclude = ["tests/pipelines/gridwriter.py", "tests/pipelines/png_writer_*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
