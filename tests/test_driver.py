@@ -232,20 +232,24 @@ def test_a_failed_execute_keeps_what_catalyst_was_given(make):
     assert d._held is not None and d._held[2] is data and d._held[0] is fake.calls[-1][1]
 
 
-def test_execute_outcome_is_agreed_by_all_ranks(make):
-    """A script failing on another rank only: this rank fails the step too,
-    so no rank goes on to a collective the others skip."""
+def test_a_script_failing_on_some_ranks_only_ends_the_run(make):
+    """This rank's script ran, another's failed: the pipelines differ, so the
+    run cannot go on (the next step's collectives would not match)."""
+    from inshimtu2.catalyst_driver import PipelinesDiverged
     d, _ = make(scripts=[])
     votes = []
 
-    def agree(ok):
+    def agree(ok):          # describe agreed; execute: not all ok, not all failed
         votes.append(ok)
-        return ok and len(votes) == 1              # describe agreed, execute not
-    with pytest.raises(ExecuteError, match="another rank"):
+        return ok and len(votes) == 1
+    with pytest.raises(PipelinesDiverged, match="some ranks only"):
         d.execute(1, 1.0, wavelet(), agree=agree)
-    assert votes == [True, True]
+    assert votes == [True, True, False]
+
+
+def test_a_script_failing_on_every_rank_fails_the_step_only(make):
     d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
-    votes.clear()
+    votes = []
     with pytest.raises(ExecuteError, match="returned 3"):
         d.execute(1, 1.0, wavelet(), agree=lambda ok: votes.append(ok) or ok)
-    assert votes == [True, False]
+    assert votes == [True, False, True]

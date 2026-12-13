@@ -2,7 +2,8 @@
 
 Written to $INSHIMTU_TEST_RECORD (default record.jsonl) by rank 0, and to
 <that>.rankN by rank N > 0: what each rank holds. Arguments: channel=<name>
-(default grid); sleep=<s> makes each step take that long.
+(default grid); sleep=<s> makes each step take that long; fail=<rank> (or
+fail=all) makes the step raise on that rank.
 """
 import json
 import os
@@ -13,11 +14,14 @@ from paraview.simple import TrivialProducer
 
 channel = "grid"
 pause = 0.0
+fail = None
 for a in get_args():
     if a.startswith("channel="):
         channel = a.split("=", 1)[1]
     elif a.startswith("sleep="):
         pause = float(a.split("=", 1)[1])
+    elif a.startswith("fail="):
+        fail = a.split("=", 1)[1]
 
 producer = TrivialProducer(registrationName=channel)
 
@@ -34,6 +38,8 @@ def catalyst_execute(info):
     cell_arrays = sorted(cdi.GetArrayInformation(i).GetName() for i in range(cdi.GetNumberOfArrays()))
     c = vtkMultiProcessController.GetGlobalController()
     rank = c.GetLocalProcessId() if c is not None else 0
+    if fail is not None and fail in ("all", str(rank)):
+        raise RuntimeError(f"test script fails on rank {rank}")
     rec = {"step": info.timestep, "time": info.time, "class": di.GetDataClassName(),
            "bounds": list(di.GetBounds()), "points": di.GetNumberOfPoints(),
            "partitions": di.GetNumberOfDataSets(), "arrays": arrays, "cell_arrays": cell_arrays,

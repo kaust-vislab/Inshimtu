@@ -26,6 +26,21 @@ def copy_step(dst, step):
     shutil.copy(os.path.join(GS, name + ".pvti"), os.path.join(dst, name + ".pvti"))
 
 
+_started = []                       # background runs: ended after each test
+
+
+@pytest.fixture(autouse=True)
+def _no_run_outlives_its_test():
+    """A test that fails before finish() must not leave a watcher polling
+    (it has its own process group, so pytest would not end it)."""
+    yield
+    while _started:
+        proc = _started.pop()
+        signal_group(proc, signal.SIGKILL)       # its group may outlive the launcher
+        if proc.poll() is None:
+            proc.communicate()
+
+
 def run(tmp_path, *args, ranks=1, background=False, timeout=180, pvpython=None):
     rec = tmp_path / "record.jsonl"
     env = dict(os.environ, INSHIMTU_TEST_RECORD=str(rec))
@@ -45,8 +60,10 @@ def run(tmp_path, *args, ranks=1, background=False, timeout=180, pvpython=None):
     if background:
         # its own process group: signal_group() reaches the real pvpython even
         # behind a launcher, as Ctrl-C or Slurm would
-        return subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, start_new_session=True), rec
+        proc = subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        _started.append(proc)
+        return proc, rec
     # its own process group here too: a timeout must also end the real pvpython
     # behind Kitware's launcher, not only the launcher
     proc = subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
@@ -251,6 +268,29 @@ def test_mpi_ranks_share_one_copy_of_the_data(tmp_path, ranks):
     assert all(0 < x["points"] < 65 ** 3 for x in first)
     assert sum(x["points"] for x in first) < 1.1 * 65 ** 3
     assert len(glob.glob(str(tmp_path / "perf" / "inshimtu_timers" / "steps" / "rank_*.jsonl"))) == ranks
+
+
+@pytest.mark.skipif(shutil.which(MPIEXEC[0]) is None or pvbin("pvbatch") is None,
+                    reason=f"needs {MPIEXEC[0]} and pvbatch")
+@pytest.mark.parametrize("fail", ["all", "1"])
+def test_a_script_failing_on_some_ranks_only_ends_the_run(tmp_path, fail):
+    """On every rank: each step fails and the run goes on to the end. On one
+    rank only: the pipelines differ, so the run ends at the first step (and
+    does not hang)."""
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS[:3]:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay", "--mpi", "on",
+                 "--script-arg", f"fail={fail}", "--perf-dir", str(tmp_path / "perf"), ranks=2,
+                 timeout=120)
+    assert p.returncode != 0
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["processed"] == 0
+    if fail == "all":
+        assert s["failed"] == 3 and s["complete"] is True, s
+    else:
+        assert s["complete"] is False and "some ranks only" in s["ended_because"], s
 
 
 def test_wrf_replay(tmp_path):

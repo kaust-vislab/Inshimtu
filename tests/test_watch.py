@@ -694,3 +694,18 @@ def test_piece_owners_include_headers_the_pattern_does_not_match(tmp_path):
     w = Watcher(str(tmp_path), r"step-(\d+)\.pvti")
     owners = w.piece_owners()[os.path.realpath(tmp_path / "shared.vti")]
     assert str(tmp_path / "archive.pvti") in owners
+
+
+def test_piece_owners_follow_a_link_that_is_pointed_elsewhere(tmp_path):
+    """The header is unchanged; the link it names now leads to another file."""
+    write(tmp_path / "x.vti")
+    write(tmp_path / "y.vti")
+    os.symlink("x.vti", tmp_path / "link.vti")
+    write(tmp_path / "archive.pvti", PVTI_OF.format('<Piece Source="link.vti"/>'))
+    w = Watcher(str(tmp_path), r"step-(\d+)\.pvti")
+    assert os.path.realpath(tmp_path / "x.vti") in w.piece_owners()
+    os.remove(tmp_path / "link.vti")
+    os.symlink("y.vti", tmp_path / "link.vti")
+    owners = w.piece_owners()
+    assert os.path.realpath(tmp_path / "y.vti") in owners
+    assert os.path.realpath(tmp_path / "x.vti") not in owners

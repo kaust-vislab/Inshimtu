@@ -205,12 +205,20 @@ def _restore(claim, f):
     claim left under its name and reported (it may be the only copy)."""
     try:
         os.link(claim, f)                    # never replaces a file already there
-        os.remove(claim)
-        return "restored"
     except FileExistsError:
         return "taken"
     except OSError:
         pass                                 # no hard links on this file system
+    else:
+        try:
+            os.remove(claim)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            # the file is back under its name; only the extra name remains
+            print(f"inshimtu2: put {f} back, but cannot remove {claim} ({e})",
+                  file=sys.stderr, flush=True)
+        return "restored"
     try:
         _rename_noreplace(claim, f)
         return "restored"
@@ -381,11 +389,13 @@ def main(argv=None):
     comm = _comm(a.mpi)
     try:
         return _run(a, comm)
-    except Exception:
+    except Exception as e:
         if comm is not None and comm.Get_size() > 1:
-            # the other ranks may be waiting in a collective: end them all
             traceback.print_exc()
             sys.stderr.flush()
+            if getattr(e, "agreed", False):
+                comm.Barrier()           # all ranks are here: rank 0's summary is written
+            # the other ranks may be waiting in a collective: end them all
             comm.Abort(1)
         raise
 
@@ -401,20 +411,28 @@ def _run(a, comm):
     def bcast(obj):
         return comm.bcast(obj, root=0) if comm else obj
 
+    t_setup = time.time()
     perf = PerfLog(a.perf_dir, rank, size)
     watcher = ending = None
-    if rank == 0:
-        if not os.path.isdir(a.watch):
-            os.makedirs(a.watch, exist_ok=True)
-        watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
-                          existing=a.existing, recursive=a.recursive)
-        # after the watcher's snapshot: a file put back is processed again
-        # (it may be a generation the stopped run never visualized)
-        _recover_claims(a.watch, a.recursive)
-        ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
-
-    driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
-                    search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
+    try:
+        if rank == 0:
+            if not os.path.isdir(a.watch):
+                os.makedirs(a.watch, exist_ok=True)
+            watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
+                              existing=a.existing, recursive=a.recursive)
+            # after the watcher's snapshot: a file put back is processed again
+            # (it may be a generation the stopped run never visualized)
+            _recover_claims(a.watch, a.recursive)
+            ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
+        driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
+                        search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
+    except Exception as e:
+        # setup failed: no Catalyst to finalize, but a --perf-dir still says
+        # this run did not happen (and why), not an older run's summary
+        perf.summary(processed=0, skipped=0, failed=0, wall_s=time.time() - t_setup,
+                     ended_because=f"fatal error: {type(e).__name__}: {e}", ranks=size,
+                     complete=False, finalized=False)
+        raise
     # from here on, Catalyst is finalized however the run ends (setup included)
     stop = {}
     previous = {}
@@ -432,6 +450,7 @@ def _run(a, comm):
     signalled = False
     held = []                    # replay: ready steps waiting for an earlier one
     chosen = set()               # paths the policy picked, not yet consumed: picked once
+    deferred = {}                # rank 0: rewritten paths, until handed out again
 
     def rewritten(i, it, when):
         """A step's file changed since it passed the readiness check: it is not
@@ -448,6 +467,8 @@ def _run(a, comm):
             return False
         again = True
         chosen.add(it.path)              # its new generation keeps the policy's pick
+        if rank == 0:
+            deferred[it.path] = it.step
         say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten {when}; "
             "it is read again when complete")
         if a.replay:
@@ -494,6 +515,15 @@ def _run(a, comm):
                 ready = [] if finished else watcher.scan(force=a.replay)
                 if ready:
                     last_arrival = time.time()
+                for it in ready:
+                    deferred.pop(it.path, None)
+                for p in [p for p in deferred if not os.path.lexists(p)]:
+                    # its new generation went away before it could be read: it
+                    # will not be found again, and was never visualized
+                    del deferred[p]
+                    failed += 1
+                    print(f"inshimtu2: {os.path.basename(p)} was rewritten, then removed "
+                          "before it was read again: not processed", file=sys.stderr, flush=True)
                 if watcher.last_discovery is not None:
                     # idle counts from the last file found, ready or not: a file
                     # that never completes must not keep the run waiting forever
@@ -547,6 +577,16 @@ def _run(a, comm):
                                             _AnyOf(keep, _NamedByOthers(owners, deleted, it.path))):
                         deleted.add(it.path)
                 skipped += len(skip)
+                if finished and deferred:
+                    # still there but not found again in time (the waiting
+                    # files above are counted already)
+                    counted = set(watcher.waiting())
+                    for p in deferred:
+                        if p not in counted:
+                            failed += 1
+                            print(f"inshimtu2: {os.path.basename(p)} was rewritten and not "
+                                  "read again: not processed", file=sys.stderr, flush=True)
+                    deferred.clear()
             late = rank == 0 and drain_until is not None and now >= drain_until
             items, finished, late = bcast((items, finished, late))
             needed = _Needed(items + held) if a.delete and rank == 0 else None
@@ -626,6 +666,13 @@ def _run(a, comm):
                         t = next((x for x in comm.allgather(t) if x is not None), None)
                 if t is None:
                     t = float(it.step)
+                if not math.isfinite(t):
+                    # e.g. a huge --dt: JSON and Catalyst need a number
+                    failed += 1
+                    if rank == 0:
+                        print(f"inshimtu2: step {it.step} ({it.path}): time {t} is not finite: "
+                              "not processed", file=sys.stderr, flush=True)
+                    continue
                 layout = None
                 if composite:
                     # every rank must send the same blocks in the same order

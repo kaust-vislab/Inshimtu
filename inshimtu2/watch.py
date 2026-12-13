@@ -187,7 +187,7 @@ class Watcher:
         self._arrivals = 0
         self._marker_used = {}       # path -> marker signature that released it last
         self._marker_seen = {}
-        self._pieces_named = {}      # header -> (its generation, real paths of its pieces)
+        self._pieces_named = {}      # header -> (its generation, the piece paths it names)
         if not existing:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
@@ -377,8 +377,9 @@ class Watcher:
     def piece_owners(self):
         """{real path of a piece: headers there now that name it}, for every
         VTK header in the directory, whether ``--pattern`` matches it or not
-        (piece lists cached per generation). With --delete, a piece another
-        header names is not deleted."""
+        (the paths a header names are cached per generation; where they lead is
+        looked up each time, as a link among them may be pointed elsewhere).
+        With --delete, a piece another header names is not deleted."""
         owners = {}
         for path, name in self._candidates():
             if not name.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES):
@@ -387,12 +388,11 @@ class Watcher:
                 gen = _stat(path)
                 cached = self._pieces_named.get(path)
                 if cached is None or cached[0] != gen:
-                    named = {os.path.realpath(f) for f in piece_files(path, partial=True)}
-                    cached = self._pieces_named[path] = (gen, named)
+                    cached = self._pieces_named[path] = (gen, piece_files(path, partial=True))
             except (OSError, ValueError):
                 continue
             for f in cached[1]:
-                owners.setdefault(f, set()).add(path)
+                owners.setdefault(os.path.realpath(f), set()).add(path)
         return owners
 
     def waiting(self):

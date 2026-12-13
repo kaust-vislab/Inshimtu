@@ -431,9 +431,11 @@ class _FakeData:
         return None
 
 
-def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, finalize=None):
+def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, finalize=None,
+                  time_of=float):
     """Run cli.main in-process. ``scans`` is a list of (ready steps, waiting
-    steps) per scan, or a callable returning that; the last entry repeats."""
+    steps) per scan, or a callable returning that; the last entry repeats.
+    ``time_of(step)`` is the time a file's name gives (None: none)."""
     import os
     from inshimtu2.watch import Item
     executed = []
@@ -471,7 +473,7 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
             self._waiting = list(waiting)
             if ready or waiting:
                 self.last_discovery = time.time()
-            return [Item(path=self._path(s), step=s, time=float(s)) for s in ready]
+            return [Item(path=self._path(s), step=s, time=time_of(s)) for s in ready]
 
         def waiting(self):
             return [self._path(s) for s in self._waiting]
@@ -1147,3 +1149,49 @@ def test_a_new_hand_off_replaces_a_held_entry_before_the_policy(tmp_path, monkey
                                  [([1, 3], [2]), ([3], [2]), ([2, 4], []), ([], [])],
                                  "--replay", "--policy", "every:2")
     assert executed == [1, 3] and rc == 0
+
+
+def test_a_restored_file_is_reported_restored_when_the_claim_cannot_be_removed(tmp_path,
+                                                                                monkeypatch):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("data")
+    real_remove = os.remove
+
+    def remove(p, *a, **kw):
+        if str(p) == str(claim):
+            raise PermissionError(1, "read-only")
+        return real_remove(p, *a, **kw)
+    monkeypatch.setattr(os, "remove", remove)
+    assert cli._restore(str(claim), str(tmp_path / "s_1.vti")) == "restored"
+    assert (tmp_path / "s_1.vti").read_text() == "data"
+
+
+def test_a_setup_failure_still_writes_a_summary(tmp_path):
+    """--watch is a regular file: setup fails after the timings were opened."""
+    import json
+    (tmp_path / "w").write_text("not a directory")
+    perf = tmp_path / "perf"
+    with pytest.raises(OSError):
+        cli.main(["--watch", str(tmp_path / "w"), "--pattern", "x", "--script", __file__,
+                  "--perf-dir", str(perf), "--quiet", "--mpi", "off", "--replay"])
+    s = json.loads((perf / "inshimtu_timers" / "summary.json").read_text())
+    assert s["complete"] is False and s["finalized"] is False
+    assert s["ended_because"].startswith("fatal error:")
+
+
+def test_a_rewritten_step_whose_new_file_disappears_counts_as_failed(tmp_path, monkeypatch):
+    (tmp_path / "s_1.vti").write_text("old")
+    read = _rewrite_once(tmp_path, monkeypatch, "during the read")
+
+    def gone():
+        if (tmp_path / "s_1.vti").exists():
+            os.remove(tmp_path / "s_1.vti")             # the producer removes it
+        return [], []
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), gone], "--replay", read=read)
+    assert executed == [] and rc == 1
+
+
+def test_a_time_that_is_not_finite_fails_the_step(tmp_path, monkeypatch):
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])], "--replay",
+                                 "--dt", "1e308", time_of=lambda s: None)
+    assert executed == [1] and rc == 1        # step 2: 2e308 is infinite

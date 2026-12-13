@@ -41,7 +41,8 @@ first and wait until it is watching (files already there count as old), then run
 the simulation; touch `done.flag` when the simulation ends. `catalyst-extract-jpg.py`
 stands for your Catalyst script (in ParaView: File > Save Catalyst State); to try
 it first, `tests/pipelines/gridwriter.py` is a bundled one that writes each step's
-data to `./datasets`:
+data to `./datasets` (add `--script-arg variable=u,v` for Gray-Scott's two fields;
+without it the script keeps only an array named after the channel, `grid`):
 
 ```
 rm -f ready.flag done.flag             # a previous run's flags would mislead
@@ -168,6 +169,10 @@ gives it), so each file is read once in total and the Catalyst script sees the
 data spread over the ranks, as from a parallel simulation. A reader that cannot
 split its data is read by rank 0 alone.
 
+A Catalyst script that fails on every rank fails that step and the run goes on.
+One that fails on some ranks only ends the run (a fatal error): those ranks'
+pipelines no longer match the others', and the next step could hang.
+
 ## Timings
 
 With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
@@ -175,7 +180,9 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 * `metadata.json`: version, command line, options, the Catalyst library;
 * `summary.json`: files processed, skipped and failed, wall time, why it stopped,
   and `complete`: false after a fatal error or a failed Catalyst finalize, when
-  the counts are not the whole run;
+  the counts are not the whole run. `finalized` says that `catalyst_finalize`
+  returned success; ParaView logs an error raised in a script's own
+  `catalyst_finalize` and still returns success, so look for those in the log;
 * `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
   `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
