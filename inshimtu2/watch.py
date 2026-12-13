@@ -65,7 +65,9 @@ def piece_files(path, partial=False):
 
 
 def _natural(text):
-    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.split(r"(\d+)", text)]
+    # isdecimal, not isdigit: "²" is a digit int() refuses, and one such name
+    # must not stop discovery for the whole directory
+    return [(0, int(t), "") if t.isdecimal() else (1, 0, t) for t in re.split(r"(\d+)", text)]
 
 
 def _number(text):
@@ -92,7 +94,10 @@ def stats(files):
 
 def _generation(path):
     """The header's stat and its pieces', to tell a rewrite even when only the
-    pieces change. Pieces that cannot be listed or are missing count as unknown."""
+    pieces change. Pieces that cannot be listed or are missing count as unknown.
+    OSError if the header changed while its pieces were listed (look again
+    later)."""
+    before = _stat(path)
     try:
         pieces = piece_files(path)
     except (OSError, ValueError):
@@ -103,7 +108,9 @@ def _generation(path):
             sig.append(_stat(f))
         except OSError:
             sig.append(None)
-    return _stat(path), pieces, tuple(sig)
+    if _stat(path) != before:
+        raise OSError(f"{path} changed while its pieces were listed")
+    return before, pieces, tuple(sig)
 
 
 def _unchanged(path, gen):
@@ -121,13 +128,14 @@ def _unchanged(path, gen):
 
 
 def xml_complete(path):
-    """True if a VTK XML file has been written to its closing tag."""
+    """True if a VTK XML file ends with its closing tag (trailing white space
+    allowed): the tag's text earlier in an unfinished file does not count."""
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
             f.seek(max(0, size - 256))
-            return XML_END in f.read()
+            return f.read().rstrip().endswith(XML_END)
     except OSError:
         return False
 
