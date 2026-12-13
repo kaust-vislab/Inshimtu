@@ -76,6 +76,18 @@ def signal_group(proc, sig):
         pass
 
 
+def assert_stopped_by(proc, out, sig):
+    """Inshimtu stopped cleanly on signal ``sig``. Behind Kitware's launcher
+    (pvpython-real beside pvpython), which is signalled too and dies of it once
+    its child has finished, the exit code is the signal's, not Inshimtu's."""
+    assert f"stopping: signal {sig}" in out, out
+    signum = getattr(signal, sig)
+    ok = {0}
+    if os.path.exists(pvbin("pvpython") + "-real"):
+        ok |= {-signum, 128 + signum}
+    assert proc.returncode in ok, out
+
+
 def finish(proc, timeout=180):
     try:
         return proc.communicate(timeout=timeout)
@@ -401,13 +413,7 @@ def test_signal_stops_cleanly(tmp_path, sig, behind_launcher):
     signum = getattr(signal, sig)
     signal_group(proc, signum)
     out, _ = finish(proc, timeout=60)
-    assert f"stopping: signal {sig}" in out, out
-    ok = {0}
-    if os.path.exists(pvbin("pvpython") + "-real"):
-        # Kitware's launcher is signalled too, and once its child has finished it
-        # dies of the signal: its exit code is then the signal's, not Inshimtu's
-        ok |= {-signum, 128 + signum}
-    assert proc.returncode in ok, out
+    assert_stopped_by(proc, out, sig)
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 1 and sig in s["ended_because"]
 
@@ -486,7 +492,7 @@ def test_catalyst_live_connect_extract_pause_resume(tmp_path):
 
         signal_group(proc, signal.SIGTERM)
         out, _ = finish(proc, timeout=60)
-        assert proc.returncode == 0, out
+        assert_stopped_by(proc, out, "SIGTERM")
     finally:
         (tmp_path / "client_stop").write_text("")
         try:
