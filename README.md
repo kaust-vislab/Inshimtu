@@ -52,7 +52,7 @@ until [ -e ready.flag ]; do
 done
 mpirun -np 4 ./gray-scott settings.json
 touch done.flag
-wait
+wait "$pid"                           # Inshimtu's exit code
 ```
 
 Each step's images appear while the simulation runs. The Catalyst script is the
@@ -135,7 +135,7 @@ name per step.
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch` |
+| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch`. A file rewritten under the same name meanwhile is kept, if the simulation replaces it (a new file, or writing it again after closing it): a writer that still has the old file open and writes more into it after Inshimtu read it can lose that write |
 | `--backend catalyst\|ascent` | `catalyst` (default) runs `--script`s; `ascent` runs `--actions` (below) |
 | `--actions F` | Ascent actions, YAML (JSON if `F` ends in `.json`), as in `ascent_actions.yaml` |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
@@ -296,6 +296,11 @@ Catalyst 2.1 built with Python bindings.
 * A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
   A `/` in an array or block name becomes `_`.
 * If one rank hits an unexpected error, all ranks stop (`MPI_Abort`) rather than wait.
+* Inshimtu holds one step in memory at a time, to leave room for the simulation:
+  the previous step's data is released before the next file is read. Catalyst sees
+  each step's data during its `catalyst_execute` (Catalyst Live included). A
+  script's `catalyst_finalize` should not use the last step's data: if the last
+  file could not be read, that data has already been released.
 
 ## License
 

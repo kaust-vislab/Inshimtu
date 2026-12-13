@@ -19,19 +19,23 @@ SCHEMA_VERSION = 1
 
 
 class PerfLog:
-    def __init__(self, perf_dir, rank=0):
+    def __init__(self, perf_dir, rank=0, size=None):
         self.rank = rank
         self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
         self._steps = None
         if self.dir:
             os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
             if rank == 0:
-                # an earlier run's summary must not stand beside this run's logs
-                # if this one fails before writing its own
-                try:
-                    os.remove(os.path.join(self.dir, "summary.json"))
-                except FileNotFoundError:
-                    pass
+                # nothing of an earlier run may stand beside this run's logs,
+                # even if this one fails before writing its own: its summary,
+                # metadata, and the logs of ranks this run does not have
+                for name in ("summary.json", "metadata.json"):
+                    try:
+                        os.remove(os.path.join(self.dir, name))
+                    except FileNotFoundError:
+                        pass
+                if size is not None:
+                    _remove_rank_logs(os.path.join(self.dir, "steps"), size)
             self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
 
     def metadata(self, **fields):
@@ -49,17 +53,8 @@ class PerfLog:
         }
         record.update(fields)
         _write_json(os.path.join(self.dir, "metadata.json"), record)
-        ranks = fields.get("ranks")
-        if ranks is not None:
-            # an earlier run on more ranks left logs this run will not overwrite
-            steps = os.path.join(self.dir, "steps")
-            for name in os.listdir(steps):
-                if name.startswith("rank_") and name.endswith(".jsonl"):
-                    try:
-                        if int(name[5:-6]) >= ranks:
-                            os.remove(os.path.join(steps, name))
-                    except (ValueError, OSError):
-                        pass
+        if fields.get("ranks") is not None:
+            _remove_rank_logs(os.path.join(self.dir, "steps"), fields["ranks"])
 
     def step(self, **fields):
         if self._steps:
@@ -82,3 +77,14 @@ def _write_json(path, obj):
         json.dump(obj, f, indent=1, sort_keys=True)
         f.write("\n")
     os.replace(tmp, path)
+
+
+def _remove_rank_logs(steps, ranks):
+    """Remove the step logs of ranks ``ranks`` and up (an earlier, larger run's)."""
+    for name in os.listdir(steps):
+        if name.startswith("rank_") and name.endswith(".jsonl"):
+            try:
+                if int(name[5:-6]) >= ranks:
+                    os.remove(os.path.join(steps, name))
+            except (ValueError, OSError):
+                pass

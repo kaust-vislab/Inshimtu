@@ -46,9 +46,10 @@ def test_bad_policy(bad):
         parse_args(BASE + ["--done", "d", "--policy", bad])
 
 
-def test_bad_pattern_is_refused_up_front():
+def test_bad_pattern_is_refused_up_front(capsys):
     with pytest.raises(SystemExit):
-        parse_args(["--watch", "w", "--pattern", "(", "--script", "s.py", "--done", "d"])
+        parse_args(["--watch", "w", "--pattern", "(", "--script", __file__, "--done", "d"])
+    assert "--pattern" in capsys.readouterr().err
 
 
 def test_cli_imports_without_vtk():
@@ -615,39 +616,93 @@ def test_a_held_replay_step_is_never_lost_at_the_drain_deadline(tmp_path, monkey
     assert executed == [1, 3] and rc == 1                 # step 2 failed: never complete
 
 
-def test_a_file_rewritten_after_hand_out_is_not_read_as_that_step(tmp_path, monkeypatch):
+def _rewrite_once(tmp_path, monkeypatch, when):
+    """Items carry their hand-out stats; the first one handed out is rewritten
+    by the "producer" right after hand-out or during its read."""
     import os
     from inshimtu2 import watch
     real_item = watch.Item
+    done = []
 
     def item(**kw):
         it = real_item(**kw)
         it.stats = watch.stats([it.path])
-        os.replace(_new_file(tmp_path), it.path)           # the producer, before the read
+        if when == "after hand-out" and not done:
+            done.append(it.step)
+            os.replace(_new_file(tmp_path), it.path)
         return it
     monkeypatch.setattr(watch, "Item", item)
-    (tmp_path / "s_1.vti").write_text("old")
-    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [])], "--replay")
-    assert executed == [] and rc == 0                     # not run, not failed: found again
-
-
-def test_a_file_rewritten_during_its_read_is_not_used(tmp_path, monkeypatch):
-    import os
-    from inshimtu2 import watch
-    real_item = watch.Item
-
-    def item(**kw):
-        it = real_item(**kw)
-        it.stats = watch.stats([it.path])
-        return it
-    monkeypatch.setattr(watch, "Item", item)
-    (tmp_path / "s_1.vti").write_text("old")
 
     def read(path, rank=0, size=1):
-        os.replace(_new_file(tmp_path), path)             # the producer, during the read
+        if when.startswith("during") and not done:
+            done.append(path)
+            os.replace(_new_file(tmp_path), path)
+            if when == "during a failing read":
+                raise OSError("the reader saw half a file")
         return _FakeData()
-    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [])], "--replay", read=read)
-    assert executed == [] and rc == 0
+    return read
+
+
+@pytest.mark.parametrize("when", ["after hand-out", "during the read", "during a failing read"])
+def test_a_rewritten_file_runs_as_its_new_generation(tmp_path, monkeypatch, when):
+    """The old generation is not run (nor counted as failed); the new one,
+    found again, is."""
+    (tmp_path / "s_1.vti").write_text("old")
+    read = _rewrite_once(tmp_path, monkeypatch, when)
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([1], []), ([], [])],
+                                 "--replay", read=read)
+    assert executed == [1] and rc == 0
+
+
+def test_replay_keeps_step_order_when_a_step_is_rewritten(tmp_path, monkeypatch):
+    """Step 1 is rewritten during its read: step 2 waits for the new step 1."""
+    for st in (1, 2):
+        (tmp_path / f"s_{st}.vti").write_text("old")
+    read = _rewrite_once(tmp_path, monkeypatch, "during the read")
+    rc, executed = _scripted_run(tmp_path, monkeypatch,
+                                 [([1, 2], []), ([], [1]), ([1], []), ([], [])],
+                                 "--replay", read=read)
+    assert executed == [1, 2] and rc == 0
+
+
+def test_a_live_run_does_not_end_on_a_pass_that_dropped_a_rewritten_step(tmp_path, monkeypatch):
+    """The stop condition held already: the step found again still runs."""
+    (tmp_path / "s_1.vti").write_text("old")
+    read = _rewrite_once(tmp_path, monkeypatch, "during the read")
+
+    class Now:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival=None):
+            return "done file"
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([1], []), ([], [])],
+                                 "--done", str(tmp_path / "d"), read=read, ending=Now)
+    assert executed == [1] and rc == 0
+
+
+def test_catalyst_is_finalized_when_the_ready_file_cannot_be_made(tmp_path, monkeypatch):
+    finalized = []
+
+    class FakeDriver:
+        implementation_path = None
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def finalize(self):
+            finalized.append(True)
+
+    class Watcher:
+        def __init__(self, *a, **kw):
+            pass
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "Driver", FakeDriver)
+    monkeypatch.setattr(cli, "Watcher", Watcher)
+    with pytest.raises(OSError):
+        cli.main(["--watch", str(tmp_path), "--pattern", "x", "--script", __file__, "--replay",
+                  "--ready-file", str(tmp_path / "missing" / "ready")])
+    assert finalized == [True]
 
 
 def _new_file(tmp_path):
@@ -704,3 +759,46 @@ def test_a_file_deleted_after_hand_out_counts_as_failed(tmp_path, monkeypatch):
         raise OSError("gone")
     rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [])], "--replay", read=read)
     assert executed == [] and rc == 1
+
+
+def test_a_step_rewritten_on_every_read_stops_at_the_drain_deadline(tmp_path, monkeypatch):
+    """A producer that rewrites the file during every read must not keep a
+    finished run going: after the deadline it counts as failed."""
+    import os
+    from inshimtu2 import watch
+    real_item = watch.Item
+
+    def item(**kw):
+        it = real_item(**kw)
+        it.stats = watch.stats([it.path])
+        return it
+    monkeypatch.setattr(watch, "Item", item)
+    (tmp_path / "s_1.vti").write_text("old")
+
+    def read(path, rank=0, size=1):
+        time.sleep(0.01)                                   # 50 reads pass the deadline
+        os.replace(_new_file(tmp_path), path)
+        return _FakeData()
+    passes = [([1], [])] * 50 + [([], [])]                 # found again, then no more
+    rc, executed = _scripted_run(tmp_path, monkeypatch, passes, "--replay",
+                                 "--drain-timeout", "0.2", read=read)
+    assert executed == [] and rc == 1
+
+
+def test_a_signal_before_any_drain_ends_the_run(tmp_path, monkeypatch):
+    """A signal sets the reason with no drain deadline: the pass must not trip
+    over the missing deadline."""
+    import os
+    import signal
+    import threading
+
+    class Never:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival=None):
+            return None
+    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM)).start()
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([], [])], "--done", str(tmp_path / "never"),
+                                 ending=Never)
+    assert executed == [] and rc == 0

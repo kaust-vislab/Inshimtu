@@ -30,3 +30,15 @@ def test_an_earlier_summary_does_not_survive_a_new_start(tmp_path):
     assert (timers / "summary.json").exists()
     PerfLog(str(tmp_path), rank=0)
     assert not (timers / "summary.json").exists()
+
+
+
+def test_a_new_start_leaves_nothing_of_an_earlier_larger_run(tmp_path):
+    timers = tmp_path / "inshimtu_timers"
+    steps = timers / "steps"
+    steps.mkdir(parents=True)
+    (timers / "metadata.json").write_text('{"ranks": 2}')
+    (steps / "rank_00001.jsonl").write_text('{"old": 1}\n')
+    PerfLog(str(tmp_path), rank=0, size=1)                  # before anything can fail
+    assert not (timers / "metadata.json").exists()
+    assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
