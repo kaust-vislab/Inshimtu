@@ -531,3 +531,31 @@ def test_waiting_steps(tmp_path):
     w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
     write(tmp_path / "a-3.vti", '<?xml version="1.0"?>\n<VTKFile>')
     assert w.waiting_steps() == [3]
+
+
+@pytest.mark.parametrize("pattern,marker", [(r"m-(\d+)\.raw", "{path}.done"),
+                                            (r"m-(\d+)\.raw", "{dir}/m.{step}.ok"),
+                                            (r"m\.raw", "{path}.done")])
+def test_a_marker_there_at_start_does_not_release_a_replacement(tmp_path, pattern, marker):
+    """A file and its marker there at start are old. The file replaced with
+    its time kept: the old marker must not release it; a new one does."""
+    name = "m-7.raw" if "\\d" in pattern else "m.raw"
+    mk = marker.format(path=str(tmp_path / name), dir=str(tmp_path), step=7, stem="")
+    write(tmp_path / name, "1", mtime=100)
+    write(mk, "", mtime=101)
+    clock = Clock()
+    w = Watcher(str(tmp_path), pattern, marker=marker, clock=clock)
+    write(tmp_path / "tmp", "22", mtime=100)
+    os.replace(tmp_path / "tmp", tmp_path / name)        # a new inode, the old time
+    assert w.scan() == []
+    os.remove(mk)
+    write(mk, "", mtime=102)
+    assert len(w.scan()) == 1
+
+
+def test_numbering_by_arrival_is_not_used_up_by_files_there_at_start(tmp_path):
+    write(tmp_path / "a.raw", "1")
+    w = Watcher(str(tmp_path), r".*\.raw", marker="{path}.done", clock=Clock())
+    write(tmp_path / "b.raw", "2", mtime=100)
+    write(tmp_path / "b.raw.done", "", mtime=101)
+    assert [i.step for i in w.scan()] == [0]

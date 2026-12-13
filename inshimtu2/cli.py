@@ -56,7 +56,8 @@ def parse_args(argv=None):
                    help="'all' (default); 'latest': when several files are ready, only the newest; "
                         "'every:N': every Nth ready file")
     g.add_argument("--dt", type=float,
-                   help="time = step * dt, when neither the name nor the data carries a time")
+                   help="time = step * dt, when the name carries no time (it overrides a time "
+                        "stored in the data)")
     g.add_argument("--delete", action="store_true",
                    help="delete each file (and its pieces) once Catalyst is done with it")
     g = p.add_argument_group("Catalyst")
@@ -343,7 +344,7 @@ def _run(a, comm):
                                   file=sys.stderr, flush=True)
                         failed += len(left)          # not visualized: not a success
                         finished = True
-                keep = (pieces_of(items) | watcher.waiting_pieces()) if a.delete and skip else set()
+                keep = (pieces_of(items + held) | watcher.waiting_pieces()) if a.delete and skip else set()
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
                     if a.delete:
@@ -422,7 +423,7 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        _delete(it, a.watch, pieces_of(items[i + 1:]) | watcher.waiting_pieces())
+                        _delete(it, a.watch, pieces_of(items[i + 1:] + held) | watcher.waiting_pieces())
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,

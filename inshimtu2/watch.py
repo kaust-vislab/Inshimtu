@@ -155,11 +155,21 @@ class Watcher:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
             for path, name in self._candidates():
-                if self.rx.fullmatch(name):
+                m = self.rx.fullmatch(name)
+                if m:
                     try:
                         self.done[path] = _generation(path)
                     except OSError:
-                        pass
+                        continue
+                    if marker:
+                        # its marker is old too: a replacement needs a new one
+                        step = self._name_step(m)
+                        if step is not None or "{step}" not in marker:
+                            try:
+                                st = os.stat(self._marker_path(path, step))
+                                self._marker_used[path] = (st.st_ino, st.st_size, st.st_mtime_ns)
+                            except OSError:
+                                pass
 
     # -- discovery ---------------------------------------------------------
     def _candidates(self):
@@ -290,7 +300,8 @@ class Watcher:
         except (OSError, ValueError):
             return False, []
 
-    def _step(self, m, path):
+    def _name_step(self, m):
+        """The step the name carries, or None."""
         gd = m.groupdict()
         if "step" in gd:
             text = gd["step"]
@@ -301,7 +312,12 @@ class Watcher:
         try:
             return int(text)
         except (TypeError, ValueError):
-            pass
+            return None
+
+    def _step(self, m, path):
+        step = self._name_step(m)
+        if step is not None:
+            return step
         if path not in self._arrival_step:
             self._arrival_step[path] = self._arrivals
             self._arrivals += 1
