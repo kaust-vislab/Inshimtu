@@ -238,7 +238,17 @@ def write_wavelet_pvti(path, step, pieces=4):
     w.Write()
 
 
+def _mpi_tools():
+    import shlex
+    import shutil
+
+    from conftest import pvbin
+    mpiexec = shlex.split(os.environ.get("INSHIMTU_MPIEXEC", "mpirun --oversubscribe"))
+    return shutil.which(mpiexec[0]) is not None and pvbin("pvbatch") is not None
+
+
 @needs_ascent
+@pytest.mark.skipif(not _mpi_tools(), reason="needs pvbatch and the MPI launcher")
 @pytest.mark.parametrize("ranks", [2, 4])
 def test_ascent_images_do_not_depend_on_rank_count(tmp_path, ranks):
     """Renders are the acceptance test: the same pvti on 1 and N ranks (one
@@ -296,3 +306,98 @@ def test_a_failed_step_keeps_what_ascent_was_given(actions):
     with pytest.raises(ExecuteError):
         d.execute(1, 1.0, data)
     assert d._held is not None and d._held[2] is data
+
+
+def ghosted_wavelet(hidden=32, with_point_ghosts=False):
+    """A wavelet whose first half of cells carries VTK ghost flags."""
+    import numpy as np
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+    ds = wavelet((0, 8, 0, 8, 0, 8))
+    n = ds.GetNumberOfCells()
+    flags = np.zeros(n, dtype=np.uint8)
+    flags[: n // 2] = hidden
+    arr = numpy_to_vtk(flags, deep=True)
+    arr.SetName("vtkGhostType")
+    ds.GetCellData().AddArray(arr)
+    if with_point_ghosts:
+        parr = numpy_to_vtk(np.zeros(ds.GetNumberOfPoints(), dtype=np.uint8), deep=True)
+        parr.SetName("vtkGhostType")
+        ds.GetPointData().AddArray(parr)
+    return ds, flags
+
+
+@pytest.mark.parametrize("with_point_ghosts", [False, True])
+def test_vtk_ghost_cells_become_ascent_ghosts(actions, with_point_ghosts):
+    import numpy as np
+    d, fake = make(actions)
+    ds, flags = ghosted_wavelet(with_point_ghosts=with_point_ghosts)
+    d.execute(1, 1.0, ds)
+    mesh = next(m for c, m in fake.calls if c == "publish")
+    g = mesh["domain_000000/fields/ascent_ghosts"]
+    assert g["association"] == "element"
+    assert list(np.asarray(g["values"])) == [int(x != 0) for x in flags]
+
+
+def test_a_failed_step_starts_a_fresh_ascent(actions):
+    from inshimtu2.catalyst_driver import ExecuteError
+    d, fake = make(actions)
+    fake.fail = True
+    with pytest.raises(ExecuteError):
+        d.execute(1, 1.0, wavelet())
+    assert d.ascent is not fake and ("close", None) in fake.calls
+    assert d.ascent.calls[0][0] == "open"
+    d.execute(2, 2.0, wavelet())                       # the new one runs the next step
+    assert d.ascent.calls[-1][0] == "execute"
+
+
+CONTOUR = ('-\n  action: "add_pipelines"\n  pipelines:\n    p:\n      f1:\n        type: "contour"\n'
+           '        params:\n          field: "RTData"\n          levels: 3\n'
+           '-\n  action: "add_scenes"\n  scenes:\n    s1:\n      plots:\n        p1:\n'
+           '          type: "pseudocolor"\n          pipeline: "p"\n          field: "RTData"\n'
+           '      image_prefix: "img_%04d"\n')
+
+
+@needs_ascent
+def test_after_a_bad_step_later_steps_render_as_on_a_fresh_ascent(tmp_path, monkeypatch):
+    """A step whose data lacks the field the actions use (Ascent reports it, and
+    may or may not raise): the next step renders exactly as a fresh Ascent would."""
+    import numpy as np
+    from PIL import Image
+    from inshimtu2.ascent_driver import AscentDriver
+    from inshimtu2.catalyst_driver import ExecuteError
+    (tmp_path / "a.yaml").write_text(CONTOUR)
+    for run in ("after", "fresh"):
+        (tmp_path / run).mkdir()
+        monkeypatch.chdir(tmp_path / run)
+        d = AscentDriver(str(tmp_path / "a.yaml"))
+        if run == "after":
+            bad = wavelet((0, 8, 0, 8, 0, 8))
+            bad.GetPointData().GetArray("RTData").SetName("Other")
+            try:
+                d.execute(1, 1.0, bad)
+            except ExecuteError:
+                pass
+        d.execute(2, 2.0, wavelet((0, 8, 0, 8, 0, 8)))
+        d.finalize()
+    a, b = (np.asarray(Image.open(tmp_path / r / "img_0002.png").convert("RGB"), dtype=int)
+            for r in ("after", "fresh"))
+    assert np.abs(a - b).max() == 0
+    assert (np.abs(b - b[0, 0]).max(axis=2) > 0).mean() > 0.05    # not an empty image
+
+
+@needs_ascent
+def test_hidden_cells_are_not_rendered(tmp_path, monkeypatch):
+    import numpy as np
+    from PIL import Image
+    from inshimtu2.ascent_driver import AscentDriver
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.yaml").write_text(
+        '-\n  action: "add_scenes"\n  scenes:\n    s1:\n      plots:\n        p1:\n'
+        '          type: "pseudocolor"\n          field: "RTData"\n      image_prefix: "img_%04d"\n')
+    d = AscentDriver(str(tmp_path / "a.yaml"))
+    d.execute(1, 1.0, ghosted_wavelet(hidden=0)[0])
+    d.execute(2, 2.0, ghosted_wavelet(hidden=32)[0])
+    d.finalize()
+    a = np.asarray(Image.open(tmp_path / "img_0001.png").convert("RGB"), dtype=int)
+    b = np.asarray(Image.open(tmp_path / "img_0002.png").convert("RGB"), dtype=int)
+    assert (np.abs(a - b).max(axis=2) > 16).mean() > 0.05   # half the volume is gone

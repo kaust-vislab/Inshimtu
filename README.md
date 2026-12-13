@@ -80,7 +80,13 @@ options (or give them as one string in `--inshimtu-args`). The launcher sets
 with more under `pvbatch --sym` started by `--mpiexec` (default `mpirun -np`).
 A SIGTERM or SIGINT to the launcher goes on to the simulation, and stops Inshimtu
 through its done file: it finishes the pending files and exits with its own code,
-which a signal through mpirun or ParaView's launchers would hide.
+which a signal through mpirun or ParaView's launchers would hide. A simulation
+still running `--kill-after` seconds (default 60) after the signal is killed.
+
+The launcher and Inshimtu's rank 0 exchange two small files (ready and done), in a
+new directory in `$TMPDIR` on the launcher's node. When Inshimtu's rank 0 may run
+on another node (`--ranks` above 1 across nodes), give `--control-dir` a directory
+on the shared file system.
 
 **Node-local staging.** With `--stage /tmp/$SLURM_JOB_ID/out`, the simulation
 writes into a node-local directory (given to it as `$INSHIMTU_STAGE`, and as
@@ -88,7 +94,8 @@ writes into a node-local directory (given to it as `$INSHIMTU_STAGE`, and as
 each file once Catalyst is done with it, so the simulation's files never reach
 the shared file system. This needs the simulation's files to be written on the
 node Inshimtu reads them on: a one-node job, or a simulation that writes from
-one node. `--keep-stage` keeps the files, for debugging.
+one node. `--keep-stage` keeps the files, for debugging (Inshimtu's `--delete`
+cannot be given with it).
 
 `examples/` has a one-node Slurm script with staging and a multi-node one on the
 shared file system.

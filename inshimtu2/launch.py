@@ -20,6 +20,7 @@ it. This works when the simulation's output is written on the node Inshimtu
 runs on (one node, or a simulation that writes from one node).
 """
 import argparse
+import math
 import os
 import shlex
 import shutil
@@ -29,8 +30,7 @@ import sys
 import tempfile
 import time
 
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RUNNER = os.path.join(HERE, "run_inshimtu2.py")
+RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_runner.py")
 MPI_ENV = ("OMPI_", "PMIX_", "PMI_", "HYDRA_", "MPIR_")
 
 
@@ -69,13 +69,34 @@ def parse_args(argv):
                    help="seconds to wait for Inshimtu to start watching (default 300)")
     p.add_argument("--finish-timeout", type=float, default=600,
                    help="seconds to wait for Inshimtu after the simulation ends (default 600)")
+    p.add_argument("--kill-after", type=float, default=60,
+                   help="after a SIGTERM or Ctrl-C, seconds the simulation has to stop "
+                        "before it is killed (default 60)")
+    p.add_argument("--control-dir",
+                   help="where the launcher and Inshimtu's rank 0 exchange their ready and "
+                        "done files (default: a new directory in $TMPDIR). Must be visible "
+                        "to the node Inshimtu's rank 0 runs on: with Inshimtu on other "
+                        "nodes, give a directory on the shared file system")
     a = p.parse_args(own)
     a.sim = sim
     a.inshimtu = shlex.split(a.inshimtu_args) + extra
     if a.ranks < 1:
         p.error("--ranks must be >= 1")
+    for name in ("start_timeout", "finish_timeout", "kill_after"):
+        v = getattr(a, name)
+        if not math.isfinite(v) or v < 0:
+            p.error(f"--{name.replace('_', '-')} must be a finite number >= 0")
     if not a.inshimtu:
         p.error("give Inshimtu's options in --inshimtu-args or after a second '--'")
+    # checked here, before anything is created
+    if a.stage and _has(a.inshimtu, "--watch"):
+        p.error("with --stage, leave out Inshimtu's --watch: the stage is watched")
+    if a.stage and a.keep_stage and _has(a.inshimtu, "--delete"):
+        p.error("--keep-stage keeps the files: leave out Inshimtu's --delete")
+    if _has(a.inshimtu, "--done") or _has(a.inshimtu, "--ready-file"):
+        p.error("Inshimtu's --done and --ready-file are set by the launcher")
+    if a.control_dir and not os.path.isdir(a.control_dir):
+        p.error(f"--control-dir {a.control_dir}: not a directory")
     return a
 
 
@@ -118,11 +139,11 @@ def simulation_command(a):
 
 
 def _wait_for(path, proc, timeout):
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while not os.path.exists(path):
         if proc.poll() is not None:
             return False
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             return False
         time.sleep(0.1)
     return True
@@ -143,14 +164,36 @@ def shell_rc(rc):
     return 128 - rc if rc < 0 else rc
 
 
+def _group_states(pgid):
+    """The states (R, S, Z, ...) of the processes in a group, from /proc; None
+    where there is no /proc."""
+    if not os.path.isdir("/proc"):
+        return None
+    states = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat") as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue                         # gone meanwhile
+        if len(fields) > 2 and fields[2] == str(pgid):   # state, ppid, pgrp
+            states.append(fields[0])
+    return states
+
+
 def _group_alive(pgid):
+    """Whether a process group has a member that has not exited. A zombie has
+    (only its parent has not collected it yet)."""
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    states = _group_states(pgid)
+    return True if states is None else any(s != "Z" for s in states)
 
 
 def _stop(proc, grace=30):
@@ -196,12 +239,14 @@ class _Forwarder:
     def __init__(self, done):
         self.done = done
         self.first = None        # the first signal: the exit code if the simulation never ran
+        self.first_at = None     # when it came (time.monotonic)
         self.sim = None
         self.pending = []        # came before the simulation existed
 
     def __call__(self, signum, _frame=None):
         if self.first is None:
             self.first = signum
+            self.first_at = time.monotonic()
         if self.sim is None:
             self.pending.append(signum)
         elif self.sim.poll() is None:
@@ -216,28 +261,44 @@ class _Forwarder:
             _signal(sim, self.pending.pop(0))
 
 
+def _wait_simulation(sim, forward, kill_after):
+    """The simulation's exit code. After a SIGTERM or Ctrl-C it has
+    ``kill_after`` seconds to stop; then its whole process group is killed."""
+    while True:
+        try:
+            return sim.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            pass
+        if forward.first_at is not None and time.monotonic() - forward.first_at >= kill_after:
+            print(f"inshimtu2.launch: the simulation did not stop within {kill_after:g} s of "
+                  f"{signal.Signals(forward.first).name}; killing it", file=sys.stderr, flush=True)
+            _signal(sim, signal.SIGKILL)
+            return sim.wait()
+
+
 def main(argv=None):
     a = parse_args(sys.argv[1:] if argv is None else argv)
-    workdir = tempfile.mkdtemp(prefix="inshimtu2-launch-")
+    workdir = tempfile.mkdtemp(prefix="inshimtu2-launch-", dir=a.control_dir)
     made_stage = False
-    if a.stage and not os.path.isdir(a.stage):
-        os.makedirs(a.stage)
-        made_stage = True
-    cmd, done, ready = inshimtu_command(a, workdir)
-    env = dict(os.environ)
-    if a.stage:
-        env["INSHIMTU_STAGE"] = a.stage
-    shim_env = env
-    if a.ranks > 1:
-        # run under pvpython, this process may have started MPI itself: a child
-        # mpirun must not take it for the job it belongs to
-        shim_env = {k: v for k, v in env.items() if not k.startswith(MPI_ENV)}
-    print("inshimtu2.launch: inshimtu:", shlex.join(cmd), flush=True)
     shim = sim = None
-    forward = _Forwarder(done)
-    # handlers first, so no signal falls between starting a child and knowing it
-    previous = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT)}
+    previous = {}
     try:
+        if a.stage and not os.path.isdir(a.stage):
+            os.makedirs(a.stage)
+            made_stage = True
+        cmd, done, ready = inshimtu_command(a, workdir)
+        env = dict(os.environ)
+        if a.stage:
+            env["INSHIMTU_STAGE"] = a.stage
+        shim_env = env
+        if a.ranks > 1:
+            # run under pvpython, this process may have started MPI itself: a
+            # child mpirun must not take it for the job it belongs to
+            shim_env = {k: v for k, v in env.items() if not k.startswith(MPI_ENV)}
+        print("inshimtu2.launch: inshimtu:", shlex.join(cmd), flush=True)
+        forward = _Forwarder(done)
+        # handlers first, so no signal falls between starting a child and knowing it
+        previous = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT)}
         try:
             # each child in its own process group: a terminal's Ctrl-C reaches
             # them only through forward()
@@ -260,8 +321,10 @@ def main(argv=None):
                     pass
             _stop(shim)
             return 128 + forward.first
-        if not watching:
-            print("inshimtu2.launch: Inshimtu did not start watching; not starting the simulation",
+        if not watching or shim.poll() is not None:
+            # (it may also have stopped right after it started watching: an
+            # option such as --replay or --idle can end it at once)
+            print("inshimtu2.launch: Inshimtu is not watching; not starting the simulation",
                   file=sys.stderr, flush=True)
             _stop(shim)
             return shell_rc(shim.returncode) or 1
@@ -271,10 +334,11 @@ def main(argv=None):
             sim = subprocess.Popen(scmd, env=env, start_new_session=True)
         except OSError as e:
             print(f"inshimtu2.launch: cannot start the simulation: {e}", file=sys.stderr, flush=True)
-            sim_rc = 127                     # as a shell reports a command it cannot run
+            # as a shell reports it: 126 found but not executable, 127 not found
+            sim_rc = 126 if isinstance(e, PermissionError) else 127
         else:
             forward.started(sim)
-            sim_rc = sim.wait()
+            sim_rc = _wait_simulation(sim, forward, a.kill_after)
         _touch(done)
         try:
             shim_rc = shim.wait(timeout=a.finish_timeout)

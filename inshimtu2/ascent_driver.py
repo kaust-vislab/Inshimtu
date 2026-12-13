@@ -52,6 +52,7 @@ class AscentDriver:
             opts[key] = value
         if comm is not None:
             opts["mpi_comm"] = comm.py2f()
+        self._opts = opts
         self.ascent = self.ascent_module.Ascent()
         self.ascent.open(opts)
         self._held = None
@@ -94,6 +95,10 @@ class AscentDriver:
                 # compositing for this one. Not a step error: the run ends
                 # (main() aborts every rank).
                 raise RuntimeError(f"Ascent failed on rank {self.rank}: {e}") from e
+            # Ascent 0.9.6 keeps the failed actions as its last ones, and skips
+            # rebuilding its pipeline when the same actions come again: later
+            # steps would render nothing. A fresh Ascent starts clean.
+            self._reopen()
             raise ExecuteError(f"Ascent failed: {e}") from e
         t2 = time.time()
         return t1 - t0, t2 - t1
@@ -101,10 +106,30 @@ class AscentDriver:
     def _domain(self, mesh, ds, domain_id, step, sim_time):
         dom = mesh[f"domain_{domain_id:06d}"]
         keep = blueprint.describe(ds, dom)
+        for name in ("vtkGhostType", "vtkGhostType_cell"):   # _cell: a point array has the name
+            f = f"fields/{name}"
+            if dom.has_path(f) and dom[f + "/association"] == "element":
+                # VTK marks ghost and hidden cells with a bit mask; Ascent strips
+                # the cells where its own ghost field is not 0
+                import numpy as np
+                ghosts = (np.asarray(dom[f + "/values"]) != 0).astype(np.int32)
+                dom["fields/ascent_ghosts/association"] = "element"
+                dom["fields/ascent_ghosts/topology"] = dom[f + "/topology"]
+                dom["fields/ascent_ghosts/values"] = ghosts
+                keep.append(ghosts)
+                break
         dom["state/domain_id"] = int(domain_id)
         dom["state/cycle"] = int(step)
         dom["state/time"] = float(sim_time)
         return keep
+
+    def _reopen(self):
+        try:
+            self.ascent.close()
+        except Exception:  # it failed already; a new one is what matters
+            pass
+        self.ascent = self.ascent_module.Ascent()
+        self.ascent.open(self._opts)
 
     def release(self):
         self._held = None
