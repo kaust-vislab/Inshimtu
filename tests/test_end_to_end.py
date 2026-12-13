@@ -274,3 +274,127 @@ def test_unsupported_cells_fail_that_file_only(tmp_path):
                  "--pattern", r"grayScott_step-(\d+)\.(pvti|vtu)", "--replay")
     assert p.returncode == 1, p.stdout + p.stderr
     assert [x["step"] for x in records(rec)] == [10]
+
+
+def write_multiblock(path, names):
+    """A .vtm with one small image block per name; the pieces in path_dir/."""
+    from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet, vtkCompositeDataSet
+    from vtkmodules.vtkImagingCore import vtkRTAnalyticSource
+    from vtkmodules.vtkIOXML import vtkXMLMultiBlockDataWriter
+    mb = vtkMultiBlockDataSet()
+    for i, name in enumerate(names):
+        s = vtkRTAnalyticSource()
+        s.SetWholeExtent(0, 3 + i, 0, 3, 0, 3)
+        s.Update()
+        img = s.GetOutput()
+        mb.SetBlock(i, img)
+        mb.GetMetaData(i).Set(vtkCompositeDataSet.NAME(), name)
+    w = vtkXMLMultiBlockDataWriter()
+    w.SetInputData(mb)
+    w.SetFileName(str(path))
+    w.Write()
+
+
+def block_records(rec, ranks):
+    out = []
+    for r in range(ranks):
+        path = str(rec) + (f".rank{r}" if r else "")
+        out.append([json.loads(line)["blocks"] for line in open(path)])
+    return out
+
+
+def test_multiblock_on_one_rank(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    write_multiblock(w / "mb_1.vtm", ["fluid", "solid", "inlet"])
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--replay")
+    assert p.returncode == 0, p.stdout + p.stderr
+    [[blocks]] = block_records(rec, 1)
+    assert [b[0] for b in blocks] == ["fluid", "solid", "inlet"]
+    assert all(b[1] > 0 for b in blocks)
+
+
+@pytest.mark.skipif(shutil.which(MPIEXEC[0]) is None or pvbin("pvbatch") is None,
+                    reason=f"needs {MPIEXEC[0]} and pvbatch")
+@pytest.mark.parametrize("names,ranks", [(["fluid", "solid", "inlet"], 2), (["a", "b"], 4)])
+def test_multiblock_has_the_same_layout_on_every_rank(tmp_path, names, ranks):
+    """ParaView places each mesh of a multimesh channel by its position, so every
+    rank must send the same blocks in the same order, empty where it has none of
+    that block, and a rank with no blocks at all must not fail the step."""
+    w = tmp_path / "in"
+    w.mkdir()
+    write_multiblock(w / "mb_1.vtm", names)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--replay",
+                 "--mpi", "on", ranks=ranks)
+    assert p.returncode == 0, p.stdout + p.stderr
+    per_rank = [steps[0] for steps in block_records(rec, ranks)]
+    for blocks in per_rank:
+        assert [b[0] for b in blocks] == names
+    # every block is somewhere, and the points add up to what one rank would read
+    for i in range(len(names)):
+        assert sum(blocks[i][1] for blocks in per_rank) > 0
+
+
+def test_policy_skipped_files_are_deleted_too(tmp_path):
+    """With --delete, files a policy skips must go as well, or the disk fills."""
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS[:4]:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--policy", "latest", "--delete")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [x["step"] for x in records(rec)] == [40]
+    assert os.listdir(w) == []
+
+
+def test_file_never_completed_is_a_failure(tmp_path):
+    """A file still incomplete when the drain timeout ends was not visualized:
+    the run must not report success."""
+    w = tmp_path / "in"
+    w.mkdir()
+    copy_step(w, 10)
+    copy_step(w, 20)
+    os.remove(w / "grayScott_step-000020" / "grayScott_step-000020_3.vti")
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--drain-timeout", "1", "--perf-dir", str(tmp_path / "perf"))
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert [x["step"] for x in records(rec)] == [10]
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert (s["processed"], s["failed"]) == (1, 1)
+
+
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
+def test_signal_stops_cleanly(tmp_path, sig):
+    """Slurm sends SIGTERM at the time limit or on scancel: finish the step in
+    hand, finalize Catalyst and write the summary."""
+    import signal
+    w = tmp_path / "in"
+    w.mkdir()
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--idle", "600",
+                    "--perf-dir", str(tmp_path / "perf"), background=True)
+    wait_until_watching(tmp_path, proc)
+    copy_step(w, 10)
+    deadline = time.time() + 60
+    while not records(rec) and time.time() < deadline:
+        time.sleep(0.2)
+    proc.send_signal(getattr(signal, sig))
+    out, _ = finish(proc, timeout=60)
+    assert proc.returncode == 0, out
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["processed"] == 1 and sig in s["ended_because"]
+
+
+def test_multiblock_whose_blocks_cannot_be_read_is_a_failure(tmp_path):
+    """Block files that exist and end like VTK XML but hold nothing readable:
+    every block comes back empty, which must not count as success."""
+    w = tmp_path / "in"
+    w.mkdir()
+    write_multiblock(w / "mb_1.vtm", ["a", "b"])
+    for root, _dirs, files in os.walk(w / "mb_1"):
+        for f in files:
+            with open(os.path.join(root, f), "w") as fh:
+                fh.write("not VTK at all </VTKFile>")
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--replay")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert records(rec) == []

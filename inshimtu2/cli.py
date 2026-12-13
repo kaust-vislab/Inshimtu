@@ -9,10 +9,12 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import sys
 import time
+import traceback
 
-from . import __version__
+from . import __version__, blueprint
 from .catalyst_driver import Driver, ExecuteError, data_time
 from .ending import Ending
 from .perf import PerfLog
@@ -91,8 +93,22 @@ def parse_args(argv=None):
         p.error(f"--pattern: {e}")
     if a.slurm_job and not shutil.which("squeue"):
         p.error("--slurm-job needs squeue on PATH")
-    if not (a.replay or a.done or a.pid or a.slurm_job or a.idle):
+    if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):
         p.error("say when to stop: --done, --pid, --slurm-job, --idle or --replay")
+    for name in ("settle", "idle", "drain_timeout"):
+        v = getattr(a, name)
+        if v is not None and v < 0:
+            p.error(f"--{name.replace('_', '-')} must be >= 0")
+    if a.poll <= 0:
+        p.error("--poll must be > 0")
+    if a.marker:
+        try:
+            a.marker.format(path="p", dir="d", stem="s", step=0)
+        except (KeyError, IndexError, ValueError, AttributeError, TypeError) as e:
+            p.error(f"--marker: bad template ({e!r}); use {{path}}, {{dir}}, {{stem}}, {{step}}")
+    for s in a.script:
+        if not os.path.isfile(s):
+            p.error(f"--script: no such file: {s}")
     return a
 
 
@@ -105,8 +121,18 @@ def _launcher_ranks():
     return 1
 
 
+def _controller_ranks():
+    """Ranks as ParaView sees them: pvbatch has set up MPI whatever the launcher."""
+    try:
+        from vtkmodules.vtkParallelCore import vtkMultiProcessController
+    except ImportError:
+        return 1
+    c = vtkMultiProcessController.GetGlobalController()
+    return c.GetNumberOfProcesses() if c is not None else 1
+
+
 def _comm(mode):
-    if mode == "off" or (mode == "auto" and _launcher_ranks() <= 1):
+    if mode == "off" or (mode == "auto" and _launcher_ranks() <= 1 and _controller_ranks() <= 1):
         return None
     from mpi4py import MPI
     return MPI.COMM_WORLD
@@ -129,14 +155,27 @@ class Policy:
         return items, []
 
 
-def _delete(item):
+def _inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return os.path.commonpath([path, root]) == root
+
+
+def _delete(item, root=None):
+    """Delete a file and its pieces, and the piece directories left empty. Only
+    under ``root`` (the watched directory): a header may name files elsewhere.
+    Problems are reported, not raised: under MPI only rank 0 deletes."""
     dirs = set()
     for f in item.pieces + [item.path]:
+        if root is not None and not _inside(f, root):
+            print(f"inshimtu2: not deleting {f}: outside {root}", file=sys.stderr, flush=True)
+            continue
         try:
             os.remove(f)
             dirs.add(os.path.dirname(f))
         except FileNotFoundError:
             pass
+        except OSError as e:
+            print(f"inshimtu2: cannot delete {f}: {e}", file=sys.stderr, flush=True)
     base = os.path.dirname(item.path)
     for d in sorted(dirs - {base}, key=len, reverse=True):
         try:
@@ -148,6 +187,18 @@ def _delete(item):
 def main(argv=None):
     a = parse_args(argv)
     comm = _comm(a.mpi)
+    try:
+        return _run(a, comm)
+    except Exception:
+        if comm is not None and comm.Get_size() > 1:
+            # the other ranks may be waiting in a collective: end them all
+            traceback.print_exc()
+            sys.stderr.flush()
+            comm.Abort(1)
+        raise
+
+
+def _run(a, comm):
     rank = comm.Get_rank() if comm else 0
     size = comm.Get_size() if comm else 1
 
@@ -177,7 +228,14 @@ def main(argv=None):
             # files written before this point count as already there
             with open(a.ready_file, "w") as f:
                 f.write(f"{os.getpid()}\n")
+    stop = {}
+
+    def on_signal(signum, _frame):
+        stop.setdefault("signal", signal.Signals(signum).name)
+    previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+
     t_start = time.time()
+    crashed = False
     processed = skipped = failed = 0
     last_arrival = None
     reason = None
@@ -187,6 +245,11 @@ def main(argv=None):
         while True:
             items, skip, finished = [], [], False
             if rank == 0:
+                if reason is None and "signal" in stop:
+                    # a scheduler's SIGTERM leaves little time: no waiting for files
+                    reason = f"signal {stop['signal']}"
+                    drain_until = time.time()
+                    say(f"stopping: {reason}")
                 if reason is None:
                     reason = "replay finished" if a.replay else ending.check(last_arrival)
                     if reason:
@@ -202,25 +265,34 @@ def main(argv=None):
                         finished = True
                     elif time.time() >= drain_until:
                         for p in left:
-                            say(f"gave up waiting for {os.path.basename(p)}")
-                        skipped += len(left)
+                            print(f"inshimtu2: {os.path.basename(p)} never became complete",
+                                  file=sys.stderr, flush=True)
+                        failed += len(left)          # not visualized: not a success
                         finished = True
                 for it in skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
+                    if a.delete:
+                        _delete(it, a.watch)
                 skipped += len(skip)
             items, finished = bcast((items, finished))
 
             for it in items:
+                driver.release()                 # the previous step, before reading this one
                 t0 = time.time()
-                ok, data = True, None
+                ok, data, blocks = True, None, None
                 try:
                     data = read(it.path, rank=rank, size=size)
+                    if data is not None and data.IsA("vtkCompositeDataSet"):
+                        blocks = blueprint.blocks(data)
                 except Exception as e:  # a bad file must not stop the run
                     ok = False
                     print(f"inshimtu2: rank {rank}: cannot read {it.path}: {e}", file=sys.stderr,
                           flush=True)
-                composite = data is not None and data.IsA("vtkCompositeDataSet")
-                got = data is not None
+                composite = blocks is not None
+                if composite:
+                    got = any(ds is not None for _k, _n, ds in blocks)
+                else:
+                    got = data is not None
                 if comm:
                     ok = comm.allreduce(ok, op=_mpi_op("LAND"))
                     composite = comm.allreduce(composite, op=_mpi_op("LOR"))
@@ -243,9 +315,15 @@ def main(argv=None):
                         t = next((x for x in comm.allgather(t) if x is not None), None)
                 if t is None:
                     t = float(it.step)
+                layout = None
+                if composite:
+                    # every rank must send the same blocks in the same order
+                    blocks = blocks or []
+                    mine = [(k, n) for k, n, _ in blocks]
+                    layout = blueprint.layout(comm.allgather(mine) if comm else [mine])
                 try:
                     wrap, execute = driver.execute(
-                        it.step, t, data, composite=composite,
+                        it.step, t, blocks if composite else data, composite=composite, layout=layout,
                         agree=(lambda ok: comm.allreduce(ok, op=_mpi_op("LAND"))) if comm else None)
                 except ExecuteError as e:
                     failed += 1
@@ -253,13 +331,13 @@ def main(argv=None):
                         print(f"inshimtu2: step {it.step} ({it.path}): {e}", file=sys.stderr, flush=True)
                     continue
                 t2 = time.time()
-                del data
+                del data, blocks
                 t3 = t2
                 if a.delete:
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        _delete(it)
+                        _delete(it, a.watch)
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
@@ -277,8 +355,16 @@ def main(argv=None):
     except KeyboardInterrupt:
         reason = "interrupted"
         failed += 1
+    except Exception:
+        crashed = True
+        raise
     finally:
-        driver.finalize()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        if not (crashed and size > 1):
+            # with several ranks, Catalyst's finalize may wait for ranks that
+            # are stuck in a collective: main() aborts them all instead
+            driver.finalize()
         wall = time.time() - t_start
         perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
                      ended_because=reason, ranks=size)

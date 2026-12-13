@@ -173,3 +173,232 @@ def test_marker_from_the_previous_write_does_not_count(tmp_path):
     assert w.scan() == []
     write(tmp_path / "m.raw.done", "", mtime=201)
     assert [i.step for i in w.scan()] == [1]
+
+
+# -- more cases ------------------------------------------------------------
+import pytest  # noqa: E402
+
+from inshimtu2 import watch as watch_mod  # noqa: E402
+
+
+def ready_now(w):
+    """Two scans: the first records the signature, the second finds it unchanged."""
+    w.scan()
+    return w.scan()
+
+
+def test_missing_directory_finds_nothing(tmp_path):
+    w = Watcher(str(tmp_path / "not-yet"), r".*", clock=Clock())
+    assert w.scan() == [] and w.waiting() == []
+
+
+def test_directory_created_after_start_is_watched(tmp_path):
+    clock = Clock()
+    d = tmp_path / "later"
+    w = Watcher(str(d), r"x-(\d+)\.raw", clock=clock)
+    write(d / "x-1.raw", "a")
+    assert [i.step for i in ready_now(w)] == [1]
+
+
+def test_name_must_match_in_full(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    write(tmp_path / "a-1.vti.tmp")
+    write(tmp_path / "xa-1.vti")
+    assert ready_now(w) == []
+
+
+def test_directory_named_like_a_file_is_ignored(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
+    (tmp_path / "a-1.vti").mkdir()
+    assert ready_now(w) == []
+
+
+def test_recursive_finds_files_in_subdirectories(tmp_path):
+    clock = Clock()
+    flat = Watcher(str(tmp_path), r"r-(\d+)\.raw", clock=clock)
+    deep = Watcher(str(tmp_path), r"r-(\d+)\.raw", recursive=True, clock=clock)
+    write(tmp_path / "a" / "b" / "r-4.raw", "z")
+    assert ready_now(flat) == []
+    [it] = ready_now(deep)
+    assert it.step == 4 and it.path.endswith(os.path.join("a", "b", "r-4.raw"))
+
+
+def test_items_come_sorted_by_step(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"s-(\d+)\.raw", clock=clock)
+    for s in (30, 4, 100, 21):
+        write(tmp_path / f"s-{s}.raw", "q")
+    assert [i.step for i in ready_now(w)] == [4, 21, 30, 100]
+
+
+def test_each_file_is_handed_out_once(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"o-(\d+)\.raw", clock=clock)
+    write(tmp_path / "o-1.raw", "q")
+    assert len(ready_now(w)) == 1
+    assert w.scan() == [] and w.scan() == [] and w.waiting() == []
+
+
+def test_waiting_lists_files_not_ready_yet(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"v-(\d+)\.vti", clock=clock)
+    write(tmp_path / "v-1.vti", '<VTKFile type="ImageData">')     # still being written
+    w.scan()
+    assert [os.path.basename(p) for p in w.waiting()] == ["v-1.vti"]
+
+
+def test_time_group_that_is_not_a_number_gives_no_time(tmp_path):
+    """A pattern's time group can match text that is not a number: that file
+    must still be processed, just without a time, not crash the scan."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"t_(?P<step>\d+)_(?P<time>\w+)\.raw", clock=clock)
+    write(tmp_path / "t_3_abc.raw", "q")
+    write(tmp_path / "t_4_2.5.raw".replace("2.5", "25"), "q")
+    items = ready_now(w)
+    assert [(i.step, i.time) for i in items] == [(3, None), (4, 25.0)]
+
+
+def test_step_group_that_is_not_a_number_falls_back_to_arrival_order(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"u_(?P<step>\w+)\.raw", clock=clock)
+    write(tmp_path / "u_first.raw", "q")
+    [it] = ready_now(w)
+    assert it.step == 0
+
+
+def test_a_named_time_group_is_not_taken_for_the_step(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"w_(?P<time>\d+)\.raw", clock=clock)
+    write(tmp_path / "w_250.raw", "q")
+    write(tmp_path / "w_500.raw", "q")
+    items = ready_now(w)
+    assert sorted(i.step for i in items) == [0, 1]      # arrival order, not the time
+    assert sorted(i.time for i in items) == [250.0, 500.0]
+
+
+def test_scientific_time(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"e_(?P<step>\d+)_t(?P<time>[-+.\deE]+)\.raw", clock=clock)
+    write(tmp_path / "e_7_t1.5e-03.raw", "q")
+    [it] = ready_now(w)
+    assert it.time == pytest.approx(1.5e-3)
+
+
+def test_marker_template_fields(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"k-(\d+)\.raw", marker="{dir}/ok/{stem}.{step}", clock=clock)
+    write(tmp_path / "k-9.raw", "x", mtime=1)
+    assert w.scan() == []
+    write(tmp_path / "ok" / "k-9.9", "")
+    assert [i.step for i in w.scan()] == [9]
+
+
+def test_marker_also_waits_for_xml_to_be_complete(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"j-(\d+)\.vti", marker="{path}.done", clock=clock)
+    write(tmp_path / "j-1.vti", '<VTKFile type="ImageData">', mtime=1)
+    write(tmp_path / "j-1.vti.done", "")
+    assert w.scan() == []
+
+
+def test_force_waits_for_missing_pieces(tmp_path):
+    clock = Clock()
+    header = ('<VTKFile type="PImageData">\n<Piece Source="f_0.vti"/>\n'
+              '<Piece Source="f_1.vti"/>\n</VTKFile>\n')
+    write(tmp_path / "f-1.pvti", header)
+    write(tmp_path / "f_0.vti")
+    w = Watcher(str(tmp_path), r"f-(\d+)\.pvti", existing=True, clock=clock)
+    assert w.scan(force=True) == []
+    write(tmp_path / "f_1.vti")
+    assert [i.step for i in w.scan(force=True)] == [1]
+
+
+def test_file_vanishing_mid_scan_is_skipped(tmp_path, monkeypatch):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"g-(\d+)\.raw", clock=clock)
+    write(tmp_path / "g-1.raw", "q")
+    w.scan()
+    real = watch_mod._stat
+
+    def gone(path):
+        os.remove(path)
+        return real(path)
+    monkeypatch.setattr(watch_mod, "_stat", gone)
+    assert w.scan() == []
+
+
+def test_existing_files_are_taken_when_asked(tmp_path):
+    clock = Clock()
+    write(tmp_path / "h-1.raw", "q")
+    w = Watcher(str(tmp_path), r"h-(\d+)\.raw", existing=True, clock=clock)
+    assert [i.step for i in ready_now(w)] == [1]
+
+
+def test_first_seen_and_ready_at(tmp_path):
+    clock = Clock(10)
+    w = Watcher(str(tmp_path), r"i-(\d+)\.raw", settle=5, clock=clock)
+    write(tmp_path / "i-1.raw", "q")
+    w.scan()
+    clock.t = 16
+    [it] = w.scan()
+    assert (it.first_seen, it.ready_at) == (10, 16)
+
+
+def test_piece_sources_with_absolute_paths_and_subdirectories(tmp_path):
+    absolute = tmp_path / "abs_0.vti"
+    header = (f'<VTKFile type="PUnstructuredGrid">\n<Piece Source="{absolute}"/>\n'
+              '<Piece Source="sub/rel_1.vtu"/>\n</VTKFile>\n')
+    write(tmp_path / "q.pvtu", header)
+    assert piece_files(str(tmp_path / "q.pvtu")) == [str(absolute), str(tmp_path / "sub" / "rel_1.vtu")]
+
+
+def test_multiblock_waits_for_the_files_it_names(tmp_path):
+    """A .vtm (and .vtpd/.vtpc) names its blocks' files with DataSet file=...;
+    the header can be complete before those are."""
+    clock = Clock()
+    vtm = ('<VTKFile type="vtkMultiBlockDataSet">\n<vtkMultiBlockDataSet>\n'
+           '<DataSet index="0" name="a" file="mb/mb_0.vtu"/>\n'
+           '<DataSet index="1" name="b" file="mb/mb_1.vtu"/>\n'
+           '</vtkMultiBlockDataSet>\n</VTKFile>\n')
+    w = Watcher(str(tmp_path), r"mb-(\d+)\.vtm", clock=clock)
+    write(tmp_path / "mb-3.vtm", vtm)
+    write(tmp_path / "mb" / "mb_0.vtu")
+    write(tmp_path / "mb" / "mb_1.vtu", '<VTKFile type="UnstructuredGrid">')   # half written
+    assert ready_now(w) == []
+    write(tmp_path / "mb" / "mb_1.vtu")
+    [it] = ready_now(w)
+    assert len(it.pieces) == 2
+
+
+def test_xml_complete_ignores_trailing_whitespace_and_handles_tiny_files(tmp_path):
+    write(tmp_path / "a.vti", "</VTKFile>\n\n   \n")
+    write(tmp_path / "b.vti", "")
+    assert xml_complete(str(tmp_path / "a.vti"))
+    assert not xml_complete(str(tmp_path / "b.vti"))
+    assert not xml_complete(str(tmp_path / "missing.vti"))
+
+
+def test_without_a_step_in_the_name_files_go_in_name_order(tmp_path):
+    clock = Clock()
+    for n in ("c.raw", "a.raw", "b10.raw", "b9.raw"):
+        write(tmp_path / n, "q")
+    w = Watcher(str(tmp_path), r"\w+\.raw", existing=True, clock=clock)
+    items = ready_now(w)
+    assert [os.path.basename(i.path) for i in items] == ["a.raw", "b9.raw", "b10.raw", "c.raw"]
+    assert [i.step for i in items] == [0, 1, 2, 3]
+
+
+def test_a_marker_counts_once(tmp_path):
+    """File clocks can put a rewritten file in the same second as the old marker:
+    a marker that already released this name must change before it counts again."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"n-(\d+)\.raw", marker="{path}.done", clock=clock)
+    write(tmp_path / "n-1.raw", "first", mtime=100)
+    write(tmp_path / "n-1.raw.done", "", mtime=100)
+    assert [i.step for i in w.scan()] == [1]
+    write(tmp_path / "n-1.raw", "second step", mtime=100)       # same second
+    assert w.scan() == []
+    write(tmp_path / "n-1.raw.done", "", mtime=101)
+    assert [i.step for i in w.scan()] == [1]

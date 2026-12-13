@@ -57,12 +57,15 @@ stop condition.
 
 A matching file is read only when all of these hold:
 
-* for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists;
+* for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists,
+  and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names;
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
 * the file and its pieces were unchanged over one scan, and for `--settle S`
   seconds by Inshimtu's own clock (file system clock skew does not matter);
 * or, with `--marker '{path}.done'`, instead of the last check, the marker file
-  the simulation writes exists.
+  the simulation writes exists and is not older than the file. Fields: `{path}`,
+  `{dir}`, `{stem}` (name without extension), `{step}`. A marker releases one write:
+  for a file rewritten under the same name, the marker must be written again.
 
 A file the simulation rewrites under the same name (one output file overwritten
 every step) is processed again each time it changes.
@@ -72,7 +75,7 @@ every step) is processed again each time it changes.
 | Option | Meaning |
 | :--- | :--- |
 | `--watch DIR` | directory the simulation writes into (`--recursive` for subdirectories) |
-| `--pattern RE` | regular expression for the whole file name. Named group `step`, else group 1, is the step; named group `time`, if present, the time. With no step in the name, files are numbered in order of arrival from 0 |
+| `--pattern RE` | regular expression for the whole file name. Named group `step`, else group 1, is the step; named group `time`, if present, the time. With no step in the name, files are numbered from 0 in name order (numbers by value) |
 | `--existing` | also process matching files already there at start |
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
@@ -80,18 +83,22 @@ every step) is processed again each time it changes.
 | `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
 | `--idle S` | stop after `S` seconds without a new file |
 | `--replay` | process the files already there, then stop |
-| `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written |
+| `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--delete` | delete each file and its pieces once Catalyst is done with it |
+| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch` |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
-| `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher reports several ranks |
+| `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
 | `--ready-file F` | create `F` once watching has started; a batch script can wait for it before starting the simulation |
 | `--perf-dir D` | write timings (below) |
 
 The time given to Catalyst comes, in order, from the `time` group, `--dt`, a
 `TimeValue` field in the data, or the step.
+
+SIGTERM (a Slurm time limit or `scancel`) and SIGINT stop the watch: the files
+already found complete are processed, Catalyst is finalized and the summary is
+written. The exit code is 0 if every file was processed, 1 if any failed.
 
 ## Reading formats
 
@@ -102,9 +109,15 @@ Exodus, ...) can be watched too.
 
 The data is described to Catalyst as Conduit Mesh Blueprint without copying the
 field arrays: image data, rectilinear, structured and unstructured grids and poly
-data (including mixed linear cell shapes and multi-component arrays). Multiblock
-and partitioned data are passed as one mesh per block (Catalyst's `multimesh`
-channel type).
+data (mixed linear cell shapes; pixels and voxels as quads and hexahedra; points
+without cells, such as particles, as a point mesh; multi-component and bit arrays).
+Multiblock and partitioned data are passed as one mesh per block (Catalyst's
+`multimesh` channel type). Every rank passes every block, in the same order, with
+an empty mesh where it holds none of a block, since ParaView places the meshes by
+position; the partitions of one block that a rank holds are merged into one.
+
+A VTK XML file that a reader reports an error for (a missing or truncated piece)
+counts as failed, on whichever rank needed that piece.
 
 ## Parallel
 
@@ -152,11 +165,12 @@ Catalyst 2.1 built with Python bindings.
 ## Limitations
 
 * Files are found by scanning the directory, so very large directories make each scan slower.
-* Multiblock data on several ranks: a rank with no blocks passes none.
 * Cell shapes beyond the linear ones (quadratic, polyhedra) are not supported: such a
   file is reported as failed and the run goes on. Polygons mixed with other shapes are
   triangulated.
 * A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
+  A `/` in an array or block name becomes `_`.
+* If one rank hits an unexpected error, all ranks stop (`MPI_Abort`) rather than wait.
 
 ## License
 

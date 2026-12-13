@@ -15,6 +15,18 @@ def verify(node):
     assert ok, str(info)
 
 
+def meshes(data, node=None):
+    """describe_meshes for one rank holding all of ``data``."""
+    import catalyst_conduit as conduit
+    from inshimtu2 import blueprint
+    node = conduit.Node() if node is None else node
+    mine = blueprint.blocks(data)
+    blueprint.describe_meshes(mine, node, blueprint.layout([[(k, n) for k, n, _ in mine]]))
+    for name in node.child_names():
+        verify(node[name])
+    return node
+
+
 def describe(ds):
     import catalyst_conduit as conduit
     from inshimtu2 import blueprint
@@ -158,20 +170,17 @@ def test_empty_mesh_verifies():
 
 
 def test_composite_is_one_mesh_per_named_leaf():
-    import catalyst_conduit as conduit
     from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet, vtkCompositeDataSet
-    from inshimtu2 import blueprint
     mb = vtkMultiBlockDataSet()
     mb.SetBlock(0, wavelet())
     mb.GetMetaData(0).Set(vtkCompositeDataSet.NAME(), "fluid/core")
     mb.SetBlock(1, None)
     mb.SetBlock(2, wavelet((0, 2, 0, 2, 0, 2)))
-    n = conduit.Node()
-    blueprint.describe_meshes(mb, n)
-    names = list(n.child_names())
-    assert names[0] == "fluid_core" and names[1].startswith("block_") and len(names) == 2
-    for name in names:
-        verify(n[name])
+    n = meshes(mb)
+    # every leaf, the empty one too (as an empty mesh), so ranks line up
+    assert list(n.child_names()) == ["fluid_core", "block_2", "block_3"]
+    assert n["block_2/coordsets/coords/type"] == "explicit"
+    assert n["block_3/coordsets/coords/type"] == "uniform"
 
 
 def test_unknown_cell_type_is_refused():
@@ -216,3 +225,324 @@ def test_polygons_mixed_with_triangles_are_triangulated():
     pd.SetPolys(polys)
     n, _ = describe(pd)
     assert n["topologies/mesh/elements/shape"] == "tri"
+
+
+# -- more cases ------------------------------------------------------------
+def points(coords):
+    from vtkmodules.vtkCommonCore import vtkPoints
+    pts = vtkPoints()
+    for p in coords:
+        pts.InsertNextPoint(p)
+    return pts
+
+
+def ug_with(cell_type, ids, coords):
+    from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
+    ug = vtkUnstructuredGrid()
+    ug.SetPoints(points(coords))
+    ug.InsertNextCell(cell_type, len(ids), ids)
+    return ug
+
+
+CUBE = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)]
+
+
+def test_2d_image():
+    n, _ = describe(wavelet((0, 9, 0, 4, 0, 0)))
+    assert [n[f"coordsets/coords/dims/{k}"] for k in "ijk"] == [10, 5, 1]
+
+
+def test_image_with_a_rotation_is_refused():
+    from inshimtu2.blueprint import UnsupportedData
+    img = wavelet()
+    img.SetDirectionMatrix(0, -1, 0, 1, 0, 0, 0, 0, 1)
+    with pytest.raises(UnsupportedData):
+        describe(img)
+
+
+def test_composite_passed_to_describe_is_refused():
+    from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet
+    from inshimtu2 import blueprint
+    import catalyst_conduit as conduit
+    with pytest.raises(blueprint.UnsupportedData):
+        blueprint.describe(vtkMultiBlockDataSet(), conduit.Node())
+
+
+def test_unsupported_data_object_is_refused():
+    from vtkmodules.vtkCommonDataModel import vtkHyperTreeGrid
+    from inshimtu2 import blueprint
+    import catalyst_conduit as conduit
+    with pytest.raises(blueprint.UnsupportedData):
+        blueprint.describe(vtkHyperTreeGrid(), conduit.Node())
+
+
+def test_composite_with_only_empty_leaves_sends_empty_meshes():
+    """A rank may hold none of a file's blocks; it still sends every block."""
+    from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet, vtkUnstructuredGrid
+    mb = vtkMultiBlockDataSet()
+    mb.SetBlock(0, vtkUnstructuredGrid())
+    mb.SetBlock(1, None)
+    assert len(meshes(mb).child_names()) == 2
+
+
+def test_composite_blocks_with_the_same_name_stay_apart():
+    from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet, vtkCompositeDataSet
+    mb = vtkMultiBlockDataSet()
+    for i in range(3):
+        mb.SetBlock(i, wavelet())
+        mb.GetMetaData(i).Set(vtkCompositeDataSet.NAME(), "same name")
+    node = meshes(mb)
+    assert sorted(node.child_names()) == ["same_name", "same_name_", "same_name__"]
+
+
+def test_unnamed_blocks_get_their_flat_index():
+    from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet
+    mb = vtkMultiBlockDataSet()
+    mb.SetBlock(0, wavelet())
+    mb.SetBlock(1, wavelet())
+    node = meshes(mb)
+    assert all(n.startswith("block_") for n in node.child_names()) and len(node.child_names()) == 2
+
+
+def test_structured_grid_flat_in_a_middle_axis():
+    """dims (4, 1, 3): the elements are 3 x 2, numbered over the two real axes."""
+    from vtkmodules.vtkCommonDataModel import vtkStructuredGrid
+    sg = vtkStructuredGrid()
+    sg.SetDimensions(4, 1, 3)
+    sg.SetPoints(points([(i, 0, k) for k in range(3) for i in range(4)]))
+    n, _ = describe(sg)
+    e = n["topologies/mesh/elements/dims"]
+    assert (e["i"], e["j"]) == (3, 2) and not e.has_child("k")
+
+
+def test_point_cloud_without_cells_is_a_point_mesh():
+    """Particle output is often points with no cells."""
+    from vtkmodules.vtkCommonDataModel import vtkPolyData
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+    pd = vtkPolyData()
+    pd.SetPoints(points([(0, 0, 0), (1, 2, 3), (4, 5, 6)]))
+    mass = vtkFloatArray()
+    mass.SetName("mass")
+    for v in (1, 2, 3):
+        mass.InsertNextValue(v)
+    pd.GetPointData().AddArray(mass)
+    n, _ = describe(pd)
+    assert n["topologies/mesh/elements/shape"] == "point"
+    assert list(np.asarray(n["topologies/mesh/elements/connectivity"])) == [0, 1, 2]
+    assert list(np.asarray(n["fields/mass/values"])) == [1, 2, 3]
+
+
+def test_voxel_becomes_hex_with_hex_node_order():
+    from vtkmodules.vtkCommonDataModel import VTK_VOXEL
+    n, _ = describe(ug_with(VTK_VOXEL, list(range(8)), CUBE))
+    e = n["topologies/mesh/elements"]
+    assert e["shape"] == "hex"
+    assert list(np.asarray(e["connectivity"])) == [0, 1, 3, 2, 4, 5, 7, 6]
+
+
+def test_pixel_becomes_quad_with_quad_node_order():
+    from vtkmodules.vtkCommonDataModel import VTK_PIXEL
+    n, _ = describe(ug_with(VTK_PIXEL, [0, 1, 2, 3], CUBE[:4]))
+    e = n["topologies/mesh/elements"]
+    assert e["shape"] == "quad"
+    assert list(np.asarray(e["connectivity"])) == [0, 1, 3, 2]
+
+
+def test_voxels_mixed_with_tets():
+    from vtkmodules.vtkCommonDataModel import VTK_VOXEL, VTK_TETRA
+    ug = ug_with(VTK_VOXEL, list(range(8)), CUBE + [(0, 0, 2)])
+    ug.InsertNextCell(VTK_TETRA, 4, [4, 5, 6, 8])
+    n, _ = describe(ug)
+    e = n["topologies/mesh/elements"]
+    assert e["shape"] == "mixed"
+    assert list(np.asarray(e["shapes"])) == [12, 10]           # hex, tet
+    assert list(np.asarray(e["connectivity"]))[:8] == [0, 1, 3, 2, 4, 5, 7, 6]
+
+
+def test_array_name_with_a_slash():
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+    img = wavelet()
+    a = vtkFloatArray()
+    a.SetName("u/v")
+    a.SetNumberOfTuples(img.GetNumberOfPoints())
+    a.Fill(1.0)
+    img.GetPointData().AddArray(a)
+    n, _ = describe(img)                                       # verify() inside
+    assert n["fields"].has_child("u_v")
+
+
+def test_bit_arrays_are_unpacked_and_string_arrays_skipped():
+    from vtkmodules.vtkCommonCore import vtkBitArray, vtkStringArray
+    img = wavelet()
+    b = vtkBitArray()
+    b.SetName("flags")
+    for i in range(img.GetNumberOfPoints()):
+        b.InsertNextValue(i % 3 == 0)
+    img.GetPointData().AddArray(b)
+    s = vtkStringArray()
+    s.SetName("labels")
+    s.SetNumberOfValues(img.GetNumberOfPoints())
+    img.GetPointData().AddArray(s)
+    n, _ = describe(img)
+    assert sorted(n["fields"].child_names()) == ["RTData", "flags"]
+    assert list(np.asarray(n["fields/flags/values"])[:4]) == [1, 0, 0, 1]
+
+
+def test_unnamed_array_is_skipped():
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+    img = wavelet()
+    a = vtkFloatArray()
+    a.SetNumberOfTuples(img.GetNumberOfPoints())
+    img.GetPointData().AddArray(a)
+    n, _ = describe(img)
+    assert n["fields"].child_names() == ["RTData"]
+
+
+def test_cell_array_named_like_the_renamed_one():
+    """Point 'p', cell 'p' and cell 'p_cell': three distinct fields."""
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+    img = wavelet((0, 2, 0, 2, 0, 2))
+
+    def arr(name, n):
+        a = vtkFloatArray()
+        a.SetName(name)
+        a.SetNumberOfTuples(n)
+        a.Fill(len(name))
+        return a
+    img.GetPointData().AddArray(arr("p", img.GetNumberOfPoints()))
+    img.GetCellData().AddArray(arr("p_cell", img.GetNumberOfCells()))
+    img.GetCellData().AddArray(arr("p", img.GetNumberOfCells()))
+    n, _ = describe(img)
+    names = n["fields"].child_names()
+    assert len(names) == len(set(names)) == 4                   # RTData, p, and two cell arrays
+
+
+def test_two_component_and_tensor_fields():
+    from vtkmodules.vtkCommonCore import vtkDoubleArray
+    img = wavelet((0, 2, 0, 2, 0, 2))
+    for name, nc in (("uv", 2), ("stress", 9)):
+        a = vtkDoubleArray()
+        a.SetName(name)
+        a.SetNumberOfComponents(nc)
+        a.SetNumberOfTuples(img.GetNumberOfPoints())
+        a.Fill(2.0)
+        img.GetPointData().AddArray(a)
+    n, _ = describe(img)
+    assert n["fields/uv/values"].child_names() == ["x", "y"]
+    assert n["fields/stress/values"].child_names() == [f"c{i}" for i in range(9)]
+
+
+def test_integer_and_double_fields_keep_their_values():
+    from vtkmodules.vtkCommonCore import vtkIntArray, vtkDoubleArray
+    img = wavelet((0, 1, 0, 1, 0, 1))
+    for cls, name in ((vtkIntArray, "i"), (vtkDoubleArray, "d")):
+        a = cls()
+        a.SetName(name)
+        for v in range(img.GetNumberOfPoints()):
+            a.InsertNextValue(v)
+        img.GetPointData().AddArray(a)
+    n, _ = describe(img)
+    assert list(np.asarray(n["fields/i/values"])) == list(range(8))
+    assert np.asarray(n["fields/d/values"]).dtype == np.float64
+
+
+def test_unstructured_grid_without_points_is_refused():
+    from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
+    from inshimtu2 import blueprint
+    import catalyst_conduit as conduit
+    with pytest.raises(blueprint.UnsupportedData):
+        blueprint.describe(vtkUnstructuredGrid(), conduit.Node())
+
+
+def test_lines_and_vertices():
+    from vtkmodules.vtkCommonDataModel import VTK_LINE, VTK_VERTEX
+    ug = ug_with(VTK_LINE, [0, 1], CUBE[:3])
+    ug.InsertNextCell(VTK_VERTEX, 1, [2])
+    n, _ = describe(ug)
+    assert n["topologies/mesh/elements/shape"] == "mixed"
+
+
+def test_describe_empty_verifies():
+    import catalyst_conduit as conduit
+    from inshimtu2 import blueprint
+    n = conduit.Node()
+    blueprint.describe_empty(n)
+    verify(n)
+
+
+def test_kept_arrays_stay_valid_after_the_source_is_gone():
+    """The node points into the kept arrays: dropping the VTK object must not
+    free memory the node still refers to while ``keep`` is alive."""
+    import gc
+    import catalyst_conduit as conduit
+    from inshimtu2 import blueprint
+    from vtkmodules.vtkFiltersSources import vtkSphereSource
+    s = vtkSphereSource()
+    s.SetThetaResolution(16)
+    s.Update()
+    pd = s.GetOutput()
+    expect = np.array(pd.GetPoints().GetPoint(5))
+    n = conduit.Node()
+    keep = blueprint.describe(pd, n)
+    del pd, s
+    gc.collect()
+    got = [float(np.asarray(n[f"coordsets/coords/values/{a}"])[5]) for a in "xyz"]
+    assert np.allclose(got, expect)
+    del keep
+
+
+def test_layout_is_the_union_of_every_ranks_blocks_in_key_order():
+    from inshimtu2.blueprint import layout
+    r0 = [((1,), "fluid"), ((2,), None)]
+    r1 = [((3,), "inlet"), ((2,), "solid")]
+    r2 = []
+    assert layout([r0, r1, r2]) == [((1,), "fluid"), ((2,), "solid"), ((3,), "inlet")]
+    assert layout([r2, r1, r0]) == layout([r0, r1, r2])
+
+
+def test_layout_names_are_safe_and_unique():
+    from inshimtu2.blueprint import layout
+    got = layout([[((1,), "a b/c"), ((2,), "a_b_c"), ((4,), None), ((5,), "block_4")]])
+    assert [n for _k, n in got] == ["a_b_c", "a_b_c_", "block_4", "block_4_"]
+
+
+def test_layout_of_nothing():
+    from inshimtu2.blueprint import layout
+    assert layout([[], []]) == []
+
+
+def test_partitioned_collection_merges_partitions_per_data_set():
+    from vtkmodules.vtkCommonDataModel import (vtkPartitionedDataSetCollection,
+                                               vtkPartitionedDataSet, vtkCompositeDataSet)
+    from inshimtu2 import blueprint
+    pdc = vtkPartitionedDataSetCollection()
+    a = vtkPartitionedDataSet()
+    a.SetPartition(0, wavelet((0, 2, 0, 2, 0, 2)))
+    a.SetPartition(1, wavelet((2, 4, 0, 2, 0, 2)))
+    b = vtkPartitionedDataSet()
+    pdc.SetPartitionedDataSet(0, a)
+    pdc.SetPartitionedDataSet(1, b)
+    pdc.GetMetaData(0).Set(vtkCompositeDataSet.NAME(), "two parts")
+    mine = blueprint.blocks(pdc)
+    assert [(k, n) for k, n, _ in mine] == [((0,), "two parts"), ((1,), None)]
+    assert mine[0][2].GetNumberOfPoints() == 2 * 27 and mine[1][2] is None
+    node = meshes(pdc)
+    assert list(node.child_names()) == ["two_parts", "block_1"]
+
+
+def test_partitioned_data_set_is_one_block():
+    from vtkmodules.vtkCommonDataModel import vtkPartitionedDataSet
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, wavelet())
+    assert list(meshes(pds).child_names()) == ["block_0"]
+
+
+def test_unsupported_block_is_refused():
+    from vtkmodules.vtkCommonDataModel import vtkMultiBlockDataSet, vtkHyperTreeGrid
+    from inshimtu2 import blueprint
+    import catalyst_conduit as conduit
+    mb = vtkMultiBlockDataSet()
+    mb.SetBlock(0, vtkHyperTreeGrid())
+    mine = blueprint.blocks(mb)
+    with pytest.raises(blueprint.UnsupportedData):
+        blueprint.describe_meshes(mine, conduit.Node(), blueprint.layout([[(k, n) for k, n, _ in mine]]))

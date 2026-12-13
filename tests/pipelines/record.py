@@ -32,9 +32,24 @@ def catalyst_execute(info):
     rec = {"step": info.timestep, "time": info.time, "class": di.GetDataClassName(),
            "bounds": list(di.GetBounds()), "points": di.GetNumberOfPoints(),
            "partitions": di.GetNumberOfDataSets(), "arrays": arrays, "cell_arrays": cell_arrays,
-           "ranks": c.GetNumberOfProcesses() if c is not None else 1}
+           "ranks": c.GetNumberOfProcesses() if c is not None else 1,
+           "blocks": _blocks(producer.GetClientSideObject().GetOutputDataObject(0))}
     path = os.environ.get("INSHIMTU_TEST_RECORD", "record.jsonl")
     if rank:
         path += f".rank{rank}"
     with open(path, "a") as f:
         f.write(json.dumps(rec) + "\n")
+
+
+def _blocks(data):
+    """This rank's blocks, for multimesh input: [name, points] per block, in order."""
+    if data is None or not data.IsA("vtkPartitionedDataSetCollection"):
+        return None
+    from vtkmodules.vtkCommonDataModel import vtkCompositeDataSet
+    out = []
+    for i in range(data.GetNumberOfPartitionedDataSets()):
+        md = data.GetMetaData(i) if data.HasMetaData(i) else None
+        name = md.Get(vtkCompositeDataSet.NAME()) if md and md.Has(vtkCompositeDataSet.NAME()) else None
+        pds = data.GetPartitionedDataSet(i)
+        out.append([name, int(pds.GetNumberOfPoints()) if pds is not None else 0])
+    return out

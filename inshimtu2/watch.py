@@ -3,9 +3,11 @@
 A file is *ready* when every check below passes:
 
 * its name matches the pattern (``re.fullmatch`` on the base name);
-* for a parallel VTK header (``.pvti``, ``.pvtu``, ...) every piece it names exists;
+* for a parallel VTK header (``.pvti``, ``.pvtu``, ...) every piece it names exists,
+  and for a ``.vtm``/``.vtpd``/``.vtpc`` every block file it names;
 * for VTK XML files (header and pieces) the file ends with ``</VTKFile>``;
-* with a marker template, the marker file exists; otherwise the file and its pieces
+* with a marker template, the marker file exists, is not older than the file, and
+  is not the marker that released the previous write of this name; otherwise the file and its pieces
   kept the same size and modification time over one scan, and have not changed
   for ``settle`` seconds (by Inshimtu's clock, so file system clock skew does not matter).
 
@@ -22,6 +24,7 @@ from dataclasses import dataclass, field
 XML_SUFFIXES = (".vti", ".vtr", ".vts", ".vtu", ".vtp", ".vtm",
                 ".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp", ".vtpd", ".vtpc")
 PARALLEL_SUFFIXES = (".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp")
+COLLECTION_SUFFIXES = (".vtm", ".vtpd", ".vtpc")
 XML_END = b"</VTKFile>"
 
 
@@ -36,13 +39,29 @@ class Item:
 
 
 def piece_files(path):
-    """Paths of the pieces a parallel VTK XML header names, in piece order."""
-    if not path.endswith(PARALLEL_SUFFIXES):
+    """Paths of the files a VTK XML header names, in order: the pieces of a
+    parallel file, or the block files of a .vtm, .vtpd or .vtpc."""
+    if path.endswith(PARALLEL_SUFFIXES):
+        rx = r'<Piece\b[^>]*\bSource="([^"]+)"'
+    elif path.endswith(COLLECTION_SUFFIXES):
+        rx = r'<DataSet\b[^>]*\bfile="([^"]+)"'
+    else:
         return []
     with open(path, "r", errors="replace") as f:
         text = f.read()
     base = os.path.dirname(path)
-    return [os.path.join(base, s) for s in re.findall(r'<Piece\b[^>]*\bSource="([^"]+)"', text)]
+    return [os.path.join(base, s) for s in re.findall(rx, text)]
+
+
+def _natural(text):
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.split(r"(\d+)", text)]
+
+
+def _number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
 
 
 def _stat(path):
@@ -78,6 +97,8 @@ class Watcher:
         self._changed_at = {}        # path -> when we last saw that signature change
         self._arrival_step = {}      # path -> step, when the name carries none
         self._arrivals = 0
+        self._marker_used = {}       # path -> marker signature that released it last
+        self._marker_seen = {}
         if not existing:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
@@ -105,7 +126,9 @@ class Watcher:
 
     def _matches(self):
         out = []
-        for path, name in self._candidates():
+        # name order (numbers by value), so files without a step in the name
+        # are numbered and processed in the order their names give
+        for path, name in sorted(self._candidates(), key=lambda c: _natural(c[0])):
             m = self.rx.fullmatch(name)
             if not m:
                 continue
@@ -145,12 +168,19 @@ class Watcher:
             if self.marker:
                 # the marker must be newer than the file: a file rewritten under
                 # the same name still has the previous step's marker beside it
+                # and a marker counts once: file clocks can put a rewrite in the
+                # same second as the marker that released the previous write
                 mk = self._marker_path(path, step)
                 try:
-                    newer = os.stat(mk).st_mtime_ns >= max(os.stat(f).st_mtime_ns for f in files)
+                    st = os.stat(mk)
+                    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+                    ok = (st.st_mtime_ns >= max(os.stat(f).st_mtime_ns for f in files)
+                          and sig != self._marker_used.get(path))
                 except OSError:
-                    newer = False
-                return newer, pieces
+                    return False, pieces
+                if ok:
+                    self._marker_seen[path] = sig      # used once the file is handed out
+                return ok, pieces
             sig = self._signature(files)
         except (OSError, ValueError):
             return False, []
@@ -183,8 +213,9 @@ class Watcher:
                 continue
             self._last.pop(path, None)
             self._changed_at.pop(path, None)
-            t = m.groupdict().get("time")
-            ready.append(Item(path=path, step=step, time=float(t) if t is not None else None,
+            if path in self._marker_seen:
+                self._marker_used[path] = self._marker_seen.pop(path)
+            ready.append(Item(path=path, step=step, time=_number(m.groupdict().get("time")),
                               first_seen=self._first_seen[path], ready_at=now, pieces=pieces))
         ready.sort(key=lambda it: (it.step, it.path))
         return ready
@@ -203,13 +234,16 @@ class Watcher:
 
     def _step(self, m, path):
         gd = m.groupdict()
-        if gd.get("step") is not None:
-            return int(gd["step"])
-        if m.groups() and m.group(1) is not None and "step" not in gd:
-            try:
-                return int(m.group(1))
-            except ValueError:
-                pass
+        if "step" in gd:
+            text = gd["step"]
+        elif m.groups() and 1 not in self.rx.groupindex.values():
+            text = m.group(1)               # group 1, unless it is a named group
+        else:
+            text = None
+        try:
+            return int(text)
+        except (TypeError, ValueError):
+            pass
         if path not in self._arrival_step:
             self._arrival_step[path] = self._arrivals
             self._arrivals += 1

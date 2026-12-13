@@ -72,38 +72,101 @@ def describe_empty(mesh):
     return keep
 
 
-def describe_meshes(data, node):
-    """Fill ``node`` with one mesh per non-empty leaf of a composite data set,
-    named after the block (``block_N`` if it has no name)."""
-    keep = []
-    used = set()
-    for index, name, leaf in leaves(data):
-        name = re.sub(r"[^A-Za-z0-9_.-]", "_", name) if name else f"block_{index}"
+def blocks(data):
+    """This rank's blocks of a composite data set: ``[(key, name, data set or None)]``.
+
+    The key identifies a block the same way on every rank that read the same
+    file: the flat index in a multiblock tree, the partitioned data set's index
+    in a collection. The partitions of one partitioned data set that a rank
+    holds are merged into one data set, as ParaView wants one per mesh.
+    """
+    from vtkmodules.vtkCommonDataModel import vtkCompositeDataSet
+    out = []
+    if data.IsA("vtkPartitionedDataSetCollection"):
+        for i in range(data.GetNumberOfPartitionedDataSets()):
+            md = data.GetMetaData(i) if data.HasMetaData(i) else None
+            name = md.Get(vtkCompositeDataSet.NAME()) if md and md.Has(vtkCompositeDataSet.NAME()) else None
+            out.append(((i,), name, _merge(data.GetPartitionedDataSet(i))))
+        return out
+    if data.IsA("vtkPartitionedDataSet"):
+        return [((0,), None, _merge(data))]
+    it = data.NewIterator()
+    it.SkipEmptyNodesOff()
+    it.InitTraversal()
+    while not it.IsDoneWithTraversal():
+        name = None
+        if it.HasCurrentMetaData():
+            md = it.GetCurrentMetaData()
+            if md.Has(vtkCompositeDataSet.NAME()):
+                name = md.Get(vtkCompositeDataSet.NAME())
+        out.append(((it.GetCurrentFlatIndex(),), name, _non_empty(it.GetCurrentDataObject())))
+        it.GoToNextItem()
+    return out
+
+
+def _non_empty(ds):
+    if ds is None or not ds.IsA("vtkDataSet") or ds.GetNumberOfPoints() == 0:
+        return ds if ds is not None and not ds.IsA("vtkDataSet") else None
+    return ds
+
+
+def _merge(pds):
+    """One data set from the non-empty partitions of a partitioned data set."""
+    if pds is None:
+        return None
+    parts = [p for p in (pds.GetPartition(i) for i in range(pds.GetNumberOfPartitions()))
+             if _non_empty(p) is not None]
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter
+    af = vtkAppendFilter()
+    for p in parts:
+        af.AddInputData(p)
+    af.Update()
+    return af.GetOutput()
+
+
+def layout(per_rank):
+    """The blocks every rank will send, in order: ``[(key, mesh name)]``, from
+    each rank's ``[(key, name)]``. Names come from the file, else ``block_N``,
+    made unique in key order, so every rank names every block the same."""
+    names = {}
+    for blist in per_rank:
+        for key, name in blist:
+            if names.get(key) is None:
+                names[key] = name
+    out, used = [], set()
+    for key in sorted(names):
+        name = names[key]
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", name) if name else "block_" + "_".join(map(str, key))
         while name in used:
             name += "_"
         used.add(name)
-        keep += _describe_dataset(leaf, node[name])
-    if not used:
-        raise UnsupportedData("composite data set has no non-empty leaves")
+        out.append((key, name))
+    return out
+
+
+def describe_meshes(my_blocks, node, agreed):
+    """Fill ``node`` with one mesh per block of the agreed layout: this rank's
+    data for that block, or an empty mesh where it has none."""
+    keep = []
+    mine = {key: ds for key, _name, ds in my_blocks}
+    for key, name in agreed:
+        ds = mine.get(key)
+        if ds is None:
+            keep += describe_empty(node[name])
+        else:
+            keep += _describe_dataset(ds, node[name])
     return keep
 
 
 def leaves(data):
     """Yield ``(flat index, name, data set)`` for each non-empty leaf."""
-    from vtkmodules.vtkCommonDataModel import vtkCompositeDataSet
-    it = data.NewIterator()
-    it.SkipEmptyNodesOn()
-    it.InitTraversal()
-    while not it.IsDoneWithTraversal():
-        leaf = it.GetCurrentDataObject()
-        if leaf is not None and leaf.IsA("vtkDataSet") and leaf.GetNumberOfPoints() > 0:
-            name = None
-            if it.HasCurrentMetaData():
-                md = it.GetCurrentMetaData()
-                if md.Has(vtkCompositeDataSet.NAME()):
-                    name = md.Get(vtkCompositeDataSet.NAME())
-            yield it.GetCurrentFlatIndex(), name, leaf
-        it.GoToNextItem()
+    for key, name, ds in blocks(data):
+        if ds is not None:
+            yield key[0], name, ds
 
 
 def _describe_dataset(ds, mesh):
@@ -119,9 +182,10 @@ def _describe_dataset(ds, mesh):
         topo = mesh["topologies/mesh"]
         topo["type"] = "structured"
         topo["coordset"] = "coords"
-        for k, d in zip("ijk", dims):
-            if d > 1:
-                topo[f"elements/dims/{k}"] = d - 1
+        # elements over the axes with more than one point, in order: a grid
+        # flat in j is numbered over i and k, which Blueprint calls i and j
+        for k, d in zip("ijk", [d for d in dims if d > 1]):
+            topo[f"elements/dims/{k}"] = d - 1
     elif ds.IsA("vtkUnstructuredGrid"):
         keep += _explicit_coords(ds, mesh)
         keep += _unstructured(ds, mesh)
@@ -215,13 +279,49 @@ def _cell_types(ug):
     return ug.GetCellTypesArray()        # older VTK
 
 
+# VTK cells that are another shape with their nodes in another order
+REORDER = {
+    8: (9, [0, 1, 3, 2]),                       # VTK_PIXEL -> quad
+    11: (12, [0, 1, 3, 2, 4, 5, 7, 6]),         # VTK_VOXEL -> hex
+}
+
+
+def _reorder(conn, offsets, types):
+    """Pixels and voxels as quads and hexes: same nodes, Blueprint's order."""
+    old = conn
+    conn = conn.copy()
+    types = types.copy()
+    for vtk_type, (shape, order) in REORDER.items():
+        cells = np.nonzero(types == vtk_type)[0]
+        if cells.size:
+            start = offsets[cells][:, None]
+            conn[(start + np.arange(len(order))).ravel()] = old[(start + np.asarray(order)).ravel()]
+            types[cells] = shape
+    return conn, types
+
+
+def _point_cloud(ds, mesh):
+    """Points with no cells (particles): one point element per point."""
+    topo = mesh["topologies/mesh"]
+    topo["type"] = "unstructured"
+    topo["coordset"] = "coords"
+    topo["elements/shape"] = "point"
+    conn = np.arange(ds.GetNumberOfPoints(), dtype=np.int64)
+    topo["elements/connectivity"].set_external(conn)
+    return [conn]
+
+
 def _unstructured(ug, mesh):
     cells = ug.GetCells()
     conn = np.ascontiguousarray(vtk_to_numpy(cells.GetConnectivityArray()), dtype=np.int64)
     offsets = vtk_to_numpy(cells.GetOffsetsArray()).astype(np.int64)
     types = vtk_to_numpy(_cell_types(ug)).astype(np.int64)
     if types.size == 0:
-        raise UnsupportedData("unstructured grid with no cells")
+        if ug.GetNumberOfPoints() == 0:
+            raise UnsupportedData("unstructured grid with no cells")
+        return _point_cloud(ug, mesh)
+    if np.isin(types, list(REORDER)).any():
+        conn, types = _reorder(conn, offsets, types)
     unknown = sorted(set(np.unique(types)) - set(VTK_SHAPES))
     if unknown:
         raise UnsupportedData(f"VTK cell types {unknown} have no Blueprint shape here")
@@ -262,9 +362,12 @@ def _fields(ds, mesh):
             if arr is None or not arr.GetName():
                 continue
             values = vtk_to_numpy(arr)
-            name = arr.GetName()
+            # "/" separates levels in a Conduit path
+            name = arr.GetName().replace("/", "_")
             if mesh.has_path(f"fields/{name}"):
                 name += "_cell"          # a point array has this name already
+            while mesh.has_path(f"fields/{name}"):
+                name += "_"
             f = mesh[f"fields/{name}"]
             f["association"] = assoc
             f["topology"] = "mesh"

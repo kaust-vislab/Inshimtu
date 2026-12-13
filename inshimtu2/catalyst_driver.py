@@ -37,6 +37,7 @@ class Driver:
         if comm is not None:
             node["catalyst/mpi_comm"] = comm.py2f()
         self.catalyst.initialize(node)
+        self._held = None
         self.implementation_path = self._about()
 
     def _about(self):
@@ -49,11 +50,13 @@ class Driver:
             return str(about["catalyst/implementation"])
         return None
 
-    def execute(self, step, sim_time, data, *, composite=False, agree=None):
+    def execute(self, step, sim_time, data, *, composite=False, agree=None, layout=None):
         """Run the Catalyst scripts on this rank's ``data`` (None: no data here).
 
         ``composite`` must be the same on every rank: it selects the
-        ``multimesh`` channel type, one mesh per block. ``agree(ok)`` returns
+        ``multimesh`` channel type, one mesh per block of ``layout`` (from
+        ``blueprint.layout``, the same on every rank); ``data`` is then this
+        rank's ``blueprint.blocks``. ``agree(ok)`` returns
         True only if every rank could describe its data (an MPI allreduce), so
         that no rank enters ``catalyst_execute`` alone.
 
@@ -69,16 +72,17 @@ class Driver:
         keep, problem = [], None
         try:
             if composite:
-                if data is None:
-                    ch["data"].set(self.conduit.Node())   # no meshes on this rank
-                else:
-                    keep = blueprint.describe_meshes(data, ch["data"])
+                if layout is None:
+                    layout = blueprint.layout([[(k, n) for k, n, _ in data or []]])
+                keep = blueprint.describe_meshes(data or [], ch["data"], layout)
             elif data is None:
                 keep = blueprint.describe_empty(ch["data"])
             else:
                 keep = blueprint.describe(data, ch["data"])
         except blueprint.UnsupportedData as e:
             problem = str(e)
+        except Exception as e:  # anything else must still reach the vote below
+            problem = f"{type(e).__name__}: {e}"
         ok = problem is None
         if agree is not None:
             ok = agree(ok)
@@ -90,11 +94,21 @@ class Driver:
         except Exception as e:  # the bindings raise ValueError for a failed status
             raise ExecuteError(f"catalyst_execute failed: {e}") from e
         t2 = time.time()
-        del keep
+        # ParaView's arrays point into this memory without owning it, and a
+        # script may use the last step's data again (in catalyst_finalize, or
+        # from Catalyst Live): keep it until the next step is read (``release``)
+        self._held = (ex, keep, data)
         return t1 - t0, t2 - t1
+
+    def release(self):
+        """Drop the last step's data, before the next step is read (so the two
+        are never in memory together). No Catalyst code runs until the next
+        ``execute``, which replaces what ParaView holds."""
+        self._held = None
 
     def finalize(self):
         self.catalyst.finalize(self.conduit.Node())
+        self._held = None
 
 
 def data_time(data):

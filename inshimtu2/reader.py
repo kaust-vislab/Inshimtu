@@ -29,16 +29,34 @@ def _result(algo):
     return data
 
 
+XML_READERS = {
+    ".vti": "vtkXMLImageDataReader", ".vtr": "vtkXMLRectilinearGridReader",
+    ".vts": "vtkXMLStructuredGridReader", ".vtu": "vtkXMLUnstructuredGridReader",
+    ".vtp": "vtkXMLPolyDataReader", ".vtm": "vtkXMLMultiBlockDataReader",
+    ".pvti": "vtkXMLPImageDataReader", ".pvtr": "vtkXMLPRectilinearGridReader",
+    ".pvts": "vtkXMLPStructuredGridReader", ".pvtu": "vtkXMLPUnstructuredGridReader",
+    ".pvtp": "vtkXMLPPolyDataReader", ".vtpd": "vtkXMLPartitionedDataSetReader",
+    ".vtpc": "vtkXMLPartitionedDataSetCollectionReader",
+}
+
+
 def _read_xml(path, rank, size):
-    from vtkmodules.vtkIOXML import vtkXMLGenericDataObjectReader
-    r = vtkXMLGenericDataObjectReader()
+    """Read with the reader for this suffix. Its errors (a missing or truncated
+    piece, say) come as error events; VTK would otherwise only print them and
+    return less data, so they are raised here."""
+    import vtkmodules.vtkIOXML as io
+    from vtkmodules.vtkCommonCore import vtkCommand
+    suffix = path[path.rfind("."):]
+    r = getattr(io, XML_READERS[suffix])()
+    errors = []
+    r.AddObserver(vtkCommand.ErrorEvent, lambda *_: errors.append(True))
     r.SetFileName(path)
     if size > 1:
         r.UpdatePiece(rank, size, 0)   # all VTK XML readers honour piece requests
     else:
         r.Update()
-    if r.GetOutputDataObject(0) is None:
-        raise OSError(f"VTK could not read {path}")
+    if errors or r.GetErrorCode() or r.GetOutputDataObject(0) is None:
+        raise OSError(f"VTK could not read {path} (see the VTK error above)")
     return _result(r)
 
 
@@ -47,7 +65,10 @@ def _read_any(path, rank, size):
     _paraview_catalyst_workaround()
     from paraview import simple  # imported lazily: needs a ParaView session
     from vtkmodules.vtkCommonExecutionModel import vtkAlgorithm
-    proxy = simple.OpenDataFile(path)
+    try:
+        proxy = simple.OpenDataFile(path)
+    except RuntimeError as e:          # ParaView 6 raises for "no reader found"
+        raise OSError(f"ParaView has no reader for {path}: {e}") from e
     if proxy is None:
         raise OSError(f"ParaView has no reader for {path}")
     try:

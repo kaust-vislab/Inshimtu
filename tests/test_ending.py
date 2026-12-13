@@ -54,3 +54,178 @@ def test_reason_sticks():
     clock.t = 200
     r = e.check(last_arrival=0)
     assert r and e.check(last_arrival=199) == r
+
+
+# -- more cases ------------------------------------------------------------
+import pytest  # noqa: E402
+
+from inshimtu2 import ending as ending_mod  # noqa: E402
+
+
+def test_configured():
+    assert not Ending().configured()
+    assert Ending(idle=0).configured()          # 0 is a setting, not "unset"
+    assert Ending(pid=1).configured()
+
+
+def test_done_file_never_written_keeps_watching(tmp_path):
+    e = Ending(done=str(tmp_path / "never"))
+    for _ in range(3):
+        assert e.check() is None
+
+
+def test_done_file_removed_and_recreated_counts(tmp_path):
+    d = tmp_path / "done"
+    d.write_text("")
+    os.utime(d, (5, 5))
+    e = Ending(done=str(d))
+    d.unlink()
+    assert e.check() is None                    # removed: not a signal
+    d.write_text("")
+    assert e.check() is not None
+
+
+def test_zombie_child_counts_as_exited():
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    deadline = time.time() + 10
+    while time.time() < deadline:               # wait for it to exit, without reaping it
+        try:
+            with open(f"/proc/{p.pid}/stat") as f:
+                if f.read().split(") ", 1)[1][:1] == "Z":
+                    break
+        except OSError:
+            break
+        time.sleep(0.02)
+    try:
+        assert ending_mod._alive(p.pid) is False
+    finally:
+        p.wait()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may signal any process")
+def test_process_we_may_not_signal_is_alive():
+    assert ending_mod._alive(1) is True        # init: kill(0) raises PermissionError
+
+
+def test_dead_pid_is_not_alive():
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    assert ending_mod._alive(p.pid) is False
+
+
+def test_idle_zero_ends_as_soon_as_something_arrived():
+    clock = Clock(50)
+    e = Ending(idle=0, clock=clock)
+    assert e.check(last_arrival=None) is None
+    assert e.check(last_arrival=50) is not None
+
+
+def test_first_condition_met_is_the_reason(tmp_path):
+    (tmp_path / "done").write_text("")
+    clock = Clock(100)
+    e = Ending(done=str(tmp_path / "done2"), idle=1, clock=clock)
+    (tmp_path / "done2").write_text("")
+    assert "done file" in e.check(last_arrival=0)
+
+
+# -- Slurm, with a fake squeue ----------------------------------------------
+import time  # noqa: E402
+
+FAKE_SQUEUE = """#!/bin/sh
+echo "$@" >> "$FAKE_SQUEUE_LOG"
+case "$FAKE_SQUEUE_MODE" in
+  running) echo RUNNING ;;
+  pending) echo PENDING ;;
+  completed) echo COMPLETED ;;
+  failed) echo FAILED ;;
+  empty) ;;
+  gone) echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1 ;;
+  broken) echo "slurm_load_jobs error: Unable to contact slurm controller" >&2; exit 1 ;;
+  step) echo "  123.4" ;;
+  slow) sleep 60 ;;
+esac
+"""
+
+
+@pytest.fixture
+def squeue(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    exe = bin_dir / "squeue"
+    exe.write_text(FAKE_SQUEUE)
+    exe.chmod(0o755)
+    log = tmp_path / "squeue.log"
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_SQUEUE_LOG", str(log))
+
+    def mode(m):
+        monkeypatch.setenv("FAKE_SQUEUE_MODE", m)
+    mode("running")
+    mode.log = log
+    return mode
+
+
+def test_slurm_job_needs_squeue(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(RuntimeError):
+        Ending(slurm_job="123")
+
+
+@pytest.mark.parametrize("mode", ["running", "pending"])
+def test_slurm_job_active_keeps_watching(squeue, mode):
+    squeue(mode)
+    assert Ending(slurm_job="123").check() is None
+
+
+@pytest.mark.parametrize("mode,word", [("completed", "COMPLETED"), ("failed", "FAILED"),
+                                       ("empty", "gone"), ("gone", "gone")])
+def test_slurm_job_finished_ends(squeue, mode, word):
+    squeue(mode)
+    r = Ending(slurm_job="123").check()
+    assert r is not None and word in r
+
+
+def test_squeue_failure_is_not_the_end(squeue):
+    squeue("broken")
+    assert Ending(slurm_job="123").check() is None
+
+
+def test_squeue_asks_for_the_job_unambiguously(squeue):
+    """squeue's -j and -s take an optional argument, which must be attached:
+    ``-s 123.4`` would ask for every step and ignore the id."""
+    Ending(slurm_job="123").check()
+    Ending(slurm_job="123.4").check()
+    calls = squeue.log.read_text().splitlines()
+    assert "--jobs=123" in calls[0].split()
+    assert "--steps=123.4" in calls[1].split()
+
+
+def test_slurm_step_listed_is_running_and_unlisted_is_gone(squeue):
+    squeue("step")
+    assert Ending(slurm_job="123.4").check() is None
+    squeue("empty")
+    assert "gone" in Ending(slurm_job="123.4").check()
+
+
+def test_squeue_is_asked_at_most_every_slurm_every_seconds(squeue):
+    clock = Clock(0)
+    e = Ending(slurm_job="123", slurm_every=10, clock=clock)
+    e.check()
+    clock.t = 5
+    e.check()
+    assert len(squeue.log.read_text().splitlines()) == 1
+    clock.t = 10
+    squeue("completed")
+    assert e.check() is not None
+    assert len(squeue.log.read_text().splitlines()) == 2
+
+
+def test_squeue_hanging_is_not_the_end(squeue, monkeypatch):
+    squeue("slow")
+    real = subprocess.run
+
+    def quick(*a, **kw):
+        kw["timeout"] = 0.5
+        return real(*a, **kw)
+    monkeypatch.setattr(ending_mod.subprocess, "run", quick)
+    assert ending_mod._slurm_state("123") is None

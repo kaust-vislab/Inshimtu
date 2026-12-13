@@ -85,7 +85,9 @@ def _slurm_state(job):
     """Job state from squeue: '' if squeue no longer lists it, None if squeue failed."""
     try:
         step = "." in str(job)
-        out = subprocess.run(["squeue", "-h", "-s" if step else "-j", str(job),
+        # long options with "=": -j and -s take an optional argument, so
+        # "-s 123.4" would not reliably select that step
+        out = subprocess.run(["squeue", "-h", f"--steps={job}" if step else f"--jobs={job}",
                               "-o", "%i" if step else "%T"],
                              capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
