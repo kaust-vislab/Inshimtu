@@ -70,6 +70,11 @@ def piece_files(path, partial=False):
     return [os.path.join(base, s) for s in names]
 
 
+# names Inshimtu gives files while deleting (cli): a claim, or a generation
+# set aside unread. Never an input, whatever --pattern says
+RESERVED = re.compile(r"\.inshimtu-(deleting|unread)-\d+$")
+
+
 def _uses_step(template):
     """Whether a marker template has a {step} field, formatted or not
     ({step:04d})."""
@@ -215,14 +220,15 @@ class Watcher:
         if self.recursive:
             for root, _dirs, files in os.walk(self.directory):
                 for name in files:
-                    yield os.path.join(root, name), name
+                    if not RESERVED.search(name):
+                        yield os.path.join(root, name), name
         else:
             try:
                 entries = list(os.scandir(self.directory))
             except FileNotFoundError:
                 return
             for e in entries:
-                if e.is_file():
+                if e.is_file() and not RESERVED.search(e.name):
                     yield e.path, e.name
 
     def _matches(self):

@@ -749,3 +749,18 @@ def test_a_file_that_comes_back_after_it_vanished_is_a_new_arrival(tmp_path):
     assert w.scan() == []
     clock.t += 10
     assert [it.step for it in w.scan()] == [1]                  # not the lost one's 0
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_inshimtu_s_own_names_are_never_inputs(tmp_path, recursive):
+    """--pattern '.*' must not take a claim or a set-aside file: --policy
+    latest --delete would delete a real input for it."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r".*", settle=0, existing=True, recursive=recursive, clock=clock)
+    write(tmp_path / "a.raw", "x")
+    write(tmp_path / "a.raw.inshimtu-deleting-123", "x")
+    write(tmp_path / "b.raw.inshimtu-unread-456", "x")
+    w.scan()
+    clock.t += 10
+    found = {os.path.basename(it.path) for it in w.scan()} | {os.path.basename(p) for p in w.waiting()}
+    assert found == {"a.raw"}

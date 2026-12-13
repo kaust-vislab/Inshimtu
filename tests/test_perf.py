@@ -87,5 +87,5 @@ def test_the_summary_is_written_when_the_step_log_cannot_close(tmp_path):
     with pytest.raises(OSError, match="too large"):
         log.summary(processed=3, complete=True, finalized=True, ended_because="done file")
     s = json.loads((tmp_path / "inshimtu_timers" / "summary.json").read_text())
-    assert s["processed"] == 3 and s["complete"] is False and "too large" in s["step_log_error"]
+    assert s["processed"] == 3 and s["complete"] is False and "too large" in s["step_log_error"]["0"]
     assert s["finalized"] is True and s["ended_because"] == "done file"
