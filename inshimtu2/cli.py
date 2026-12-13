@@ -296,14 +296,11 @@ def _recover_claims(root, restore=True):
             claim = os.path.join(d, name)
             if os.path.isdir(claim) and not os.path.islink(claim):
                 continue                     # only files are ever claimed
-            if int(m.group(2)) != os.getpid():
-                try:
-                    os.kill(int(m.group(2)), 0)
-                    continue                 # that run is still going
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    continue                 # someone else's live process
+            pid = int(m.group(2))
+            if pid != os.getpid() and _maybe_inshimtu(pid):
+                print(f"inshimtu2: {claim} belongs to process {pid}, which may still be "
+                      "running: left as it is", file=sys.stderr, flush=True)
+                continue
             f = os.path.join(d, m.group(1))
             if not restore:
                 print(f"inshimtu2: {claim} was left by a run that was stopped while deleting; "
@@ -317,6 +314,23 @@ def _recover_claims(root, restore=True):
             elif outcome == "taken":
                 print(f"inshimtu2: {claim} was left by a run that was stopped, and {f} has "
                       "been written since: left for you to check", file=sys.stderr, flush=True)
+
+
+def _maybe_inshimtu(pid):
+    """Whether ``pid`` may be a running Inshimtu (the run a claim names). A
+    pid reused by an unrelated process is not: where /proc shows its command
+    line, that must mention inshimtu."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass                                 # alive, someone else's
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return b"inshimtu" in f.read().lower()
+    except OSError:
+        return True                          # cannot tell: leave the claim alone
 
 
 def _generation(item):
@@ -511,6 +525,7 @@ def _run(a, comm):
     held = []                    # replay: ready steps waiting for an earlier one
     chosen = set()               # paths the policy picked, not yet consumed: picked once
     deferred = {}                # rank 0: rewritten paths, until handed out again
+    rejected = set()             # rank 0: rewritten after the drain deadline: not read again
 
     def account_lost():
         """Rank 0: files found, or rewritten, that disappeared before they were
@@ -536,6 +551,7 @@ def _run(a, comm):
         late = late or bcast(rank == 0 and drain_until is not None and time.time() >= drain_until)
         if late:
             if rank == 0:
+                rejected.add(it.path)
                 print(f"inshimtu2: {os.path.basename(it.path)} was rewritten {when}, after the "
                       "drain deadline: not processed", file=sys.stderr, flush=True)
             failed += 1
@@ -593,6 +609,8 @@ def _run(a, comm):
                     last_arrival = time.time()
                 for it in ready:
                     deferred.pop(it.path, None)
+                # counted as failed already: neither read nor deleted as skipped
+                ready = [it for it in ready if it.path not in rejected]
                 if watcher.last_discovery is not None:
                     # idle counts from the last file found, ready or not: a file
                     # that never completes must not keep the run waiting forever
@@ -773,7 +791,8 @@ def _run(a, comm):
                 try:
                     wrap, execute = driver.execute(
                         it.step, t, blocks if composite else data, composite=composite, layout=layout,
-                        agree=(lambda ok: comm.allreduce(ok, op=_mpi_op("LAND"))) if comm else None)
+                        agree=((lambda ok: comm.allreduce(ok, op=_mpi_op("LAND")))
+                               if comm and size > 1 else None))
                 except ExecuteError as e:
                     failed += 1
                     if rank == 0:
@@ -789,8 +808,10 @@ def _run(a, comm):
                         # who names which pieces now, not before the read and
                         # Catalyst (headers may have come or changed meanwhile)
                         owners = watcher.piece_owners()
+                        # (read now, it holds only headers there now: one under a
+                        # name this pass deleted is a replacement, and protects too)
                         if _delete(it, a.watch, _AnyOf(needed,
-                                                       _NamedByOthers(owners, deleted, it.path))):
+                                                       _NamedByOthers(owners, set(), it.path))):
                             deleted.add(it.path)
                     t3 = time.time()
                 processed += 1

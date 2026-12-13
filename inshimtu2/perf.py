@@ -82,13 +82,19 @@ class PerfLog:
             self._steps.flush()
 
     def summary(self, **fields):
+        error = None
         if self._steps:
-            self._steps.close()
+            try:
+                self._steps.close()
+            except OSError as e:
+                error = e                    # the summary still goes out, then this
             self._steps = None
         if self.dir and self.rank == 0:
             _write_json(os.path.join(self.dir, "summary.json"),
                         {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
                          "started_utc": self.started_utc, "launch": self.launch, **fields})
+        if error is not None:
+            raise error
 
 
 def _write_json(path, obj):

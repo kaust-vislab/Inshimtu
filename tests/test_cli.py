@@ -438,7 +438,7 @@ class _FakeData:
 
 
 def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, finalize=None,
-                  time_of=float):
+                  time_of=float, comm=None, on_execute=None):
     """Run cli.main in-process. ``scans`` is a list of (ready steps, waiting
     steps) per scan, or a callable returning that; the last entry repeats.
     ``time_of(step)`` is the time a file's name gives (None: none)."""
@@ -453,6 +453,8 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
             pass
 
         def execute(self, step, t, data, **kw):
+            if on_execute:
+                on_execute(step, kw)
             executed.append(step)
             return 0.0, 0.0
 
@@ -496,7 +498,7 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
         def vanished(self):
             return []
 
-    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "_comm", lambda mode: comm)
     monkeypatch.setattr(cli, "Driver", FakeDriver)
     monkeypatch.setattr(cli, "Watcher", FakeWatcher)
     monkeypatch.setattr(cli, "read", read or (lambda path, rank=0, size=1: _FakeData()))
@@ -1006,10 +1008,17 @@ def test_a_claim_is_left_when_a_newer_file_has_its_name(tmp_path):
 
 
 def test_a_claim_of_a_live_run_is_left_alone(tmp_path):
-    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{os.getppid()}"
-    claim.write_text("data")
-    cli._recover_claims(str(tmp_path))
-    assert claim.exists() and not (tmp_path / "s_1.vti").exists()
+    import subprocess
+    import sys
+    run = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "run_inshimtu2.py"])
+    try:
+        claim = tmp_path / f"s_1.vti.inshimtu-deleting-{run.pid}"
+        claim.write_text("data")
+        cli._recover_claims(str(tmp_path))
+        assert claim.exists() and not (tmp_path / "s_1.vti").exists()
+    finally:
+        run.kill()
+        run.wait()
 
 
 def test_a_run_with_delete_puts_back_claims_a_stopped_run_left(tmp_path, monkeypatch):
@@ -1448,3 +1457,95 @@ def test_a_header_stays_when_a_piece_was_rewritten_under_it(tmp_path):
     write(tmp_path / "p1.vti", "<VTKFile>new generation</VTKFile>\n", mtime=4000)
     assert cli._delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti", "p2.vti"]
+
+
+class OneRank(FakeComm):
+    """mpi4py with one rank: collectives return what they are given."""
+
+    def __init__(self):
+        super().__init__(rank=0, size=1)
+
+    def bcast(self, obj, root=0):
+        return obj
+
+    def allreduce(self, obj, op=None):
+        return obj
+
+    def allgather(self, obj):
+        return [obj]
+
+    def Barrier(self):
+        pass
+
+
+def test_one_mpi_rank_keeps_script_failures_recoverable(tmp_path, monkeypatch):
+    """--mpi on with one rank: no vote, so a failed step does not end the run."""
+    agrees = []
+    monkeypatch.setattr(cli, "_mpi_op", lambda name: name)
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])], "--replay",
+                                 comm=OneRank(), on_execute=lambda s, kw: agrees.append(kw["agree"]))
+    assert executed == [1, 2] and agrees == [None, None] and rc == 0
+
+
+def test_a_rewrite_rejected_at_the_deadline_is_not_read_again(tmp_path, monkeypatch):
+    """Its new generation is handed out once more: it is not read (it was
+    counted as failed), nor deleted as a skipped file."""
+    (tmp_path / "s_1.vti").write_text("old")
+    slow = _rewrite_once(tmp_path, monkeypatch, "during the read")
+    reads = []
+
+    def read(path, rank=0, size=1):
+        reads.append(path)
+        time.sleep(0.4)                                   # the deadline passes meanwhile
+        return slow(path, rank, size)
+    # step 2 never completes: the drain goes on to its deadline
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], [2]), ([1], [2]), ([], [2])],
+                                 "--replay", "--drain-timeout", "0.1", "--delete", read=read)
+    assert len(reads) == 1 and executed == [] and rc == 1
+    assert (tmp_path / "s_1.vti").exists()
+
+
+def test_a_header_republished_in_the_same_batch_protects_its_pieces(tmp_path, monkeypatch):
+    """a-1 is cleaned up; during step 2, a new a-1.pvti names the shared
+    piece again: step 2's cleanup must keep it."""
+    from test_watch import PVTI_OF, write
+    _pvti(tmp_path, "a-1.pvti", "shared.vti")
+    _pvti(tmp_path, "a-2.pvti", "shared.vti")
+
+    class Driver:
+        implementation_path = None
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def execute(self, step, *a, **kw):
+            if step == 2:                       # incomplete: it stays pending, naming the piece
+                write(tmp_path / "a-1.pvti",
+                      PVTI_OF.format('<Piece Source="shared.vti"/><Piece Source="later.vti"/>'))
+            return 0.0, 0.0
+
+        def release(self):
+            pass
+
+        def finalize(self):
+            pass
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "Driver", Driver)
+    monkeypatch.setattr(cli, "read", lambda path, rank=0, size=1: _FakeData())
+    cli.main(["--watch", str(tmp_path), "--pattern", r"a-(\d+)\.pvti", "--script", __file__,
+              "--existing", "--replay", "--delete", "--drain-timeout", "0.3", "--poll", "0.01",
+              "--quiet"])
+    assert (tmp_path / "shared.vti").exists()
+
+
+def test_a_claim_whose_pid_is_now_another_program_is_put_back(tmp_path):
+    import subprocess
+    p = subprocess.Popen(["sleep", "30"])                # a live process, not Inshimtu
+    try:
+        claim = tmp_path / f"s_1.vti.inshimtu-deleting-{p.pid}"
+        claim.write_text("data")
+        cli._recover_claims(str(tmp_path))
+        assert (tmp_path / "s_1.vti").read_text() == "data"
+    finally:
+        p.kill()
+        p.wait()

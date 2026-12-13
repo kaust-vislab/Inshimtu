@@ -73,3 +73,17 @@ def test_the_batch_attempt_is_recorded(tmp_path, monkeypatch):
     for name in ("metadata.json", "summary.json"):
         rec = json.loads((tmp_path / "inshimtu_timers" / name).read_text())
         assert rec["launch"] == {"slurm_job_id": "123", "slurm_restart_count": "2"}
+
+
+def test_the_summary_is_written_when_the_step_log_cannot_close(tmp_path):
+    import pytest
+    log = PerfLog(str(tmp_path), rank=0)
+
+    class Full:
+        def close(self):
+            raise OSError(27, "File too large")
+    log._steps.close()
+    log._steps = Full()
+    with pytest.raises(OSError, match="too large"):
+        log.summary(processed=3, complete=False)
+    assert json.loads((tmp_path / "inshimtu_timers" / "summary.json").read_text())["processed"] == 3

@@ -223,8 +223,10 @@ workflow has been checked.
   name is free, or reports it if a newer file has the name; a run without
   `--delete` changes nothing there and reports it. It looks in every
   subdirectory, with or without `--recursive`, since pieces are often in one.
-  A claimed symbolic link is put back as the link. (One Inshimtu per
-  watched directory: the check that a claim's run has ended looks at this
+  A claimed symbolic link is put back as the link. A claim whose process
+  may still be running is left alone and reported; a process with that pid
+  whose command line does not mention Inshimtu is not that run. (One Inshimtu
+  per watched directory: the check that a claim's run has ended looks at this
   node's processes.)
 * A file the simulation rewrote under the same name meanwhile is kept, if the
   simulation replaces it (a new file, or writing it again after closing it). A
