@@ -276,10 +276,33 @@ def _remove_if_unchanged(f, expected, still=None, at=_HERE):
     print(f"inshimtu2: not deleting {at.show(f)}: {why}", file=sys.stderr, flush=True)
     if _restore(claim, f, at) == "taken":
         # an even newer file has the name; the claimed one was never read
-        # either: it stays, under the claim name, for you to look at
-        print(f"inshimtu2: {at.show(claim)} holds a generation of {f} that was not read "
-              "(a newer one has the name): left for you to check", file=sys.stderr, flush=True)
+        # either: it is kept for you to look at, under a name no run restores
+        print(f"inshimtu2: {at.show(_set_aside(claim, f, at))} holds a generation of "
+              f"{at.show(f)} that was not read (a newer one has the name): left for you to check",
+              file=sys.stderr, flush=True)
     return False
+
+
+def _set_aside(claim, f, at=_HERE):
+    """Rename a claim whose name has been taken to ``NAME.inshimtu-unread-INODE``:
+    a run that starts later restores interrupted claims, and must not put this
+    older generation back once the newer one is gone. Returns the name it has
+    (the claim name if it could not be renamed)."""
+    try:
+        aside = f"{f}.inshimtu-unread-{os.lstat(claim, dir_fd=at.fd).st_ino}"
+        try:
+            _rename_noreplace(claim, aside, at.fd)
+        except FileExistsError:
+            raise
+        except OSError:
+            # no RENAME_NOREPLACE: a hard link never replaces either
+            os.link(claim, aside, src_dir_fd=at.fd, dst_dir_fd=at.fd, follow_symlinks=False)
+            os.remove(claim, dir_fd=at.fd)
+        return aside
+    except OSError as e:
+        print(f"inshimtu2: cannot rename {at.show(claim)} to show it was not read ({e})",
+              file=sys.stderr, flush=True)
+        return claim
 
 
 CLAIM = re.compile(r"(.+)\.inshimtu-deleting-(\d+)$")
@@ -373,13 +396,28 @@ def _recover_claims(root, restore=True, takes=None):
                       f"(not a file --pattern takes): left for you to check", file=sys.stderr,
                       flush=True)
                 continue
-            outcome = _restore(claim, f)
-            if outcome == "restored":
-                print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
-                      file=sys.stderr, flush=True)
-            elif outcome == "taken":
-                print(f"inshimtu2: {claim} was left by a run that was stopped, and {f} has "
-                      "been written since: left for you to check", file=sys.stderr, flush=True)
+            # from the watched directory, without following links: a directory
+            # swapped for a link since the walk cannot send this elsewhere
+            try:
+                at = _At(_open_dir_in(root, d), d)
+            except OSError as e:
+                print(f"inshimtu2: {claim} left as it is: its directory is not under {root} "
+                      f"without links ({e})", file=sys.stderr, flush=True)
+                continue
+            try:
+                outcome = _restore(name, m.group(1), at)
+                if outcome == "restored":
+                    print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
+                          file=sys.stderr, flush=True)
+                elif outcome == "taken":
+                    # kept, under a name no later run restores (once the newer
+                    # file is processed and deleted, this older one must not
+                    # come back as if new)
+                    print(f"inshimtu2: {at.show(_set_aside(name, m.group(1), at))} was left by a "
+                          f"run that was stopped, and {f} has been written since: left for you "
+                          "to check", file=sys.stderr, flush=True)
+            finally:
+                os.close(at.fd)
 
 
 def _maybe_inshimtu(pid):
@@ -619,7 +657,9 @@ def _run(a, comm):
     held = []                    # replay: ready steps waiting for an earlier one
     chosen = set()               # paths the policy picked, not yet consumed: picked once
     deferred = {}                # rank 0: rewritten paths, until handed out again
-    rejected = set()             # rank 0: rewritten after the drain deadline: not read again
+    # rank 0: counted as failed at the drain deadline (rewritten after it, or
+    # never complete): not read again, and not counted again
+    rejected = set()
 
     def account_lost():
         """Rank 0: files found, or rewritten, that disappeared before they were
@@ -627,6 +667,7 @@ def _run(a, comm):
         nonlocal failed
         lost = set(watcher.vanished())
         lost.update(p for p in deferred if not os.path.lexists(p))
+        lost -= rejected                     # counted at the deadline already
         for p in sorted(lost):
             deferred.pop(p, None)
             chosen.discard(p)                # a later file under the name is a new pick
@@ -715,10 +756,15 @@ def _run(a, comm):
                     if reason:
                         drain_until = time.time() + a.drain_timeout
                         say(f"stopping: {reason}; finishing pending files")
-                        if a.ready_file:
-                            # (a test, or a script, can see the drain begin)
-                            with open(a.ready_file, "a") as f:
-                                f.write(f"stopping: {reason}\n")
+                        if a.ready_file and rank == 0:
+                            # (a test, or a script, can see the drain begin;
+                            # a courtesy: a file that cannot take it is no failure)
+                            try:
+                                with open(a.ready_file, "a") as f:
+                                    f.write(f"stopping: {reason}\n")
+                            except OSError as e:
+                                print(f"inshimtu2: cannot add to {a.ready_file}: {e}",
+                                      file=sys.stderr, flush=True)
                 now = time.time()            # one deadline decision per pass
                 if a.replay and not finished:
                     # replay keeps step order: a step waits while an earlier one
@@ -765,6 +811,7 @@ def _run(a, comm):
                             print(f"inshimtu2: {os.path.basename(p)} never became complete",
                                   file=sys.stderr, flush=True)
                         failed += len(left)          # not visualized: not a success
+                        rejected.update(left)
                         finished = True
                 keep = _Needed(items + held) if a.delete and skip else set()
                 for it in skip:
@@ -960,9 +1007,26 @@ def _run(a, comm):
             # also when finalize fails: the counts still describe the run, and
             # "complete" says whether they are the whole of it
             wall = time.time() - t_start
+            log_error = perf.close_steps()
+            mine = f"{type(log_error).__name__}: {log_error}" if log_error else None
+            if comm and size > 1 and not crashed:
+                # a shutdown every rank reaches: rank 0's summary speaks for
+                # all of them (finalize and step log on each). Not after a
+                # crash: main() aborts, and a collective could hang
+                results = comm.gather((finalized, mine), root=0)
+            else:
+                results = [(finalized, mine)]
+            if rank == 0:
+                every = all(f for f, _ in results)
+                errors = {str(r if len(results) > 1 else rank): e
+                          for r, (_, e) in enumerate(results) if e}
+            else:
+                every, errors = finalized, ({str(rank): mine} if mine else {})
             perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
-                         ended_because=reason, ranks=size,
-                         complete=not crashed and finalized, finalized=finalized)
+                         ended_because=reason, ranks=size, complete=not crashed and every,
+                         finalized=every, step_log_error=errors)
+            if log_error is not None:
+                raise log_error
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
     failed = bcast(failed)          # rank 0 also counts files never handed out
     return 0 if failed == 0 else 1

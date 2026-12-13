@@ -403,6 +403,7 @@ def test_delete_never_replaces_an_even_newer_file(tmp_path, monkeypatch):
     # "BB" was never read either: it stays, under the claim name, to be looked at
     claims = [p for p in tmp_path.iterdir() if p.name != "last.vti"]
     assert len(claims) == 1 and claims[0].read_text() == "BB"
+    assert ".inshimtu-unread-" in claims[0].name          # never restored by a later run
 
 
 def test_delete_keeps_pieces_another_header_needs(tmp_path):
@@ -501,8 +502,9 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
         def scan(self, force=False):
             entry = scans[min(self.n, len(scans) - 1)]
             self.n += 1
-            ready, waiting = entry() if callable(entry) else entry
+            ready, waiting, *gone = entry() if callable(entry) else entry
             self._waiting = list(waiting)
+            self._gone = list(gone[0]) if gone else []
             if ready or waiting:
                 self.last_discovery = time.time()
             return [Item(path=self._path(s), step=s, time=time_of(s)) for s in ready]
@@ -520,7 +522,9 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
             return {}
 
         def vanished(self):
-            return []
+            # (an optional third entry per scan: steps gone since it)
+            gone, self._gone = getattr(self, "_gone", []), []
+            return [self._path(s) for s in gone]
 
     monkeypatch.setattr(cli, "_comm", lambda mode: comm)
     monkeypatch.setattr(cli, "Driver", FakeDriver)
@@ -1027,8 +1031,21 @@ def test_a_claim_is_left_when_a_newer_file_has_its_name(tmp_path):
     claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
     claim.write_text("old")
     (tmp_path / "s_1.vti").write_text("new")
+    ino = claim.stat().st_ino
     cli._recover_claims(str(tmp_path))
-    assert (tmp_path / "s_1.vti").read_text() == "new" and claim.exists()
+    assert (tmp_path / "s_1.vti").read_text() == "new" and not claim.exists()
+    # under a name no later run restores, and no watch takes as input
+    assert (tmp_path / f"s_1.vti.inshimtu-unread-{ino}").read_text() == "old"
+
+
+def test_a_set_aside_generation_is_not_restored_once_the_newer_one_is_gone(tmp_path):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("old")
+    (tmp_path / "s_1.vti").write_text("new")
+    cli._recover_claims(str(tmp_path))
+    (tmp_path / "s_1.vti").unlink()                  # processed and deleted by that run
+    cli._recover_claims(str(tmp_path))
+    assert not (tmp_path / "s_1.vti").exists()
 
 
 def test_a_claim_of_a_live_run_is_left_alone(tmp_path):
@@ -1498,12 +1515,15 @@ class OneRank(FakeComm):
     def allgather(self, obj):
         return [obj]
 
+    def gather(self, obj, root=0):
+        return [obj]
+
     def Barrier(self):
         pass
 
 
-def test_one_mpi_rank_keeps_script_failures_recoverable(tmp_path, monkeypatch):
-    """--mpi on with one rank: no vote, so a failed step does not end the run."""
+def test_one_mpi_rank_has_no_vote(tmp_path, monkeypatch):
+    """--mpi on with one rank: no collective vote on each step."""
     agrees = []
     monkeypatch.setattr(cli, "_mpi_op", lambda name: name)
     rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])], "--replay",
@@ -1656,3 +1676,87 @@ def test_a_claimed_piece_is_reported_not_put_back(tmp_path, monkeypatch, capsys)
     _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay", "--delete")
     assert claim.exists() and not (sub / "piece_0.vti").exists()
     assert "--pattern" in capsys.readouterr().err
+
+
+def test_a_ready_file_that_cannot_take_the_drain_line_does_not_end_the_run(tmp_path, monkeypatch):
+    """The 'stopping:' line is a courtesy: a ready file made read-only (or
+    removed with its directory) must not turn a finished run into a failure."""
+    ready = tmp_path / "flags" / "ready"
+    ready.parent.mkdir()
+
+    done = []
+
+    def lock(step, kw):
+        ready.unlink()
+        ready.parent.rmdir()                     # the append then has nowhere to go
+        done.append(step)
+
+    class AfterStep1:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival):
+            return "done file" if done else None
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])],
+                                 "--done", str(tmp_path / "done"), "--ready-file", str(ready),
+                                 on_execute=lock, ending=AfterStep1)
+    assert executed == [1] and rc == 0
+
+
+class RankZeroOfTwo(OneRank):
+    """Rank 0 of two; rank 1 agrees with everything, and reports ``peer`` at
+    the end of the run."""
+
+    def __init__(self, peer):
+        super().__init__()
+        self.size, self.peer = 2, peer
+
+    def allgather(self, obj):
+        return [obj, obj]
+
+    def gather(self, obj, root=0):
+        return [obj, self.peer]
+
+
+@pytest.mark.parametrize("peer,field", [((True, "OSError: [Errno 28] disk full"), "step_log_error"),
+                                        ((False, None), "finalized")])
+def test_the_summary_covers_every_rank(tmp_path, monkeypatch, peer, field):
+    """Rank 1 could not close its step log, or its finalize failed: rank 0's
+    summary must not say complete."""
+    import json
+    monkeypatch.setattr(cli, "_mpi_op", lambda name: name)
+    _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                  "--perf-dir", str(tmp_path / "perf"), comm=RankZeroOfTwo(peer))
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["complete"] is False, s
+    if field == "step_log_error":
+        assert s["step_log_error"] == {"1": peer[1]} and s["finalized"] is True
+    else:
+        assert s["finalized"] is False and "step_log_error" not in s
+
+
+def test_a_file_counted_at_the_deadline_is_not_counted_again_when_it_vanishes(tmp_path, monkeypatch):
+    """Never complete by the deadline (one failure), then gone before the
+    run's last accounting: still one failure."""
+    import json
+    # --drain-timeout 0: the first pass is the deadline's; the file goes
+    # between its scan and the run's last accounting
+    _scripted_run(tmp_path, monkeypatch, [([], [1], [1])], "--replay", "--drain-timeout", "0",
+                  "--perf-dir", str(tmp_path / "perf"))
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert s["failed"] == 1, s
+
+
+def test_recovery_never_follows_a_directory_swapped_for_a_link(tmp_path, monkeypatch):
+    """The walk saw a directory; by the time of the restore it is a link to
+    somewhere outside the watched directory: nothing there is touched."""
+    watched, outside = tmp_path / "watched", tmp_path / "outside"
+    watched.mkdir()
+    outside.mkdir()
+    name = f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    (outside / name).write_text("data")
+    os.symlink(outside, watched / "sub")
+    monkeypatch.setattr(cli.os, "walk",
+                        lambda root: iter([(str(watched / "sub"), [], [name])]))
+    cli._recover_claims(str(watched))
+    assert (outside / name).exists() and not (outside / "s_1.vti").exists()

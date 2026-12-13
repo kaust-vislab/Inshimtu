@@ -90,7 +90,9 @@ def _alive(pid):
 
 
 def _slurm_state(job):
-    """Job state from squeue: '' if squeue no longer lists it, None if squeue failed."""
+    """Job state from squeue: '' if squeue no longer lists it, None if squeue failed.
+    An array job has a row per task: a task still active is its state, so the
+    job ends only once every task has."""
     try:
         step = "." in str(job)
         # long options with "=": -j and -s take an optional argument, so
@@ -109,4 +111,5 @@ def _slurm_state(job):
     if "." in str(job):
         # squeue -s prints step ids, not states: listed means running
         return "RUNNING" if lines else ""
-    return lines[0] if lines else ""
+    active = [s for s in lines if s not in SLURM_ENDED]
+    return (active or lines or [""])[0]

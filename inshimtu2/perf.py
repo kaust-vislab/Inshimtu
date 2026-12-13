@@ -81,18 +81,30 @@ class PerfLog:
             self._steps.write(json.dumps(fields) + "\n")
             self._steps.flush()
 
-    def summary(self, **fields):
+    def close_steps(self):
+        """Close this rank's step log; the OSError if that failed, else None."""
         error = None
         if self._steps:
             try:
                 self._steps.close()
             except OSError as e:
-                error = e                    # the summary still goes out, then this
-                # the step records are not all there: not a complete run (why it
-                # ended, and whether Catalyst finalized, stay as they are)
-                fields["complete"] = False
-                fields["step_log_error"] = f"{type(e).__name__}: {e}"
+                error = e
             self._steps = None
+        return error
+
+    def summary(self, **fields):
+        """Write summary.json (rank 0). ``step_log_error``, if given, maps
+        ranks to why their step log could not be written; this rank's own is
+        added if it is still open and fails to close. Either makes the run
+        not complete (why it ended, and whether Catalyst finalized, stay)."""
+        error = self.close_steps()           # the summary still goes out, then this
+        if error is not None:
+            fields["step_log_error"] = {**(fields.get("step_log_error") or {}),
+                                        str(self.rank): f"{type(error).__name__}: {error}"}
+        if fields.get("step_log_error"):
+            fields["complete"] = False
+        else:
+            fields.pop("step_log_error", None)
         if self.dir and self.rank == 0:
             _write_json(os.path.join(self.dir, "summary.json"),
                         {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,

@@ -274,9 +274,10 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 * `metadata.json`: version, command line, options, the Catalyst library;
 * `summary.json`: files processed, skipped and failed, wall time, why it stopped,
   and `complete`: false after a fatal error, a failed Catalyst finalize, or a
-  step log that could not be written (`step_log_error`), when the counts or
-  timings are not the whole run. `finalized` says that `catalyst_finalize`
-  returned success; ParaView logs an error raised in a script's own
+  step log that could not be written (`step_log_error`: rank, and why), when
+  the counts or timings are not the whole run. With several ranks, a run that
+  ends normally reports every rank's finalize and step log, not only rank 0's.
+  `finalized` says that `catalyst_finalize` returned success; ParaView logs an error raised in a script's own
   `catalyst_finalize` and still returns success, so look for those in the log;
 * `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
   `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
@@ -299,6 +300,10 @@ workflow has been checked.
 
 * Only files under the watched directory are deleted, reached from it without
   following links to directories: a piece in a linked directory is kept.
+  Whoever can write in the watched directory is trusted as the simulation is:
+  Inshimtu does not check who wrote a file, or a claim it finds there.
+* Names ending in `.inshimtu-deleting-N` or `.inshimtu-unread-N` are
+  Inshimtu's own (below), and never inputs, whatever `--pattern` says.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory (handed out, waiting, or
   not processed); a header written later that names an already deleted piece
@@ -314,10 +319,13 @@ workflow has been checked.
   a piece rewritten in the instant after the header went is kept, but no
   header names it. A claim never replaces an earlier claim of the same name,
   and a claimed file that turns out to be newer than what was read, when an
-  even newer one has its name, stays under the claim name and is reported. A
-  run that is stopped while a file is claimed leaves that name; the next run
-  with `--delete` in the directory puts it back (and processes it again) if
-  `--pattern` takes the name and it is free, or reports it; a run without
+  even newer one has its name, is kept as `NAME.inshimtu-unread-INODE` and
+  reported. No run puts such a file back: look at it, and delete it or rename
+  it yourself. A run that is stopped while a file is claimed leaves that
+  name; the next run with `--delete` in the directory puts it back (and
+  processes it again) if `--pattern` takes the name and it is free. If a
+  newer file has the name, the claim is set aside as `.inshimtu-unread-INODE`;
+  either way, and for any other claim, it reports it. A run without
   `--delete` changes nothing there and reports it. It looks in every
   subdirectory, with or without `--recursive`, since pieces are often in one
   (a claimed piece is reported, not put back: its header was deleted first).

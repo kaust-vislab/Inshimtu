@@ -145,6 +145,8 @@ case "$FAKE_SQUEUE_MODE" in
   gone) echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1 ;;
   broken) echo "slurm_load_jobs error: Unable to contact slurm controller" >&2; exit 1 ;;
   step) echo "  123.4" ;;
+  array) printf 'COMPLETED\nRUNNING\n' ;;
+  array_done) printf 'COMPLETED\nFAILED\n' ;;
   slow) exec sleep 60 ;;      # exec: the process timed out is the one waiting
 esac
 """
@@ -166,6 +168,15 @@ def squeue(tmp_path, monkeypatch):
     mode("running")
     mode.log = log
     return mode
+
+
+def test_an_array_job_ends_only_when_every_task_has(squeue):
+    """squeue lists one row per array task, a finished one possibly first."""
+    squeue("array")
+    assert Ending(slurm_job="123").check() is None
+    squeue("array_done")
+    r = Ending(slurm_job="123").check()
+    assert r is not None and "COMPLETED" in r
 
 
 def test_slurm_job_needs_squeue(monkeypatch, tmp_path):
