@@ -20,6 +20,13 @@ class ExecuteError(Exception):
     """A step could not be handed to Catalyst; the run can go on."""
 
 
+class PipelinesDiverged(RuntimeError):
+    """The scripts ran on some ranks and failed on others: the ranks'
+    pipelines no longer match, so the run cannot go on (the next step's
+    collectives would not match either). Every rank raises it together."""
+    agreed = True
+
+
 class Driver:
     def __init__(self, scripts, *, channel="grid", implementation="paraview",
                  search_path=None, script_args=(), comm=None):
@@ -100,10 +107,16 @@ class Driver:
         except Exception as e:  # the bindings raise ValueError for a failed status
             error = f"catalyst_execute failed: {e}"
         if agree is not None:
-            # a script that failed on some ranks only: all ranks fail the step
-            # together, so none goes on to a collective the others skip
-            if not agree(error is None) and error is None:
-                error = "catalyst_execute failed on another rank"
+            # every rank votes twice: all succeeded, all failed. A failure on
+            # every rank (a script error that does not depend on the data's
+            # part, the common case) leaves the pipelines alike: the step
+            # fails and the run goes on. A failure on some ranks only does not
+            all_ok = agree(error is None)
+            all_failed = agree(error is not None)
+            if not all_ok and not all_failed:
+                raise PipelinesDiverged(
+                    f"step {step}: catalyst_execute failed on some ranks only"
+                    + (f" (here: {error})" if error else ""))
         if error:
             raise ExecuteError(error)
         t2 = time.time()
@@ -118,6 +131,9 @@ class Driver:
         self._held = None
 
     def finalize(self):
+        """catalyst_finalize. ParaView logs an error raised in a script's own
+        ``catalyst_finalize`` and still returns success: this raises only when
+        the call itself fails."""
         self.catalyst.finalize(self.conduit.Node())
         self._held = None
 
