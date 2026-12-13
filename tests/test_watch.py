@@ -726,3 +726,26 @@ def test_a_handed_out_file_that_disappears_is_not_reported(tmp_path):
     assert len(w.scan(force=True)) == 1
     os.remove(tmp_path / "a-1.vti")
     assert w.vanished() == []
+
+
+def test_a_header_cut_off_inside_an_open_piece_tag_names_it_already(tmp_path):
+    """<Piece Source="a.vti"> not yet closed: the start tag is complete."""
+    from inshimtu2.watch import piece_files
+    write(tmp_path / "h.pvti", '<?xml version="1.0"?>\n<VTKFile type="PImageData"><PImageData>'
+          '<Piece Source="shared.vti">')
+    assert piece_files(str(tmp_path / "h.pvti"), partial=True) == [str(tmp_path / "shared.vti")]
+    with pytest.raises(ValueError):
+        piece_files(str(tmp_path / "h.pvti"))                    # still not complete
+
+
+def test_a_file_that_comes_back_after_it_vanished_is_a_new_arrival(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"m\.raw", settle=5, clock=clock)
+    write(tmp_path / "m.raw", "x")
+    assert w.scan() == []                                        # found, settling
+    os.remove(tmp_path / "m.raw")
+    assert w.vanished() == [str(tmp_path / "m.raw")]
+    write(tmp_path / "m.raw", "y")
+    assert w.scan() == []
+    clock.t += 10
+    assert [it.step for it in w.scan()] == [1]                  # not the lost one's 0

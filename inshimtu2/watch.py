@@ -53,8 +53,9 @@ def piece_files(path, partial=False):
     names = []
     try:
         # an XML parser, not a pattern: single quotes, spaces around "=" and
-        # entities (p&amp;q.vti) are all valid
-        for _event, elem in ET.iterparse(path):
+        # entities (p&amp;q.vti) are all valid. Start events: a header cut off
+        # after <Piece Source="a.vti"> (not yet closed) names a.vti already
+        for _event, elem in ET.iterparse(path, events=("start",)):
             if elem.tag == tag and elem.get(attr):
                 names.append(elem.get(attr))
     except ET.ParseError as e:
@@ -93,10 +94,10 @@ def _number(text):
         return None
 
 
-def _stat(path):
+def _stat(path, dir_fd=None):
     """Which generation of a file this is: (device, inode, size, mtime). The
     inode tells an atomic replacement that kept the size and the time."""
-    st = os.stat(path)
+    st = os.stat(path, dir_fd=dir_fd)
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
@@ -413,6 +414,7 @@ class Watcher:
         for p in gone:
             self._pending.discard(p)
             self._first_seen.pop(p, None)
+            self._arrival_step.pop(p, None)  # a later file there is a new arrival
             self._last.pop(p, None)
             self._changed_at.pop(p, None)
         return gone

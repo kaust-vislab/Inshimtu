@@ -155,7 +155,7 @@ name per step.
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
-| `--ready-file F` | create `F` once watching has started; a batch script can wait for it before starting the simulation |
+| `--ready-file F` | create `F` once watching has started (its first line is the pid); a batch script can wait for it before starting the simulation. When a stop condition starts the drain, a line `stopping: <reason>` is added |
 | `--perf-dir D` | write timings (below) |
 
 The time given to Catalyst comes, in order, from the `time` group, `--dt`, a
@@ -209,11 +209,12 @@ gives it), so each file is read once in total and the Catalyst script sees the
 data spread over the ranks, as from a parallel simulation. A reader that cannot
 split its data is read by rank 0 alone.
 
-With several ranks, a Catalyst script that fails ends the run (a fatal error),
-whether it failed on some ranks or on all: nothing shows that the ranks'
-pipelines still match (with several `--script`, ParaView may have disabled a
-different one on each rank), and the next step could hang. With one rank it fails
-that step only.
+A Catalyst script that fails ends the run (a fatal error), with one rank or
+several. ParaView disables a script that raised for the rest of the run (with
+ParaView 6.2.1 the later steps fail without the script running), and with
+several ranks nothing shows that their pipelines still match, so the next step
+could hang. Data Inshimtu cannot describe (an unsupported cell type, say) fails
+that step only: it never reaches Catalyst.
 
 ## Ascent
 
@@ -272,8 +273,9 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 
 * `metadata.json`: version, command line, options, the Catalyst library;
 * `summary.json`: files processed, skipped and failed, wall time, why it stopped,
-  and `complete`: false after a fatal error or a failed Catalyst finalize, when
-  the counts are not the whole run. `finalized` says that `catalyst_finalize`
+  and `complete`: false after a fatal error, a failed Catalyst finalize, or a
+  step log that could not be written (`step_log_error`), when the counts or
+  timings are not the whole run. `finalized` says that `catalyst_finalize`
   returned success; ParaView logs an error raised in a script's own
   `catalyst_finalize` and still returns success, so look for those in the log;
 * `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
@@ -295,6 +297,8 @@ give each launch a fresh `--perf-dir`.
 is for output that is not needed afterwards: keep the source files until a new
 workflow has been checked.
 
+* Only files under the watched directory are deleted, reached from it without
+  following links to directories: a piece in a linked directory is kept.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory (handed out, waiting, or
   not processed); a header written later that names an already deleted piece
@@ -308,12 +312,15 @@ workflow has been checked.
   its pieces. A header stays if one of its pieces was rewritten since the step
   was read (the watcher counts that as a new step, found through the header);
   a piece rewritten in the instant after the header went is kept, but no
-  header names it. A claim never replaces an earlier claim of the same name.
-  A run that is stopped while a file is claimed leaves that name; the next run
-  with `--delete` in the directory puts it back (and processes it again) if the
-  name is free, or reports it if a newer file has the name; a run without
+  header names it. A claim never replaces an earlier claim of the same name,
+  and a claimed file that turns out to be newer than what was read, when an
+  even newer one has its name, stays under the claim name and is reported. A
+  run that is stopped while a file is claimed leaves that name; the next run
+  with `--delete` in the directory puts it back (and processes it again) if
+  `--pattern` takes the name and it is free, or reports it; a run without
   `--delete` changes nothing there and reports it. It looks in every
-  subdirectory, with or without `--recursive`, since pieces are often in one.
+  subdirectory, with or without `--recursive`, since pieces are often in one
+  (a claimed piece is reported, not put back: its header was deleted first).
   A claimed symbolic link is put back as the link. A claim whose process
   may still be running is left alone and reported; a process with that pid
   whose command line does not mention Inshimtu is not that run. (One Inshimtu
