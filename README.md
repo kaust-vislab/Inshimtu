@@ -52,7 +52,7 @@ until [ -e ready.flag ]; do
 done
 mpirun -np 4 ./gray-scott settings.json
 touch done.flag
-wait
+wait "$pid"                           # Inshimtu's exit code
 ```
 
 Each step's images appear while the simulation runs. The Catalyst script is the
@@ -97,7 +97,7 @@ name per step.
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch` |
+| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch`. A file rewritten under the same name meanwhile is kept, if the simulation replaces it (a new file, or writing it again after closing it): a writer that still has the old file open and writes more into it after Inshimtu read it can lose that write |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |

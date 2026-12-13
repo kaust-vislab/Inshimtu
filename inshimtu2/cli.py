@@ -11,8 +11,8 @@ import os
 import re
 import shutil
 import signal
+import select
 import sys
-import threading
 import time
 import traceback
 
@@ -269,7 +269,7 @@ def _run(a, comm):
     def bcast(obj):
         return comm.bcast(obj, root=0) if comm else obj
 
-    perf = PerfLog(a.perf_dir, rank)
+    perf = PerfLog(a.perf_dir, rank, size)
     watcher = ending = None
     if rank == 0:
         if not os.path.isdir(a.watch):
@@ -282,19 +282,17 @@ def _run(a, comm):
                     search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
     perf.metadata(options=vars(a), ranks=size, catalyst_implementation=driver.implementation_path)
     policy = Policy(a.policy, a.every)
-    if rank == 0:
-        say(f"watching {a.watch} for {a.pattern} on {size} rank(s)")
-        if a.ready_file:
-            # files written before this point count as already there
-            with open(a.ready_file, "w") as f:
-                f.write(f"{os.getpid()}\n")
     stop = {}
-    wake = threading.Event()     # cuts rank 0's wait between scans short
 
     def on_signal(signum, _frame):
         stop.setdefault("signal", signal.Signals(signum).name)
-        wake.set()
     previous = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGTERM, signal.SIGINT)}
+    # a signal also writes a byte here, which ends rank 0's wait between scans
+    # (a handler must not take a lock the interrupted code may hold)
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    previous_wakeup = signal.set_wakeup_fd(wake_w)
 
     def pieces_of(items_):
         return {os.path.realpath(f) for it_ in items_ for f in it_.pieces}
@@ -313,9 +311,38 @@ def _run(a, comm):
     signalled = False
     held = []                    # replay: ready steps waiting for an earlier one
 
+    def rewritten(i, it, when):
+        """A step's file changed since it passed the readiness check: it is not
+        run now, and the new generation is found again, unless the drain's
+        deadline has passed (then it counts as failed). In replay the steps
+        after it in this batch wait for it, to keep step order. Returns whether
+        the batch stops here."""
+        nonlocal held, failed, again
+        if late:
+            if rank == 0:
+                print(f"inshimtu2: {os.path.basename(it.path)} was rewritten {when}, after the "
+                      "drain deadline: not processed", file=sys.stderr, flush=True)
+            failed += 1
+            return False
+        again = True
+        say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten {when}; "
+            "it is read again when complete")
+        if a.replay:
+            if rank == 0:
+                held = sorted(items[i + 1:] + held, key=lambda x: (x.step, x.path))
+            return True
+        return False
+
     try:
+        if rank == 0:
+            say(f"watching {a.watch} for {a.pattern} on {size} rank(s)")
+            if a.ready_file:
+                # files written before this point count as already there
+                with open(a.ready_file, "w") as f:
+                    f.write(f"{os.getpid()}\n")
         while True:
             items, skip, finished = [], [], False
+            again = False                # a step to find again: do not stop this pass
             if rank == 0:
                 if "signal" in stop and not signalled:
                     # a scheduler's SIGTERM leaves little time: finish the step in
@@ -372,7 +399,8 @@ def _run(a, comm):
                     if a.delete:
                         _delete(it, a.watch, keep)
                 skipped += len(skip)
-            items, finished = bcast((items, finished))
+            late = rank == 0 and drain_until is not None and now >= drain_until
+            items, finished, late = bcast((items, finished, late))
 
             halted = False
             for i, it in enumerate(items):
@@ -386,10 +414,9 @@ def _run(a, comm):
                     halted = True                # the next pass records why and stops
                     break
                 if bcast(rank == 0 and _rewritten(it)):
-                    # not the generation that passed the readiness check: the
-                    # new one is found again, and read once it is complete
-                    say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten before it "
-                        "was read; it is read again when complete")
+                    # not the generation that passed the readiness check
+                    if rewritten(i, it, "before it was read"):
+                        break
                     continue
                 driver.release()                 # the previous step, before reading this one
                 t0 = time.time()
@@ -416,12 +443,13 @@ def _run(a, comm):
                     ok = False
                     if rank == 0:
                         print(f"inshimtu2: no data read from {it.path}", file=sys.stderr, flush=True)
+                # a read that overlapped a rewrite (failed or not) does not count
+                if bcast(rank == 0 and _rewritten(it)):
+                    if rewritten(i, it, "while it was read"):
+                        break
+                    continue
                 if not ok:
                     failed += 1
-                    continue
-                if bcast(rank == 0 and _rewritten(it)):
-                    say(f"step {it.step} ({os.path.basename(it.path)}) was rewritten while it was "
-                        "read; it is read again when complete")
                     continue
                 t1 = time.time()
                 t = it.time
@@ -466,7 +494,7 @@ def _run(a, comm):
                 say(f"step {it.step} <- {os.path.basename(it.path)} "
                     f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
 
-            if finished and not halted:
+            if finished and not halted and not again:
                 break
             if not items:
                 if rank == 0:
@@ -474,7 +502,12 @@ def _run(a, comm):
                     wait = a.poll
                     if reason and drain_until is not None:
                         wait = min(wait, max(0.0, drain_until - time.time()))
-                    wake.wait(wait)
+                    select.select([wake_r], [], [], wait)
+                    try:
+                        while os.read(wake_r, 64):
+                            pass
+                    except BlockingIOError:
+                        pass
                 else:
                     time.sleep(a.poll)           # (then waits in the broadcast for rank 0)
     except KeyboardInterrupt:
@@ -486,6 +519,9 @@ def _run(a, comm):
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        signal.set_wakeup_fd(previous_wakeup)
+        os.close(wake_r)
+        os.close(wake_w)
         if not (crashed and size > 1):
             # with several ranks, Catalyst's finalize may wait for ranks that
             # are stuck in a collective: main() aborts them all instead

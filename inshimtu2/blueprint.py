@@ -187,12 +187,15 @@ def _describe_dataset(ds, mesh):
         ext = ds.GetExtent()
         dims = [ext[1] - ext[0] + 1, ext[3] - ext[2] + 1, ext[5] - ext[4] + 1]
         topo = mesh["topologies/mesh"]
-        topo["type"] = "structured"
         topo["coordset"] = "coords"
-        # elements over the axes with more than one point, in order: a grid
-        # flat in j is numbered over i and k, which Blueprint calls i and j
-        for k, d in zip("ijk", [d for d in dims if d > 1]):
-            topo[f"elements/dims/{k}"] = d - 1
+        if all(d <= 1 for d in dims):
+            topo["type"] = "points"          # a single point has no structured cells
+        else:
+            topo["type"] = "structured"
+            # elements over the axes with more than one point, in order: a grid
+            # flat in j is numbered over i and k, which Blueprint calls i and j
+            for k, d in zip("ijk", [d for d in dims if d > 1]):
+                topo[f"elements/dims/{k}"] = d - 1
     elif ds.IsA("vtkUnstructuredGrid"):
         keep += _explicit_coords(ds, mesh)
         keep += _unstructured(ds, mesh)

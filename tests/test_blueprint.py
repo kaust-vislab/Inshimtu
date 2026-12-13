@@ -15,13 +15,17 @@ def verify(node):
     assert ok, str(info)
 
 
+_KEEP = []          # the arrays the nodes point into, alive for the test session
+
+
 def meshes(data, node=None):
     """describe_meshes for one rank holding all of ``data``."""
     import catalyst_conduit as conduit
     from inshimtu2 import blueprint
     node = conduit.Node() if node is None else node
     mine = blueprint.blocks(data)
-    blueprint.describe_meshes(mine, node, blueprint.layout([[(k, n) for k, n, _ in mine]]))
+    _KEEP.append((data, mine, blueprint.describe_meshes(
+        mine, node, blueprint.layout([[(k, n) for k, n, _ in mine]]))))
     for name in node.child_names():
         verify(node[name])
     return node
@@ -586,3 +590,16 @@ def test_a_field_named_like_a_path_step_is_renamed(name):
     ds.GetPointData().AddArray(arr)
     n, _ = describe(ds)
     assert n.has_path("fields/" + name.replace(".", "_") + "/values")
+
+
+
+def test_a_one_point_structured_grid_is_a_point_mesh():
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkStructuredGrid
+    pts = vtkPoints()
+    pts.InsertNextPoint(1.0, 2.0, 3.0)
+    sg = vtkStructuredGrid()
+    sg.SetDimensions(1, 1, 1)
+    sg.SetPoints(pts)
+    n, _ = describe(sg)                                    # verified
+    assert n["topologies/mesh/type"] == "points"
