@@ -1637,3 +1637,28 @@ def test_a_claimed_piece_is_reported_not_put_back(tmp_path, monkeypatch, capsys)
     _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay", "--delete")
     assert claim.exists() and not (sub / "piece_0.vti").exists()
     assert "--pattern" in capsys.readouterr().err
+
+
+def test_a_ready_file_that_cannot_take_the_drain_line_does_not_end_the_run(tmp_path, monkeypatch):
+    """The 'stopping:' line is a courtesy: a ready file made read-only (or
+    removed with its directory) must not turn a finished run into a failure."""
+    ready = tmp_path / "flags" / "ready"
+    ready.parent.mkdir()
+
+    done = []
+
+    def lock(step, kw):
+        ready.unlink()
+        ready.parent.rmdir()                     # the append then has nowhere to go
+        done.append(step)
+
+    class AfterStep1:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival):
+            return "done file" if done else None
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])],
+                                 "--done", str(tmp_path / "done"), "--ready-file", str(ready),
+                                 on_execute=lock, ending=AfterStep1)
+    assert executed == [1] and rc == 0

@@ -34,7 +34,6 @@ class CatalystFailed(RuntimeError):
     agreed = True
 
 
-
 class Driver:
     def __init__(self, scripts, *, channel="grid", implementation="paraview",
                  search_path=None, script_args=(), comm=None):

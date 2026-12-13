@@ -257,7 +257,7 @@ def _remove_if_unchanged(f, expected, still=None, at=_HERE):
     if _restore(claim, f, at) == "taken":
         # an even newer file has the name; the claimed one was never read
         # either: it stays, under the claim name, for you to look at
-        print(f"inshimtu2: {at.show(claim)} holds a generation of {f} that was not read "
+        print(f"inshimtu2: {at.show(claim)} holds a generation of {at.show(f)} that was not read "
               "(a newer one has the name): left for you to check", file=sys.stderr, flush=True)
     return False
 
@@ -691,10 +691,15 @@ def _run(a, comm):
                     if reason:
                         drain_until = time.time() + a.drain_timeout
                         say(f"stopping: {reason}; finishing pending files")
-                        if a.ready_file:
-                            # (a test, or a script, can see the drain begin)
-                            with open(a.ready_file, "a") as f:
-                                f.write(f"stopping: {reason}\n")
+                        if a.ready_file and rank == 0:
+                            # (a test, or a script, can see the drain begin;
+                            # a courtesy: a file that cannot take it is no failure)
+                            try:
+                                with open(a.ready_file, "a") as f:
+                                    f.write(f"stopping: {reason}\n")
+                            except OSError as e:
+                                print(f"inshimtu2: cannot add to {a.ready_file}: {e}",
+                                      file=sys.stderr, flush=True)
                 now = time.time()            # one deadline decision per pass
                 if a.replay and not finished:
                     # replay keeps step order: a step waits while an earlier one
