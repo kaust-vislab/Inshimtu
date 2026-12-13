@@ -7,7 +7,8 @@
   it ended, and ``complete`` (false after a fatal error or a failed finalize: the
   counts are then not the whole run);
 
-Both carry the launch's ``run_id`` and ``started_utc``: a summary whose
+Both carry the launch's ``run_id``, ``started_utc`` and ``launch`` (Slurm job,
+step and restart count, when set): a summary whose
 ``run_id`` is not the metadata's, or that started before the batch job did, is
 from an earlier launch (one stopped before it could clear them).
 * ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
@@ -30,6 +31,9 @@ class PerfLog:
         self.rank = rank
         self.run_id = uuid.uuid4().hex                    # rank 0's is the one written
         self.started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # which batch attempt this is (a requeued job's attempts share the rest)
+        self.launch = {k.lower(): os.environ[k] for k in
+                       ("SLURM_JOB_ID", "SLURM_STEP_ID", "SLURM_RESTART_COUNT") if k in os.environ}
         self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
         self._steps = None
         if self.dir:
@@ -64,6 +68,7 @@ class PerfLog:
             "host": {"hostname": socket.gethostname(), "platform": platform.platform()},
             "run_id": self.run_id,
             "started_utc": self.started_utc,
+            "launch": self.launch,
         }
         record.update(fields)
         _write_json(os.path.join(self.dir, "metadata.json"), record)
@@ -83,7 +88,7 @@ class PerfLog:
         if self.dir and self.rank == 0:
             _write_json(os.path.join(self.dir, "summary.json"),
                         {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
-                         "started_utc": self.started_utc, **fields})
+                         "started_utc": self.started_utc, "launch": self.launch, **fields})
 
 
 def _write_json(path, obj):

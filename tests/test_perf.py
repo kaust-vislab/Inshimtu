@@ -60,3 +60,16 @@ def test_a_new_start_clears_every_rank_log_before_any_rank_opens_one(tmp_path):
     PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
     assert order == [[]]                    # cleared before the barrier, nothing opened yet
     assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
+
+
+def test_the_batch_attempt_is_recorded(tmp_path, monkeypatch):
+    """A requeued job's attempts share the job id and start time."""
+    monkeypatch.setenv("SLURM_JOB_ID", "123")
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    monkeypatch.delenv("SLURM_STEP_ID", raising=False)
+    log = PerfLog(str(tmp_path), rank=0)
+    log.metadata()
+    log.summary(processed=0)
+    for name in ("metadata.json", "summary.json"):
+        rec = json.loads((tmp_path / "inshimtu_timers" / name).read_text())
+        assert rec["launch"] == {"slurm_job_id": "123", "slurm_restart_count": "2"}

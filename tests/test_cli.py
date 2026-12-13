@@ -946,10 +946,10 @@ def test_pieces_go_only_after_the_header(tmp_path, monkeypatch):
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
     real = cli._remove_if_unchanged
 
-    def header_fails(f, expected):
+    def header_fails(f, expected, still=None):
         if f == a:
             raise PermissionError("read-only")
-        return real(f, expected)
+        return real(f, expected, still)
     monkeypatch.setattr(cli, "_remove_if_unchanged", header_fails)
     assert cli._delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
@@ -1012,10 +1012,17 @@ def test_a_claim_of_a_live_run_is_left_alone(tmp_path):
     assert claim.exists() and not (tmp_path / "s_1.vti").exists()
 
 
-def test_a_run_puts_back_claims_a_stopped_run_left(tmp_path, monkeypatch):
+def test_a_run_with_delete_puts_back_claims_a_stopped_run_left(tmp_path, monkeypatch):
     (tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}").write_text("data")
-    _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay")
+    _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay", "--delete")
     assert (tmp_path / "s_1.vti").read_text() == "data"
+
+
+def test_a_run_without_delete_leaves_claims_where_they_are(tmp_path, monkeypatch):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("data")
+    _scripted_run(tmp_path, monkeypatch, [([], [])], "--replay")
+    assert claim.exists() and not (tmp_path / "s_1.vti").exists()
 
 
 def test_a_fatal_error_is_recorded_in_the_summary(tmp_path, monkeypatch):
@@ -1120,8 +1127,8 @@ def test_a_header_published_again_during_cleanup_keeps_the_pieces(tmp_path, monk
     header = open(a).read()
     real = cli._remove_if_unchanged
 
-    def then_publish(f, expected):
-        out = real(f, expected)
+    def then_publish(f, expected, still=None):
+        out = real(f, expected, still)
         if f == a:
             with open(a, "w") as h:                    # the header only: the pieces
                 h.write(header)                        # keep their generation
@@ -1398,3 +1405,46 @@ def test_pieces_a_header_names_by_cleanup_time_are_kept(tmp_path, monkeypatch):
                    "--existing", "--replay", "--delete", "--poll", "0.01", "--quiet"])
     assert rc == 0
     assert sorted(p.name for p in tmp_path.iterdir()) == ["archive.pvti", "p1.vti"]
+
+
+def test_without_delete_a_claim_is_reported_not_put_back(tmp_path, capsys):
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("data")
+    cli._recover_claims(str(tmp_path), restore=False)
+    assert claim.exists() and not (tmp_path / "s_1.vti").exists()
+    assert "--delete" in capsys.readouterr().err
+
+
+def test_a_claim_with_this_processs_pid_is_an_earlier_processs(tmp_path):
+    """Recovery runs before this process claims anything: a reused pid."""
+    claim = tmp_path / f"s_1.vti.inshimtu-deleting-{os.getpid()}"
+    claim.write_text("data")
+    cli._recover_claims(str(tmp_path))
+    assert (tmp_path / "s_1.vti").read_text() == "data" and not claim.exists()
+
+
+@pytest.mark.parametrize("noreplace", [True, False])
+def test_a_claim_never_replaces_an_earlier_claim(tmp_path, monkeypatch, noreplace):
+    from inshimtu2.watch import file_generation
+    if not noreplace:                                       # a file system without it
+        def unsupported(*a):
+            raise OSError(38, "not supported")
+        monkeypatch.setattr(cli, "_rename_noreplace", unsupported)
+    f = tmp_path / "s_1.vti"
+    f.write_text("this run's")
+    earlier = tmp_path / f"s_1.vti.inshimtu-deleting-{os.getpid()}"
+    earlier.write_text("an earlier run's only copy")
+    assert cli._remove_if_unchanged(str(f), file_generation(str(f))) is False
+    assert f.read_text() == "this run's" and earlier.read_text() == "an earlier run's only copy"
+
+
+def test_a_header_stays_when_a_piece_was_rewritten_under_it(tmp_path):
+    """The watcher counts a rewritten piece under an unchanged header as a
+    new step, found through the header: cleanup must not take the header."""
+    from inshimtu2.watch import piece_files, stats
+    from test_watch import write
+    a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    write(tmp_path / "p1.vti", "<VTKFile>new generation</VTKFile>\n", mtime=4000)
+    assert cli._delete(it, str(tmp_path)) is False
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti", "p2.vti"]

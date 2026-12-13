@@ -171,26 +171,53 @@ def _inside(path, root):
     return os.path.commonpath([path, root]) == root
 
 
-def _remove_if_unchanged(f, expected):
+def _take(f, claim):
+    """Rename ``f`` to ``claim``, never over a file already named ``claim``
+    (an earlier run's claim, one whose process had this pid: it may hold the
+    only copy of a generation). FileNotFoundError if ``f`` is gone;
+    FileExistsError if the claim name is taken."""
+    try:
+        _rename_noreplace(f, claim)
+        return
+    except (FileNotFoundError, FileExistsError):
+        raise
+    except OSError:
+        pass                                 # no RENAME_NOREPLACE on this file system
+    if os.path.lexists(claim):
+        raise FileExistsError(17, "an earlier claim has the name", claim)
+    os.rename(f, claim)                      # this pid's claims are made one at a time
+
+
+def _remove_if_unchanged(f, expected, still=None):
     """Remove ``f`` only if it is still the generation handed out (stats from
     when it was found ready): a newer one has not been visualized yet. There is
     no atomic compare-and-delete, so the file is first claimed by a rename. A
     file the simulation writes under the name after that is a new file, and is
     not touched; a claimed file that turns out newer is linked back, unless an
-    even newer one has taken the name. Returns whether it was removed."""
+    even newer one has taken the name. ``still()``, if given, is checked once
+    the file is claimed: if it is false the file is put back. Returns whether
+    it was removed."""
     # (in the watched directory: a pattern such as '.*' may see it for the
     # moment it exists, and finds it gone at the next scan)
     claim = f"{f}.inshimtu-deleting-{os.getpid()}"
-    os.rename(f, claim)                      # FileNotFoundError: already gone
+    try:
+        _take(f, claim)                      # FileNotFoundError: already gone
+    except FileExistsError:
+        print(f"inshimtu2: not deleting {f}: {claim} (an earlier run's) is in the way",
+              file=sys.stderr, flush=True)
+        return False
     try:
         same = file_generation(claim) == expected   # a rename keeps inode, size and mtime
     except OSError:
         # cannot tell (a link whose target is not there yet): not ours to delete
         same = False
+    why = "rewritten since it was read"
+    if same and still is not None and not still():
+        same, why = False, "a piece it names was rewritten since it was read"
     if same:
         os.remove(claim)
         return True
-    print(f"inshimtu2: not deleting {f}: rewritten since it was read", file=sys.stderr, flush=True)
+    print(f"inshimtu2: not deleting {f}: {why}", file=sys.stderr, flush=True)
     if _restore(claim, f) != "taken":        # put back, or left under the claim name
         return False
     try:
@@ -252,28 +279,37 @@ def _rename_noreplace(src, dst):
         raise (FileExistsError if err == errno.EEXIST else OSError)(err, os.strerror(err), dst)
 
 
-def _recover_claims(root):
+def _recover_claims(root, restore=True):
     """Files an earlier run claimed for deletion (``*.inshimtu-deleting-PID``)
     and never finished with, because it was stopped: put back under their
     name if it is free, else reported (a newer file has the name). Anywhere
     under ``root``, with or without --recursive: deleting follows a step's
-    pieces into subdirectories."""
+    pieces into subdirectories. Only with ``restore`` (--delete: the run may
+    change the directory); without, they are reported. Called before this
+    process claims anything, so a claim with its own pid is an earlier
+    process's (pids are reused)."""
     for d, _dirs, names in os.walk(root):
         for name in names:
             m = CLAIM.fullmatch(name)
-            if not m or int(m.group(2)) == os.getpid():
+            if not m:
                 continue
             claim = os.path.join(d, name)
             if os.path.isdir(claim) and not os.path.islink(claim):
                 continue                     # only files are ever claimed
-            try:
-                os.kill(int(m.group(2)), 0)
-                continue                     # that run is still going
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                continue                     # someone else's live process
+            if int(m.group(2)) != os.getpid():
+                try:
+                    os.kill(int(m.group(2)), 0)
+                    continue                 # that run is still going
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    continue                 # someone else's live process
             f = os.path.join(d, m.group(1))
+            if not restore:
+                print(f"inshimtu2: {claim} was left by a run that was stopped while deleting; "
+                      f"rename it back to {os.path.basename(f)}, or run with --delete to have "
+                      "it put back", file=sys.stderr, flush=True)
+                continue
             outcome = _restore(claim, f)
             if outcome == "restored":
                 print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
@@ -340,7 +376,19 @@ def _delete(item, root=None, keep=()):
     no header names rather than a header without its pieces. Problems are
     reported, not raised: under MPI only rank 0 deletes. Returns whether the
     file itself is gone."""
-    if not _delete_one(item, item.path, root, keep):
+    def pieces_unchanged():
+        # a piece rewritten under an unchanged header is a new step: the
+        # header is how it is found, so it stays (see README, Deleting)
+        for f in item.pieces:
+            if f in item.stats:
+                try:
+                    if file_generation(f) != item.stats[f]:
+                        return False
+                except OSError:
+                    pass                     # gone: nothing to find under the header
+        return True
+
+    if not _delete_one(item, item.path, root, keep, still=pieces_unchanged):
         return False
     dirs = set()
     for f in item.pieces:
@@ -361,7 +409,7 @@ def _delete(item, root=None, keep=()):
     return True
 
 
-def _delete_one(item, f, root, keep):
+def _delete_one(item, f, root, keep, still=None):
     """Delete one file of a step; True if it is gone."""
     if root is not None and not _inside(f, root):
         print(f"inshimtu2: not deleting {f}: outside {root}", file=sys.stderr, flush=True)
@@ -370,7 +418,9 @@ def _delete_one(item, f, root, keep):
         return False
     try:
         if f in item.stats:
-            return _remove_if_unchanged(f, item.stats[f])
+            return _remove_if_unchanged(f, item.stats[f], still)
+        if still is not None and not still():
+            return False
         os.remove(f)
         return True
     except FileNotFoundError:
@@ -432,7 +482,7 @@ def _run(a, comm):
                               existing=a.existing, recursive=a.recursive)
             # after the watcher's snapshot: a file put back is processed again
             # (it may be a generation the stopped run never visualized)
-            _recover_claims(a.watch)
+            _recover_claims(a.watch, restore=a.delete)
             ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
         driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
                         search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
