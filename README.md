@@ -106,6 +106,9 @@ launcher never reaches Inshimtu. Ctrl-C reaches it (it signals the whole process
 group), and so do a Slurm time limit and plain `scancel` (they signal every process
 of the job); `scancel --signal=TERM` needs `--full` when Inshimtu runs straight from
 the batch script. From a script, signal the process group (`kill -TERM -<pgid>`).
+The launcher is signalled too and, once Inshimtu has finished, exits as killed by
+the signal (143 for SIGTERM) whatever Inshimtu's own exit code was; `summary.json`
+in `--perf-dir` (`processed`, `failed`, `ended_because`) has the real outcome.
 
 ## Reading formats
 

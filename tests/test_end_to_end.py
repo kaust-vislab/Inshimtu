@@ -398,9 +398,16 @@ def test_signal_stops_cleanly(tmp_path, sig, behind_launcher):
     deadline = time.time() + 60
     while not records(rec) and time.time() < deadline:
         time.sleep(0.2)
-    signal_group(proc, getattr(signal, sig))
+    signum = getattr(signal, sig)
+    signal_group(proc, signum)
     out, _ = finish(proc, timeout=60)
-    assert proc.returncode == 0, out
+    assert f"stopping: signal {sig}" in out, out
+    ok = {0}
+    if os.path.exists(pvbin("pvpython") + "-real"):
+        # Kitware's launcher is signalled too, and once its child has finished it
+        # dies of the signal: its exit code is then the signal's, not Inshimtu's
+        ok |= {-signum, 128 + signum}
+    assert proc.returncode in ok, out
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 1 and sig in s["ended_because"]
 
