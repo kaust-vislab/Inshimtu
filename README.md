@@ -100,6 +100,13 @@ SIGTERM (a Slurm time limit or `scancel`) and SIGINT stop the watch: the files
 already found complete are processed, Catalyst is finalized and the summary is
 written. The exit code is 0 if every file was processed, 1 if any failed.
 
+Kitware's ParaView binaries start `pvpython-real` (and `pvbatch-real`) from a
+`bin/pvpython` launcher that does not pass signals on, so `kill <pid>` of the
+launcher never reaches Inshimtu. Ctrl-C reaches it (it signals the whole process
+group), and so do a Slurm time limit and plain `scancel` (they signal every process
+of the job); `scancel --signal=TERM` needs `--full` when Inshimtu runs straight from
+the batch script. From a script, signal the process group (`kill -TERM -<pgid>`).
+
 ## Reading formats
 
 VTK XML files (`.vti`, `.vtr`, `.vts`, `.vtu`, `.vtp`, `.vtm` and their parallel

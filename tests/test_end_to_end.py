@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 
@@ -25,7 +26,7 @@ def copy_step(dst, step):
     shutil.copy(os.path.join(GS, name + ".pvti"), os.path.join(dst, name + ".pvti"))
 
 
-def run(tmp_path, *args, ranks=1, background=False, timeout=180):
+def run(tmp_path, *args, ranks=1, background=False, timeout=180, pvpython=None):
     rec = tmp_path / "record.jsonl"
     env = dict(os.environ, INSHIMTU_TEST_RECORD=str(rec))
     if ranks > 1:
@@ -37,13 +38,15 @@ def run(tmp_path, *args, ranks=1, background=False, timeout=180):
               "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"], "--poll", "0.2",
               "--ready-file", str(tmp_path / "ready")]
     if ranks == 1:
-        cmd = [pvbin("pvpython"), launcher]
+        cmd = [pvpython or pvbin("pvpython"), launcher]
     else:
         cmd = MPIEXEC + ["-np", str(ranks), pvbin("pvbatch"), "--sym", launcher]
     cmd += list(args) + common
     if background:
+        # its own process group: signal_group() reaches the real pvpython even
+        # behind a launcher, as Ctrl-C or Slurm would
         return subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True), rec
+                                stderr=subprocess.STDOUT, text=True, start_new_session=True), rec
     p = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=timeout)
     return p, rec
 
@@ -58,16 +61,26 @@ def wait_until_watching(tmp_path, proc, timeout=120):
         if proc.poll() is not None:
             raise AssertionError(f"inshimtu2 exited early: {proc.communicate()[0]}")
         if time.time() > deadline:
-            proc.kill()
+            signal_group(proc, signal.SIGKILL)
             raise AssertionError("inshimtu2 did not start watching")
         time.sleep(0.1)
+
+
+def signal_group(proc, sig):
+    """Signal a background run's whole process group. Kitware's ParaView
+    binaries start pvpython-real from a bin/pvpython launcher that does not pass
+    signals on, so signalling the launcher's pid alone never reaches Inshimtu."""
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
 
 
 def finish(proc, timeout=180):
     try:
         return proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        signal_group(proc, signal.SIGKILL)        # the launcher and what it started
         return proc.communicate()
 
 
@@ -364,21 +377,28 @@ def test_file_never_completed_is_a_failure(tmp_path):
     assert (s["processed"], s["failed"]) == (1, 1)
 
 
+@pytest.mark.parametrize("behind_launcher", [False, True], ids=["direct", "launcher"])
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
-def test_signal_stops_cleanly(tmp_path, sig):
+def test_signal_stops_cleanly(tmp_path, sig, behind_launcher):
     """Slurm sends SIGTERM at the time limit or on scancel: finish the step in
-    hand, finalize Catalyst and write the summary."""
-    import signal
+    hand, finalize Catalyst and write the summary. Also behind a launcher that
+    does not pass signals on, as Kitware's binaries have."""
     w = tmp_path / "in"
     w.mkdir()
+    pvpython = None
+    if behind_launcher:
+        pvpython = tmp_path / "pvpython"
+        # like Kitware's bin/pvpython: run the real one as a child, do not forward
+        pvpython.write_text(f"#!/bin/bash\ntrap 'true' TERM INT\n{shlex.quote(pvbin('pvpython'))} \"$@\"\n")
+        pvpython.chmod(0o755)
     proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--idle", "600",
-                    "--perf-dir", str(tmp_path / "perf"), background=True)
+                    "--perf-dir", str(tmp_path / "perf"), background=True, pvpython=pvpython)
     wait_until_watching(tmp_path, proc)
     copy_step(w, 10)
     deadline = time.time() + 60
     while not records(rec) and time.time() < deadline:
         time.sleep(0.2)
-    proc.send_signal(getattr(signal, sig))
+    signal_group(proc, getattr(signal, sig))
     out, _ = finish(proc, timeout=60)
     assert proc.returncode == 0, out
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
