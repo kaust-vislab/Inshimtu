@@ -1,0 +1,66 @@
+"""Timings in the layout the Visualization Vignettes performance tools read.
+
+``<perf_dir>/inshimtu_timers/``:
+
+* ``metadata.json`` (rank 0): version, command line, options, Catalyst library;
+* ``summary.json`` (rank 0): files processed and skipped, wall time, why it ended;
+* ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
+  ``wait_ready`` (first seen to ready), ``read``, ``wrap`` (Blueprint),
+  ``execute`` (Catalyst), ``delete``, and ``lag`` (first seen to done).
+"""
+import json
+import os
+import platform
+import socket
+import sys
+import time
+
+SCHEMA_VERSION = 1
+
+
+class PerfLog:
+    def __init__(self, perf_dir, rank=0):
+        self.rank = rank
+        self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
+        self._steps = None
+        if self.dir:
+            os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
+            self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
+
+    def metadata(self, **fields):
+        if not self.dir or self.rank != 0:
+            return
+        from . import __version__
+        record = {
+            "schema_version": SCHEMA_VERSION,
+            "tool": "inshimtu2",
+            "version": __version__,
+            "command_line": sys.argv,
+            "python": sys.version.split()[0],
+            "host": {"hostname": socket.gethostname(), "platform": platform.platform()},
+            "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        record.update(fields)
+        _write_json(os.path.join(self.dir, "metadata.json"), record)
+
+    def step(self, **fields):
+        if self._steps:
+            fields["rank"] = self.rank
+            self._steps.write(json.dumps(fields) + "\n")
+            self._steps.flush()
+
+    def summary(self, **fields):
+        if self._steps:
+            self._steps.close()
+            self._steps = None
+        if self.dir and self.rank == 0:
+            _write_json(os.path.join(self.dir, "summary.json"),
+                        {"schema_version": SCHEMA_VERSION, **fields})
+
+
+def _write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)

@@ -1,0 +1,240 @@
+"""Run inshimtu2 for real: Catalyst, ParaView and the bundled Gray-Scott files."""
+import glob
+import json
+import os
+import shutil
+import subprocess
+import time
+
+import pytest
+
+from conftest import DATA, PIPELINES, ROOT, needs_catalyst, pvbin
+
+pytestmark = needs_catalyst
+GS = os.path.join(DATA, "gray-scott", "pvti")
+STEPS = list(range(10, 101, 10))
+PATTERN = r"grayScott_step-(\d+)\.pvti"
+
+
+def copy_step(dst, step):
+    name = f"grayScott_step-{step:06d}"
+    shutil.copytree(os.path.join(GS, name), os.path.join(dst, name))
+    shutil.copy(os.path.join(GS, name + ".pvti"), os.path.join(dst, name + ".pvti"))
+
+
+def run(tmp_path, *args, ranks=1, background=False, timeout=180):
+    rec = tmp_path / "record.jsonl"
+    env = dict(os.environ, INSHIMTU_TEST_RECORD=str(rec))
+    if ranks > 1:
+        # pytest runs inside pvpython, which may have started MPI: a child mpirun
+        # must not inherit that process's MPI environment
+        env = {k: v for k, v in env.items() if not k.startswith(("OMPI_", "PMIX_", "PMI_"))}
+    launcher = os.path.join(ROOT, "run_inshimtu2.py")
+    common = ["--script", os.path.join(PIPELINES, "record.py"),
+              "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"], "--poll", "0.2",
+              "--ready-file", str(tmp_path / "ready")]
+    if ranks == 1:
+        cmd = [pvbin("pvpython"), launcher]
+    else:
+        cmd = ["mpirun", "--oversubscribe", "-np", str(ranks), pvbin("pvbatch"), "--sym", launcher]
+    cmd += list(args) + common
+    if background:
+        return subprocess.Popen(cmd, cwd=tmp_path, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True), rec
+    p = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=timeout)
+    return p, rec
+
+
+def wait_until_watching(tmp_path, proc, timeout=120):
+    """Wait for --ready-file. Files written before it are treated as already
+    there, and ignored. (pvpython holds back its standard output, so a printed
+    line cannot be waited for.)"""
+    ready = tmp_path / "ready"
+    deadline = time.time() + timeout
+    while not ready.exists():
+        if proc.poll() is not None:
+            raise AssertionError(f"inshimtu2 exited early: {proc.communicate()[0]}")
+        if time.time() > deadline:
+            proc.kill()
+            raise AssertionError("inshimtu2 did not start watching")
+        time.sleep(0.1)
+
+
+def finish(proc, timeout=180):
+    try:
+        return proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.communicate()
+
+
+def records(rec):
+    if not os.path.exists(rec):
+        return []
+    with open(rec) as f:
+        return [json.loads(line) for line in f]
+
+
+def test_replay(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--perf-dir", str(tmp_path / "perf"))
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = records(rec)
+    assert [x["step"] for x in r] == STEPS
+    assert [x["time"] for x in r] == [float(s) for s in STEPS]   # no --dt, no time in data
+    assert r[0]["arrays"] == ["u", "v"]
+    assert r[0]["bounds"] == pytest.approx([0, 6.4, 0, 6.4, 0, 6.4])
+    t = tmp_path / "perf" / "inshimtu_timers"
+    summary = json.loads((t / "summary.json").read_text())
+    assert summary["processed"] == 10 and summary["failed"] == 0
+    assert json.loads((t / "metadata.json").read_text())["tool"] == "inshimtu2"
+    steps = [json.loads(x) for x in (t / "steps" / "rank_00000.jsonl").read_text().splitlines()]
+    assert [s["step"] for s in steps] == STEPS
+    assert {"read", "wrap", "execute", "lag", "wait_ready"} <= set(steps[0])
+
+
+def test_dt_sets_time(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    copy_step(w, 20)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay", "--dt", "0.5")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [x["time"] for x in records(rec)] == [10.0]
+
+
+def test_burst_then_done_processes_every_file_once(tmp_path):
+    """The old C++ shim dropped the files seen in its last poll and
+    processed the previous batch twice."""
+    w = tmp_path / "in"
+    w.mkdir()
+    done = tmp_path / "done.flag"
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--done", str(done),
+                    background=True)
+    wait_until_watching(tmp_path, proc)
+    for s in STEPS:
+        copy_step(w, s)
+    done.write_text("")
+    out, _ = finish(proc)
+    assert proc.returncode == 0, out
+    assert [x["step"] for x in records(rec)] == STEPS
+
+
+def test_live_with_delete(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    done = tmp_path / "done.flag"
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--done", str(done),
+                    "--delete", background=True)
+    wait_until_watching(tmp_path, proc)
+    for s in STEPS[:4]:
+        copy_step(w, s)
+        time.sleep(0.5)
+    done.write_text("")
+    out, _ = finish(proc)
+    assert proc.returncode == 0, out
+    assert [x["step"] for x in records(rec)] == STEPS[:4]
+    assert os.listdir(w) == []          # headers, pieces and piece folders all gone
+
+
+def test_policy_latest_skips_older_ready_files(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--policy", "latest", "--perf-dir", str(tmp_path / "perf"))
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [x["step"] for x in records(rec)] == [100]
+    s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+    assert (s["processed"], s["skipped"]) == (1, 9)
+
+
+def test_overwritten_file_is_processed_each_time(tmp_path):
+    """Gray-Scott's overwrite_last_step writes every step to the same name."""
+    w = tmp_path / "in"
+    w.mkdir()
+    done = tmp_path / "done.flag"
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", r"last\.vti", "--done", str(done),
+                    background=True)
+    wait_until_watching(tmp_path, proc)
+    src = os.path.join(GS, "grayScott_step-000010", "grayScott_step-000010_0.vti")
+    for _ in range(3):
+        tmp = w / "tmp.part"
+        shutil.copy(src, tmp)
+        os.replace(tmp, w / "last.vti")
+        os.utime(w / "last.vti")
+        time.sleep(1.5)
+    done.write_text("")
+    out, _ = finish(proc)
+    assert proc.returncode == 0, out
+    assert [x["step"] for x in records(rec)] == [0, 1, 2]
+
+
+def test_other_formats_go_through_paraview_readers(tmp_path):
+    from vtkmodules.vtkIOLegacy import vtkDataSetWriter
+    from vtkmodules.vtkImagingCore import vtkRTAnalyticSource
+    w = tmp_path / "in"
+    w.mkdir()
+    src = vtkRTAnalyticSource()
+    for i in range(2):
+        wr = vtkDataSetWriter()
+        wr.SetInputConnection(src.GetOutputPort())
+        wr.SetFileName(str(w / f"wave_{i}.vtk"))
+        wr.Write()
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"wave_(\d+)\.vtk", "--replay")
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = records(rec)
+    assert [x["step"] for x in r] == [0, 1] and r[0]["arrays"] == ["RTData"]
+
+
+def test_unreadable_file_is_reported_and_the_run_goes_on(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    copy_step(w, 10)
+    (w / "grayScott_step-000005.pvti").write_text(
+        '<?xml version="1.0"?>\n<VTKFile type="PImageData"><garbage/>\n</VTKFile>\n')
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay")
+    assert p.returncode == 1
+    assert [x["step"] for x in records(rec)] == [10]
+
+
+@pytest.mark.skipif(shutil.which("mpirun") is None or pvbin("pvbatch") is None,
+                    reason="needs mpirun and pvbatch")
+@pytest.mark.parametrize("ranks", [2, 3])
+def test_mpi_ranks_share_one_copy_of_the_data(tmp_path, ranks):
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS[:3]:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay", "--mpi", "on",
+                 "--perf-dir", str(tmp_path / "perf"), ranks=ranks)
+    assert p.returncode == 0, p.stdout + p.stderr
+    per_rank = [records(rec)] + [records(f"{rec}.rank{i}") for i in range(1, ranks)]
+    for r in per_rank:
+        assert [x["step"] for x in r] == STEPS[:3]
+        assert all(x["ranks"] == ranks for x in r)
+    first = [r[0] for r in per_rank]
+    # together the ranks cover the grid ...
+    lo = [min(x["bounds"][2 * a] for x in first) for a in range(3)]
+    hi = [max(x["bounds"][2 * a + 1] for x in first) for a in range(3)]
+    assert lo == pytest.approx([0, 0, 0]) and hi == pytest.approx([6.4, 6.4, 6.4])
+    # ... each holding a part, and about one copy in all (slabs share a plane)
+    assert all(0 < x["points"] < 65 ** 3 for x in first)
+    assert sum(x["points"] for x in first) < 1.1 * 65 ** 3
+    assert len(glob.glob(str(tmp_path / "perf" / "inshimtu_timers" / "steps" / "rank_*.jsonl"))) == ranks
+
+
+def test_wrf_replay(tmp_path):
+    w = tmp_path / "in"
+    shutil.copytree(os.path.join(DATA, "wrf", "pvti"), w)
+    n = len(glob.glob(str(w / "*.pvti")))
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"dataoutfile_QVAPOR_(\d+)\.pvti",
+                 "--replay")
+    assert p.returncode == 0, p.stdout + p.stderr
+    r = records(rec)
+    assert len(r) == n and [x["step"] for x in r] == sorted(x["step"] for x in r)
+    assert r[0]["cell_arrays"] == ["QVAPOR"]

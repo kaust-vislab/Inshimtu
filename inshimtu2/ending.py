@@ -1,0 +1,100 @@
+"""When to stop watching.
+
+Any one of these ends the watch; Inshimtu then processes what is still pending
+(waiting up to the drain timeout for files to complete) and finalizes Catalyst.
+
+* ``done``: a file appears, or is touched if it already existed at start;
+* ``pid``: a process (the simulation, on the same node) has exited;
+* ``slurm_job``: a Slurm job or step (``123``, ``123.4``) is no longer running;
+* ``idle``: no new matching file for this many seconds, once at least one arrived.
+"""
+import os
+import shutil
+import subprocess
+import time
+
+SLURM_ACTIVE = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "SUSPENDED",
+                "REQUEUED", "RESIZING", "SIGNALING", "STAGE_OUT"}
+
+
+class Ending:
+    def __init__(self, *, done=None, pid=None, slurm_job=None, idle=None,
+                 slurm_every=10.0, clock=time.time):
+        self.done = done
+        self.pid = pid
+        self.slurm_job = slurm_job
+        self.idle = idle
+        self.slurm_every = slurm_every
+        self.clock = clock
+        self._done_mtime = self._mtime(done) if done else None
+        self._last_slurm = -1e18
+        self._slurm_state = None
+        self.reason = None
+        if slurm_job and not shutil.which("squeue"):
+            raise RuntimeError("--slurm-job needs squeue on PATH")
+
+    @staticmethod
+    def _mtime(path):
+        try:
+            return os.stat(path).st_mtime_ns
+        except OSError:
+            return None
+
+    def configured(self):
+        return any(x is not None for x in (self.done, self.pid, self.slurm_job, self.idle))
+
+    def check(self, last_arrival=None):
+        """Return a reason string once the watch should end, else None."""
+        if self.reason:
+            return self.reason
+        if self.done is not None:
+            m = self._mtime(self.done)
+            if m is not None and m != self._done_mtime:
+                self.reason = f"done file {self.done}"
+        if not self.reason and self.pid is not None and not _alive(self.pid):
+            self.reason = f"process {self.pid} exited"
+        if not self.reason and self.slurm_job is not None:
+            now = self.clock()
+            if now - self._last_slurm >= self.slurm_every:
+                self._last_slurm = now
+                state = _slurm_state(self.slurm_job)
+                if state is not None and state not in SLURM_ACTIVE:
+                    self.reason = f"Slurm job {self.slurm_job} is {state or 'gone'}"
+        if (not self.reason and self.idle is not None and last_arrival is not None
+                and self.clock() - last_arrival >= self.idle):
+            self.reason = f"no new file for {self.idle:g} s"
+        return self.reason
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # a zombie child still answers kill(0); check its state where /proc exists
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(") ", 1)[1][:1] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+def _slurm_state(job):
+    """Job state from squeue: '' if squeue no longer lists it, None if squeue failed."""
+    try:
+        step = "." in str(job)
+        out = subprocess.run(["squeue", "-h", "-s" if step else "-j", str(job),
+                              "-o", "%i" if step else "%T"],
+                             capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        # squeue errors for jobs that have left the queue ("Invalid job id")
+        return "" if "Invalid job id" in out.stderr else None
+    lines = [s.strip() for s in out.stdout.splitlines() if s.strip()]
+    if "." in str(job):
+        # squeue -s prints step ids, not states: listed means running
+        return "RUNNING" if lines else ""
+    return lines[0] if lines else ""

@@ -1,0 +1,272 @@
+"""inshimtu2: in situ visualization from the files a simulation already writes.
+
+Watches a directory, waits until each matching file is complete, reads it, and
+hands it to ParaView Catalyst 2, which runs ordinary Catalyst scripts on it as if
+the simulation had been instrumented. Run it beside the simulation under pvpython
+(one rank) or pvbatch (MPI), with Catalyst's Python bindings on PYTHONPATH.
+"""
+import argparse
+import os
+import sys
+import time
+
+from . import __version__
+from .catalyst_driver import Driver, data_time
+from .ending import Ending
+from .perf import PerfLog
+from .reader import read
+from .watch import Watcher
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(prog="inshimtu2", description=__doc__.splitlines()[0])
+    p.add_argument("--version", action="version", version=f"inshimtu2 {__version__}")
+    g = p.add_argument_group("what to watch")
+    g.add_argument("--watch", required=True, help="directory the simulation writes into")
+    g.add_argument("--pattern", required=True,
+                   help="regular expression for file names (whole base name). The named group "
+                        "'step' (else group 1) is the simulation step; 'time', if present, the time")
+    g.add_argument("--recursive", action="store_true", help="also look in subdirectories")
+    g.add_argument("--existing", action="store_true",
+                   help="also process matching files already there at start")
+    g = p.add_argument_group("when a file is complete")
+    g.add_argument("--settle", type=float, default=0.0,
+                   help="seconds a file must be unchanged before it is read (default 0: "
+                        "one unchanged scan is enough)")
+    g.add_argument("--marker",
+                   help="instead, wait for this marker file; {path}, {dir}, {stem} and {step} "
+                        "are filled in, e.g. '{path}.done'")
+    g.add_argument("--poll", type=float, default=1.0, help="seconds between scans (default 1)")
+    g = p.add_argument_group("when to stop (any one)")
+    g.add_argument("--done", help="stop when this file appears or is touched")
+    g.add_argument("--pid", type=int, help="stop when this process exits (same node)")
+    g.add_argument("--slurm-job", help="stop when this Slurm job or step (123 or 123.4) ends")
+    g.add_argument("--idle", type=float, help="stop after this many seconds without a new file")
+    g.add_argument("--replay", action="store_true",
+                   help="process the files already there, in step order, then stop")
+    g.add_argument("--drain-timeout", type=float, default=60.0,
+                   help="after a stop, seconds to wait for files still being written (default 60)")
+    g = p.add_argument_group("what to process")
+    g.add_argument("--policy", default="all",
+                   help="'all' (default); 'latest': when several files are ready, only the newest; "
+                        "'every:N': every Nth ready file")
+    g.add_argument("--dt", type=float,
+                   help="time = step * dt, when neither the name nor the data carries a time")
+    g.add_argument("--delete", action="store_true",
+                   help="delete each file (and its pieces) once Catalyst is done with it")
+    g = p.add_argument_group("Catalyst")
+    g.add_argument("--script", action="append", required=True, help="Catalyst script (repeatable)")
+    g.add_argument("--script-arg", action="append", default=[],
+                   help="argument passed to every script (repeatable)")
+    g.add_argument("--channel", default="grid", help="channel name the scripts expect (default grid)")
+    g.add_argument("--implementation", default="paraview", help="Catalyst implementation")
+    g.add_argument("--catalyst-lib",
+                   help="directory with the implementation library (else CATALYST_IMPLEMENTATION_PATHS)")
+    g = p.add_argument_group("run")
+    g.add_argument("--mpi", choices=("auto", "on", "off"), default="auto",
+                   help="use mpi4py: 'auto' when the launcher says there are several ranks")
+    g.add_argument("--perf-dir", help="write timings under this directory (inshimtu_timers/)")
+    g.add_argument("--ready-file",
+                   help="create this file once watching starts; start the simulation after it "
+                        "appears (files already there are not processed without --existing)")
+    g.add_argument("--quiet", action="store_true", help="no line per processed file")
+    a = p.parse_args(argv)
+    if a.replay:
+        a.existing = True
+    a.every = 1
+    if a.policy.startswith("every:"):
+        try:
+            a.every = int(a.policy.split(":", 1)[1])
+        except ValueError:
+            p.error("--policy every:N needs an integer N")
+        if a.every < 1:
+            p.error("--policy every:N needs N >= 1")
+    elif a.policy not in ("all", "latest"):
+        p.error("--policy is all, latest or every:N")
+    if not (a.replay or a.done or a.pid or a.slurm_job or a.idle):
+        p.error("say when to stop: --done, --pid, --slurm-job, --idle or --replay")
+    return a
+
+
+def _launcher_ranks():
+    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS",
+                "SLURM_NTASKS"):
+        v = os.environ.get(var)
+        if v and v.isdigit():
+            return int(v)
+    return 1
+
+
+def _comm(mode):
+    if mode == "off" or (mode == "auto" and _launcher_ranks() <= 1):
+        return None
+    from mpi4py import MPI
+    return MPI.COMM_WORLD
+
+
+class Policy:
+    def __init__(self, name, every):
+        self.name, self.every, self.count = name, every, 0
+
+    def select(self, items):
+        """Return (to process, skipped)."""
+        if self.name == "latest" and len(items) > 1:
+            return items[-1:], items[:-1]
+        if self.every > 1:
+            keep, skip = [], []
+            for it in items:
+                (keep if self.count % self.every == 0 else skip).append(it)
+                self.count += 1
+            return keep, skip
+        return items, []
+
+
+def _delete(item):
+    dirs = set()
+    for f in item.pieces + [item.path]:
+        try:
+            os.remove(f)
+            dirs.add(os.path.dirname(f))
+        except FileNotFoundError:
+            pass
+    base = os.path.dirname(item.path)
+    for d in sorted(dirs - {base}, key=len, reverse=True):
+        try:
+            os.rmdir(d)                      # only if empty
+        except OSError:
+            pass
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    comm = _comm(a.mpi)
+    rank = comm.Get_rank() if comm else 0
+    size = comm.Get_size() if comm else 1
+
+    def say(msg):
+        if rank == 0 and not a.quiet:
+            print(f"inshimtu2: {msg}", flush=True)
+
+    def bcast(obj):
+        return comm.bcast(obj, root=0) if comm else obj
+
+    perf = PerfLog(a.perf_dir, rank)
+    watcher = ending = None
+    if rank == 0:
+        if not os.path.isdir(a.watch):
+            os.makedirs(a.watch, exist_ok=True)
+        watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
+                          existing=a.existing, recursive=a.recursive)
+        ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
+
+    driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
+                    search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
+    perf.metadata(options=vars(a), ranks=size, catalyst_implementation=driver.implementation_path)
+    policy = Policy(a.policy, a.every)
+    if rank == 0:
+        say(f"watching {a.watch} for {a.pattern} on {size} rank(s)")
+        if a.ready_file:
+            # files written before this point count as already there
+            with open(a.ready_file, "w") as f:
+                f.write(f"{os.getpid()}\n")
+    t_start = time.time()
+    processed = skipped = failed = 0
+    last_arrival = None
+    reason = None
+    drain_until = None
+
+    while True:
+        items, skip, finished = [], [], False
+        if rank == 0:
+            if reason is None:
+                reason = "replay finished" if a.replay else ending.check(last_arrival)
+                if reason:
+                    drain_until = time.time() + a.drain_timeout
+                    say(f"stopping: {reason}; finishing pending files")
+            ready = watcher.scan(force=a.replay)
+            if ready:
+                last_arrival = time.time()
+            items, skip = policy.select(ready)
+            if reason:
+                left = watcher.waiting()
+                if not left:
+                    finished = True
+                elif time.time() >= drain_until:
+                    for p in left:
+                        say(f"gave up waiting for {os.path.basename(p)}")
+                    skipped += len(left)
+                    finished = True
+            for it in skip:
+                say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
+            skipped += len(skip)
+        items, finished = bcast((items, finished))
+
+        for it in items:
+            t0 = time.time()
+            ok, data = True, None
+            try:
+                data = read(it.path, rank=rank, size=size)
+            except Exception as e:  # a bad file must not stop the run
+                ok = False
+                print(f"inshimtu2: rank {rank}: cannot read {it.path}: {e}", file=sys.stderr,
+                      flush=True)
+            composite = data is not None and data.IsA("vtkCompositeDataSet")
+            got = data is not None
+            if comm:
+                ok = comm.allreduce(ok, op=_mpi_op("LAND"))
+                composite = comm.allreduce(composite, op=_mpi_op("LOR"))
+                got = comm.allreduce(got, op=_mpi_op("LOR"))
+            if ok and not got:
+                # VTK readers report many bad files only on stderr, with an empty result
+                ok = False
+                if rank == 0:
+                    print(f"inshimtu2: no data read from {it.path}", file=sys.stderr, flush=True)
+            if not ok:
+                failed += 1
+                continue
+            t1 = time.time()
+            t = it.time
+            if t is None and a.dt is not None:
+                t = it.step * a.dt
+            if t is None and rank == 0 and data is not None:
+                t = data_time(data)
+            if t is None:
+                t = float(it.step)
+            t = bcast(t)                         # rank 0 may have read it from the data
+            wrap, execute = driver.execute(it.step, t, data, composite=composite)
+            t2 = time.time()
+            del data
+            t3 = t2
+            if a.delete:
+                if comm:
+                    comm.Barrier()
+                if rank == 0:
+                    _delete(it)
+                t3 = time.time()
+            processed += 1
+            perf.step(step=it.step, time=t, file=os.path.basename(it.path),
+                      wait_ready=it.ready_at - it.first_seen, read=t1 - t0,
+                      wrap=wrap, execute=execute, delete=t3 - t2, lag=t3 - it.first_seen)
+            say(f"step {it.step} <- {os.path.basename(it.path)} "
+                f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
+
+        if finished:
+            break
+        if not items:
+            time.sleep(a.poll)
+
+    driver.finalize()
+    wall = time.time() - t_start
+    perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
+                 ended_because=reason, ranks=size)
+    say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
+    return 0 if failed == 0 else 1
+
+
+def _mpi_op(name):
+    from mpi4py import MPI
+    return getattr(MPI, name)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

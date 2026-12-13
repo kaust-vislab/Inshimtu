@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inshimtu2"
+dynamic = ["version"]
+description = "In situ visualization from the files a simulation already writes (ParaView Catalyst 2)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+# ParaView (pvpython/pvbatch) and Catalyst 2's Python bindings come from your
+# ParaView and Catalyst installs, not from PyPI.
+
+[project.optional-dependencies]
+test = ["pytest"]
+mpi = ["mpi4py"]
+
+[tool.setuptools]
+packages = ["inshimtu2"]
+
+[tool.setuptools.dynamic]
+version = {attr = "inshimtu2.__version__"}

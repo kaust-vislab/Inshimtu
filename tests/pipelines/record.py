@@ -1,0 +1,40 @@
+"""Test Catalyst script: append one JSON line per step describing what arrived.
+
+Written to $INSHIMTU_TEST_RECORD (default record.jsonl) by rank 0, and to
+<that>.rankN by rank N > 0: what each rank holds. Arguments: channel=<name>
+(default grid).
+"""
+import json
+import os
+
+from paraview import catalyst  # noqa: F401  (marks this as a Catalyst script)
+from paraview.catalyst import get_args
+from paraview.simple import TrivialProducer
+
+channel = "grid"
+for a in get_args():
+    if a.startswith("channel="):
+        channel = a.split("=", 1)[1]
+
+producer = TrivialProducer(registrationName=channel)
+
+
+def catalyst_execute(info):
+    from vtkmodules.vtkParallelCore import vtkMultiProcessController
+    producer.UpdatePipeline(info.time)
+    di = producer.GetDataInformation()
+    pdi = di.GetPointDataInformation()
+    arrays = sorted(pdi.GetArrayInformation(i).GetName() for i in range(pdi.GetNumberOfArrays()))
+    cdi = di.GetCellDataInformation()
+    cell_arrays = sorted(cdi.GetArrayInformation(i).GetName() for i in range(cdi.GetNumberOfArrays()))
+    c = vtkMultiProcessController.GetGlobalController()
+    rank = c.GetLocalProcessId() if c is not None else 0
+    rec = {"step": info.timestep, "time": info.time, "class": di.GetDataClassName(),
+           "bounds": list(di.GetBounds()), "points": di.GetNumberOfPoints(),
+           "partitions": di.GetNumberOfDataSets(), "arrays": arrays, "cell_arrays": cell_arrays,
+           "ranks": c.GetNumberOfProcesses() if c is not None else 1}
+    path = os.environ.get("INSHIMTU_TEST_RECORD", "record.jsonl")
+    if rank:
+        path += f".rank{rank}"
+    with open(path, "a") as f:
+        f.write(json.dumps(rec) + "\n")

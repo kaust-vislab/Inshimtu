@@ -1,0 +1,20 @@
+name: tests
+on:
+  push:
+    branches: [master]
+  pull_request:
+jobs:
+  # The tests that need ParaView and Catalyst skip themselves here; they run
+  # where ParaView is installed (and in the Visualization Vignettes CI).
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install numpy pytest
+      - run: python -m pytest -q -rs tests

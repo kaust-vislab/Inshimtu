@@ -1,197 +1,151 @@
-# Inshimtu Basic
+# Inshimtu
 
-An In-Situ-Coprocessing-Shim between simulation output files (netCDF, vti, pvti, etc) and visualization pipelines (Catalyst). This is the basic version of inshimtu that works based on files, so is great for testing in situ visualization with a simulation code requiring minimal/no changes to the simulation. This then allows simulation users to see what in situ can do so that they can decide if a full in situ integration should be done in their code or not.
+**In situ visualization from the files your simulation already writes.**
 
-Note: Inshimtu is an experimental tool developed to prototype specific use cases in a general way.  Expect that additional customization will be required to work with new (or even slightly modified) use cases.  Even with similar usecases (e.g., WRF + netCDF files), there can be hard-coded constraints (like data type and dimensionality) that might require code modification.
+Inshimtu (an In-Situ-Coprocessing-Shim) runs beside an unmodified simulation. It
+watches the output directory, waits until each new file is completely written,
+reads it, and hands it to [ParaView Catalyst](https://catalyst-in-situ.readthedocs.io/),
+which runs ordinary Catalyst scripts on it, exactly as if the simulation had been
+instrumented. You get images and extracts while the run is still going, without
+changing a line of the simulation, and can then decide whether a full in situ
+integration is worth it.
 
-Pull requests that improve the generalizability of Inshimtu, or add new functionality while preserving generality, are welcome.
+This is **inshimtu2**, a rewrite in Python. Inshimtu 1, the C++ version described in
+earlier papers, is on the [`legacy`](../../tree/legacy) branch (tag `v1-legacy`).
 
+## What you need
 
-## Building
-
-The commands below use two placeholders: set `PARAVIEW_INSTALL` to your ParaView install prefix and `BOOST_ROOT` to your Boost install. JSON configs use `/path/to/...` for the same paths; edit them before running.
-
-
-### Install boost 1.84.0
-
-```
-wget https://archives.boost.io/release/1.85.0/source/boost_1_85_0.tar.gz
-tar -xvf boost_1_85_0.tar.gz
-cd boost_1_85_0/
-./bootstrap.sh --with-python=python3
-./b2 -j <num_procs>
-```
-
-### Paraview (Version master)
-
-note: I had to do a `sudo apt install libgl1-mesa-dev` on a clean Ubuntu 20 for this to work
+* **ParaView 6** built with Python, MPI and Catalyst (its install has
+  `lib/catalyst/libcatalyst-paraview.so`).
+* **Catalyst 2 with its Python bindings**: build [Catalyst](https://gitlab.kitware.com/paraview/catalyst)
+  with `-DCATALYST_WRAP_PYTHON=ON` (and `-DCATALYST_USE_MPI=ON` for parallel runs)
+  against the same Python as ParaView, and put its `site-packages` on `PYTHONPATH`.
+* Nothing to compile for Inshimtu itself.
 
 ```
-mkdir paraview
-cd paraview
-git clone --recursive https://gitlab.kitware.com/paraview/paraview-superbuild.git
-cd paraview-superbuild
-git fetch origin 
-git checkout master
-git submodule update
-cd ..
-mkdir build
-cd build
-cmake ../paraview-superbuild -DENABLE_hdf5=ON -DENABLE_catalyst=ON -DENABLE_mpi=ON -DENABLE_python3=ON -DENABLE_netcdf=ON -DUSE_SYSTEM_python3=ON -DUSE_SYSTEM_mpi=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
-make -j <num_procs>
+cmake -S catalyst -B catalyst-build -DCATALYST_WRAP_PYTHON=ON -DCATALYST_USE_MPI=ON \
+      -DPython3_EXECUTABLE=$(which python3.10) -DCMAKE_INSTALL_PREFIX=$HOME/catalyst-py
+cmake --build catalyst-build --target install
+export PYTHONPATH=$HOME/catalyst-py/lib/python3.10/site-packages:$PYTHONPATH
+export LD_LIBRARY_PATH=$HOME/catalyst-py/lib:$LD_LIBRARY_PATH
 ```
 
-### VTK (9.2.6)
+(Use the Python version your ParaView was built with in place of 3.10.)
 
-We will use the VTK built by ParaView. In ParaView versions prior to 5.13 building a seperate VTK was necessary, so that is no longer the case. 
+## Quick start
 
-
-### Install inshimtu
-
-```
-git clone https://github.com/kaust-vislab/Inshimtu-basic/
-cd Inshimtu-basic
-mkdir build && cd build
-export ParaView_DIR=<path/to/paraview-build/install>
-cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-      -Dcatalyst_DIR=<path/to/catalyst-2.0> \
-      -DVTK_DIR=<path/to/cmake/paraview-5.13/vtk>  \
-      -DBOOST_ROOT=<path/to/boost_1_85_0> \
-      -DBoost_NO_BOOST_CMAKE=TRUE \
-      -DBoost_NO_SYSTEM_PATHS=TRUE \
-      make -j <num_procs> ../
+A simulation writes `out/grayScott-<step>.pvti` every few steps. Start Inshimtu
+first, then the simulation; touch `done.flag` when the simulation ends:
 
 ```
-
-
-## Running
-
-Prepare the input data directory and completion notification file in the build directory:
-
-```
-mkdir testing
-touch testing.done
+pvpython run_inshimtu2.py --watch out --pattern 'grayScott-(\d+)\.pvti' \
+    --script catalyst-extract-jpg.py --catalyst-lib $PARAVIEW_INSTALL/lib/catalyst \
+    --done done.flag &
+mpirun -np 4 ./gray-scott settings.json
+touch done.flag
+wait
 ```
 
-Run the application with the appropriate Catalyst viewer and enable Catalyst connection in ParaView:
+Each step's images appear while the simulation runs. The Catalyst script is the
+same one you would give an instrumented simulation; its data arrives on the channel
+`grid` (change it with `--channel`).
 
-* Select ``Catalyst / Connect...`` from menu.
-* Click ``OK`` in Catalyst Server Port dialog to accept connections from Inshimtu.
-* Click ``OK`` in Ready for Catalyst Connections dialog.
-* Select ``Catalyst / Pause Simulation`` from menu.
-* Wait for connection to establish, and follow the post-connection steps below.
+To process files that are already there, in step order, use `--replay` instead of a
+stop condition.
 
-Note: Failure to pause the simulation will prevent the first file from displaying.
+## How it decides a file is complete
 
- 
-The environment that runs Inshimtu requires the same ParaView environment it was built with, plus the ParaView Python libraries.
+A matching file is read only when all of these hold:
 
-### Filtered Inshimtu
-* Processes only newly created files matching regex ``'\w*(.pvti)'`` in ``build/testing``;
-* Stops when ``build/testing.done`` file is touched;
-* Uses the Catalyst script in ``pngQVAPOR.py`` to transfer data to ParaView.
-* Make sure to use the correct path for your local Catalyst library
+* for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists;
+* VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
+* the file and its pieces were unchanged over one scan, and for `--settle S`
+  seconds by Inshimtu's own clock (file system clock skew does not matter);
+* or, with `--marker '{path}.done'`, instead of the last check, the marker file
+  the simulation writes exists.
 
-```
-./inshimtu -w testing -d testing.done -s ../testing/pipelines/png_writer_QVAPOR.py -f '\w*(.pvti)' -variables QVAPOR -verbosity trace --catalyst_lib ${PARAVIEW_INSTALL}/lib/catalyst
-```
-or
-```
-./inshimtu -c ../testing/configs/png_watchDir_QVAPOR.json --verbosity trace
-```
+A file the simulation rewrites under the same name (one output file overwritten
+every step) is processed again each time it changes.
 
-To demonstrate, copy the data files into the input directory (to simulate their creation via simulation):
+## Options
 
-```
-cp -rv ../testing/data/wrf/pvti/* testing/
-touch build/testing.done
-```
+| Option | Meaning |
+| :--- | :--- |
+| `--watch DIR` | directory the simulation writes into (`--recursive` for subdirectories) |
+| `--pattern RE` | regular expression for the whole file name. Named group `step`, else group 1, is the step; named group `time`, if present, the time. With no step in the name, files are numbered in order of arrival from 0 |
+| `--existing` | also process matching files already there at start |
+| `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
+| `--done F` | stop when file `F` appears or is touched |
+| `--pid P` | stop when process `P` exits (same node) |
+| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
+| `--idle S` | stop after `S` seconds without a new file |
+| `--replay` | process the files already there, then stop |
+| `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written |
+| `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
+| `--dt DT` | time = step × DT, when the name carries no time |
+| `--delete` | delete each file and its pieces once Catalyst is done with it |
+| `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
+| `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
+| `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher reports several ranks |
+| `--perf-dir D` | write timings (below) |
 
-Note: Alternatively, specify the files to process via the ``--initial`` files option, shown below in the json script.
+The time given to Catalyst comes, in order, from the `time` group, `--dt`, a
+`TimeValue` field in the data, or the step.
 
+## Reading formats
 
-### Pre-existing files processed with Inshimtu
-* Processes all existing files specified in the script;
-* Stops when all prexisting files are processed
-* Uses the Catalyst script `png_writer_QVAPOR.py` to transfer data to ParaView.
-* Make sure to use the correct path for your local Catalyst library
+VTK XML files (`.vti`, `.vtr`, `.vts`, `.vtu`, `.vtp`, `.vtm` and their parallel
+headers) are read with VTK's readers. Anything else goes through the reader ParaView
+chooses for that file name, so formats ParaView opens (legacy VTK, NetCDF, HDF5,
+Exodus, ...) can be watched too.
 
-```
-./inshimtu -c ../testing/configs/png_enumerated_QVAPOR.json --verbosity trace
-```
+The data is described to Catalyst as Conduit Mesh Blueprint without copying the
+field arrays: image data, rectilinear, structured and unstructured grids and poly
+data (including mixed linear cell shapes and multi-component arrays). Multiblock
+and partitioned data are passed as one mesh per block (Catalyst's `multimesh`
+channel type).
 
-#### Processing a variable and then writing the data set to disk with Inshimtu
-* Extracts QVAPOR and writes it to disk
+## Parallel
 
-```
-./inshimtu -c ../testing/configs/gridwriter_enumerated.json --verbosity trace
-```
-
-
-### Processing multiple variables with Inshimtu
-* Processes only newly created files matching regex '\w*(.vtr)' in build/testing;
-* Stops when build/testing.done file is touched;
-* Uses the Catalyst scripts ``gridwriter.py`` and ``png_writer_clip_wv.py`` to transfer data to ParaView.
-* Make sure to use the correct path for your local Catalyst library
-
-#### View the selected variable in ParaView and write png
-
-```
-./inshimtu -c ../testing/configs/png_watchDir_gray-scott.json --verbosity trace
-```
-
-
-#### Output the selected variables to disk:
-Two different examples of how to do this.
-
-
-#### Output variables as a single file
-* Writes the variables ``u,v`` to a single file.
-* This is specified by having the variables comma seperated, below you will see what happens when they are space seperated.
-* Make sure to use the correct path for your local Catalyst library
+Run under `pvbatch --sym` with MPI:
 
 ```
-./inshimtu -c ../testing/configs/gridwriter_enumerated-gray-scott.json --verbosity trace
+mpirun -np 4 pvbatch --sym run_inshimtu2.py --watch out --pattern ... --script ...
 ```
 
-Alernatively, you can run without the config script and specify everything on the command line:
+Rank 0 watches the directory; every rank then reads its own part of each file
+(its share of a parallel VTK file, or the part a parallel-aware ParaView reader
+gives it), so each file is read once in total and the Catalyst script sees the
+data spread over the ranks, as from a parallel simulation. A reader that cannot
+split its data is read by rank 0 alone.
 
-* Copy the Gray-Scott files to the ``testing`` dir once Inshimtu is running.
-```
-./inshimtu --variables u,v -s ../testing/pipelines/gridwriter.py -w testing -d testing.done -f ".*_step-\\d+\\.pvti" --verbosity trace --catalyst_lib ${PARAVIEW_INSTALL}/lib/catalyst
-```
+## Timings
 
+With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 
-#### Output variables as seperate files
-* Writes the variables ``u v`` to individual files.
-* This is specified by the variables being space seperated.
-* Copy the Gray-Scott files to the ``testing`` dir once Inshimtu is running.
-* Make sure to use the correct path for your local Catalyst library
+* `metadata.json`: version, command line, options, the Catalyst library;
+* `summary.json`: files processed, skipped and failed, wall time, why it stopped;
+* `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds:
+  `wait_ready` (first seen until complete), `read`, `wrap` (describing the data),
+  `execute` (Catalyst), `delete`, and `lag` (first seen until done).
 
-```
-./inshimtu -c ../testing/configs/gridwriter_watchDir-gray-scott.json --verbosity trace
-```
-
-Alernatively, you can run without the config script and specify everything on the command line:
+## Tests
 
 ```
-./inshimtu --variables u v  -s ../testing/pipelines/gridwriter.py -w testing -d testing.done -f ".*_step-\\d+\\.pvti" --verbosity trace --catalyst_lib ${PARAVIEW_INSTALL}/lib/catalyst
+cp tests/env.sh.example tests/env.sh   # edit the paths
+source tests/env.sh
+pvpython -m pytest tests
 ```
 
+The end-to-end tests run Catalyst on the bundled Gray-Scott and WRF files
+(`tests/data`), live and replayed, on one and several MPI ranks.
 
-### Running with a live simulation
-You can download and build the Gray-Scott miniapp that we have packaged in a seperate repo if you want to have a live data source to use with Inshimtu. 
+## Limitations
 
-* Download KAUST Visualization Vignettes: 
-  * https://gitlab.kitware.com/jameskress/KAUST_Visualization_Vignettes.git
-* Build following the repo instructions: 
-  * https://gitlab.kitware.com/jameskress/KAUST_Visualization_Vignettes/-/blob/master/Miniapps/gray-scott/README.md?ref_type=heads
-* Setup the Inshimtu script
-  * Modify ``gridwriter-watchDir-gray-scott.json
-  * Change the ``directory_path`` to where you will run Gray-Scott
-  * Make sure to use the correct path for your local Catalyst library
-* Run Inshimtu
-* Connect in ParaView if you want to watch live
-* Run Gray-Scott with the pvti writer following these instructions
-  * https://gitlab.kitware.com/jameskress/KAUST_Visualization_Vignettes/-/blob/master/Miniapps/gray-scott/README.md?ref_type=heads#how-to-run-with-pvti-writer  
-  * If the simulation runs too fast modify the settings file to make the grid larger and/or run for more steps
+* Files are found by scanning the directory, so very large directories make each scan slower.
+* Multiblock data on several ranks: a rank with no blocks passes none.
+* Cell shapes beyond the linear ones (quadratic, polyhedra) are refused with a message.
+
+## License
+
+See [LICENSE.txt](LICENSE.txt).
