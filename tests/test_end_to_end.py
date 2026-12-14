@@ -109,6 +109,18 @@ def signal_group(proc, sig):
         pass
 
 
+def assert_stopped_by(proc, out, sig):
+    """Inshimtu stopped cleanly on signal ``sig``. Behind Kitware's launcher
+    (pvpython-real beside pvpython), which is signalled too and dies of it once
+    its child has finished, the exit code is the signal's, not Inshimtu's."""
+    assert f"stopping: signal {sig}" in out, out
+    signum = getattr(signal, sig)
+    ok = {0}
+    if os.path.exists(pvbin("pvpython") + "-real"):
+        ok |= {-signum, 128 + signum}
+    assert proc.returncode in ok, out
+
+
 def finish(proc, timeout=180):
     """Wait for a background run; one still running after ``timeout`` (even
     with its summary written) fails the test, after its group is ended."""
@@ -489,13 +501,7 @@ def test_signal_stops_cleanly(tmp_path, sig, behind_launcher):
     signum = getattr(signal, sig)
     signal_group(proc, signum)
     out, _ = finish(proc, timeout=60)
-    assert f"stopping: signal {sig}" in out, out
-    ok = {0}
-    if os.path.exists(pvbin("pvpython") + "-real"):
-        # Kitware's launcher is signalled too, and once its child has finished it
-        # dies of the signal: its exit code is then the signal's, not Inshimtu's
-        ok |= {-signum, 128 + signum}
-    assert proc.returncode in ok, out
+    assert_stopped_by(proc, out, sig)
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 1 and sig in s["ended_because"]
 
@@ -586,3 +592,75 @@ def test_policy_latest_delete_keeps_a_shared_block(tmp_path):
                  "--replay", "--policy", "latest", "--delete")
     assert p.returncode == 0, p.stdout + p.stderr
     assert [r["step"] for r in records(rec)] == [2]
+
+
+def free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("localhost", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(cond, timeout=60):
+    deadline = time.time() + timeout
+    while not cond():
+        if time.time() > deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def test_catalyst_live_connect_extract_pause_resume(tmp_path):
+    """The ParaView GUI's Catalyst Live, played by a script: it sees the data,
+    and pausing it holds Inshimtu at the step in hand until it resumes."""
+    port = free_port()
+    client = subprocess.Popen([pvbin("pvpython"), os.path.join(ROOT, "tests", "live_client.py"),
+                               str(port), str(tmp_path)], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True)
+    proc = None
+    try:
+        assert wait_for(lambda: (tmp_path / "client_ready").exists()), "Live client did not start"
+        w = tmp_path / "in"
+        w.mkdir()
+        proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--idle", "600",
+                        "--script-arg", f"live=localhost:{port}", background=True)
+        wait_until_watching(tmp_path, proc)
+        copy_step(w, 10)
+        assert wait_for(lambda: len(records(rec)) == 1)
+        (tmp_path / "extract").write_text("")
+        copy_step(w, 20)
+        assert wait_for(lambda: len(records(rec)) == 2)
+
+        def extracted():
+            try:
+                return json.loads((tmp_path / "extract.json").read_text())["points"]
+            except (OSError, ValueError):
+                return None
+        # the client sees the whole grid (it updates its extract as steps arrive)
+        assert wait_for(lambda: extracted() == 65 ** 3), extracted()
+
+        (tmp_path / "pause").write_text("")
+        assert wait_for(lambda: (tmp_path / "paused").exists())
+        copy_step(w, 30)
+        copy_step(w, 40)
+        time.sleep(4)
+        held = len(records(rec))
+        assert held <= 3                                # the step in hand may finish its script
+        time.sleep(2)
+        assert len(records(rec)) == held                # and nothing more while paused
+        (tmp_path / "resume").write_text("")
+        assert wait_for(lambda: len(records(rec)) == 4)
+        assert [x["step"] for x in records(rec)] == [10, 20, 30, 40]
+
+        signal_group(proc, signal.SIGTERM)
+        out, _ = finish(proc, timeout=60)
+        assert_stopped_by(proc, out, "SIGTERM")
+    finally:
+        if proc is not None and proc.poll() is None:   # a failed assertion: do not leave it running
+            signal_group(proc, signal.SIGKILL)
+            proc.communicate()
+        (tmp_path / "client_stop").write_text("")
+        try:
+            client.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            client.kill()

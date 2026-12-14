@@ -2,18 +2,20 @@
 
 Written to $INSHIMTU_TEST_RECORD (default record.jsonl) by rank 0, and to
 <that>.rankN by rank N > 0: what each rank holds. Arguments: channel=<name>
-(default grid); sleep=<s> makes each step take that long; fail=<rank> (or
-fail=all) makes the step raise on that rank.
+(default grid); sleep=<s> makes each step take that long; live=<host:port>
+connects to a Catalyst Live client there; fail=<rank> (or fail=all) makes the
+step raise on that rank.
 """
 import json
 import os
 
-from paraview import catalyst  # noqa: F401  (marks this as a Catalyst script)
+from paraview import catalyst
 from paraview.catalyst import get_args
 from paraview.simple import TrivialProducer
 
 channel = "grid"
 pause = 0.0
+live_url = None
 fail = None
 for a in get_args():
     if a.startswith("channel="):
@@ -22,6 +24,14 @@ for a in get_args():
         pause = float(a.split("=", 1)[1])
     elif a.startswith("fail="):
         fail = a.split("=", 1)[1]
+    elif a.startswith("live="):
+        live_url = a.split("=", 1)[1]
+
+if live_url:
+    options = catalyst.Options()
+    options.EnableCatalystLive = 1
+    options.CatalystLiveURL = live_url
+    options.CatalystLiveTrigger = "TimeStep"
 
 producer = TrivialProducer(registrationName=channel)
 

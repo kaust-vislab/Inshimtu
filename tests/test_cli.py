@@ -478,6 +478,25 @@ def test_delete_keeps_pieces_another_header_needs(tmp_path):
     assert shared.exists() and not own.exists() and not (tmp_path / "a.vtm").exists()
 
 
+def test_ascent_backend_needs_actions_and_no_scripts(tmp_path):
+    actions = tmp_path / "a.yaml"
+    actions.write_text("-\n  action: save_info\n")
+    base = ["--watch", "w", "--pattern", "x", "--replay"]
+    a = parse_args(base + ["--backend", "ascent", "--actions", str(actions)])
+    assert (a.backend, a.actions, a.script) == ("ascent", str(actions), [])
+    for bad in (["--backend", "ascent"],
+                ["--backend", "ascent", "--actions", str(tmp_path / "missing.yaml")],
+                ["--backend", "ascent", "--actions", str(actions), "--script", __file__],
+                ["--backend", "ascent", "--actions", str(actions), "--script-arg", "x=1"],
+                ["--backend", "ascent", "--actions", str(actions), "--channel", "mesh"],
+                ["--backend", "ascent", "--actions", str(actions), "--implementation", "other"],
+                ["--backend", "ascent", "--actions", str(actions), "--catalyst-lib", "/x"],
+                ["--actions", str(actions), "--script", __file__],
+                []):
+        with pytest.raises(SystemExit):
+            parse_args(base + bad)
+
+
 @pytest.mark.parametrize("opt", ["--settle", "--idle", "--drain-timeout", "--poll"])
 @pytest.mark.parametrize("value", ["nan", "inf"])
 def test_timers_must_be_finite(opt, value):
