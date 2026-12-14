@@ -123,8 +123,9 @@ def parse_args(argv=None):
         v = getattr(a, name)
         if v is not None and v < 0:
             p.error(f"--{name.replace('_', '-')} must be >= 0")
-    if a.poll <= 0:
-        p.error("--poll must be > 0")
+    if not 0 < a.poll <= 86400:
+        # (a wait is in milliseconds as a C int: a larger one overflows)
+        p.error("--poll must be > 0 and at most 86400 seconds")
     if a.marker:
         try:
             a.marker.format(path="p", dir="d", stem="s", step=0)
@@ -345,7 +346,10 @@ def _run(a, comm):
                 policy_skipped = plan.skip
                 items, finished = plan.items, plan.finished
             items, finished, late = bcast((items, finished, rank == 0 and sched.late))
-            needed = deletion.Needed(items + sched.held) if a.delete and rank == 0 else None
+            # (the skipped steps too: one may be a picked header's piece, and
+            # goes only in the skip cleanup, once the steps picked over it ran)
+            needed = (deletion.Needed(items + sched.held + list(policy_skipped))
+                      if a.delete and rank == 0 else None)
 
             halted = False
             for i, it in enumerate(items):

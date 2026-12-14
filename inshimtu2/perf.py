@@ -67,23 +67,32 @@ class PerfLog:
         if refused:
             self._close_tree()
             raise RuntimeError(refused)
-        if self.dir:
-            if rank == 0:
-                # nothing of an earlier run may stand beside this run's logs,
-                # even if this one fails before writing its own: its summary
-                # and metadata
-                for name in ("summary.json", "metadata.json"):
-                    try:
-                        os.remove(name, dir_fd=self._dir_fd)
-                    except FileNotFoundError:
-                        pass
-                # and every rank's log: one this run's rank never reopens (it
-                # stopped first) must not pass for this run's
-                _remove_rank_logs(self._steps_fd, 0)
-        if comm is not None and self.dir:
-            comm.Barrier()                   # rank 0 has cleared, before any rank opens
-        if self.dir:
-            self._steps = _new_file(self._steps_fd, f"rank_{rank:05d}.jsonl")
+        try:
+            if self.dir:
+                if rank == 0:
+                    # nothing of an earlier run may stand beside this run's
+                    # logs, even if this one fails before writing its own: its
+                    # summary and metadata
+                    for name in ("summary.json", "metadata.json"):
+                        try:
+                            os.remove(name, dir_fd=self._dir_fd)
+                        except FileNotFoundError:
+                            pass
+                    # and every rank's log: one this run's rank never reopens
+                    # (it stopped first) must not pass for this run's
+                    _remove_rank_logs(self._steps_fd, 0)
+            if comm is not None and self.dir:
+                comm.Barrier()               # rank 0 has cleared, before any rank opens
+            if self.dir:
+                self._steps = _new_file(self._steps_fd, f"rank_{rank:05d}.jsonl")
+        except BaseException:
+            # (no PerfLog for the caller to summarize and close: let go of
+            # the lock and the directories here)
+            if self._lock is not None:
+                self._lock.close()
+                self._lock = None
+            self._close_tree()
+            raise
 
     def _open_tree(self):
         """Open ``inshimtu_timers`` and ``steps`` (made if new); why not, if
@@ -153,7 +162,10 @@ class PerfLog:
             "launch": self.launch,
         }
         record.update(fields)
-        _write_json(self._dir_fd, "metadata.json", record)
+        # owner only: the command line and options may carry what a script
+        # was given (a path, a key) that others sharing the directory should
+        # not read
+        _write_json(self._dir_fd, "metadata.json", record, mode=0o600)
         if fields.get("ranks") is not None:
             _remove_rank_logs(self._steps_fd, fields["ranks"])
 
@@ -203,7 +215,7 @@ class PerfLog:
             raise error
 
 
-def _new_file(dir_fd, name):
+def _new_file(dir_fd, name, mode=0o666):
     """``name`` in the directory open as ``dir_fd``, as a new empty file of
     this run's: whatever stood there (a file, a link) is removed first, and
     one put there in between is an error, never written through."""
@@ -211,12 +223,12 @@ def _new_file(dir_fd, name):
         os.remove(name, dir_fd=dir_fd)
     except FileNotFoundError:
         pass
-    return os.fdopen(os.open(name, _FILE | os.O_EXCL, 0o666, dir_fd=dir_fd), "w")
+    return os.fdopen(os.open(name, _FILE | os.O_EXCL, mode, dir_fd=dir_fd), "w")
 
 
-def _write_json(dir_fd, name, obj):
+def _write_json(dir_fd, name, obj, mode=0o666):
     tmp = name + ".tmp"
-    with _new_file(dir_fd, tmp) as f:
+    with _new_file(dir_fd, tmp, mode) as f:
         json.dump(obj, f, indent=1, sort_keys=True)
         f.write("\n")
     os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)

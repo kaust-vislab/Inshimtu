@@ -197,6 +197,23 @@ def test_data_time_skips_a_field_that_is_not_scalar():
     assert data_time(img) == 3.5
 
 
+def test_data_time_skips_a_scalar_field_of_several_values():
+    """[99, 100] says no one time: the one-value TIME is the step's."""
+    from vtkmodules.vtkCommonCore import vtkDoubleArray
+    from inshimtu2.catalyst_driver import data_time
+    img = wavelet()
+    two = vtkDoubleArray()
+    two.SetName("TimeValue")
+    two.InsertNextValue(99)
+    two.InsertNextValue(100)
+    t = vtkDoubleArray()
+    t.SetName("TIME")
+    t.InsertNextValue(3.5)
+    img.GetFieldData().AddArray(two)
+    img.GetFieldData().AddArray(t)
+    assert data_time(img) == 3.5
+
+
 def test_data_time_none_and_empty():
     from vtkmodules.vtkCommonCore import vtkDoubleArray
     from inshimtu2.catalyst_driver import data_time

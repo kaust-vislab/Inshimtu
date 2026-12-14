@@ -205,15 +205,19 @@ class Schedule:
                            "not processed", it.found)
             self.held = [it for it in self.held if it.path not in self.rejected]
         ready = [it for it in ready if it.path not in self.rejected]
-        if any(not getattr(it, "at_start", False) for it in ready):
-            # (a file there when the watch started, --existing, did not arrive)
+        found = last_discovery()
+        if found is None and any(not getattr(it, "at_start", False) for it in ready):
+            # (no discovery time from the watcher: the hand-off is the
+            # arrival; a file there when the watch started, --existing, did
+            # not arrive)
             self.last_arrival = now()
         for it in ready:
             self.deferred.pop(it.path, None)
-        if last_discovery() is not None:
-            # idle counts from the last file found, ready or not: a file that
-            # never completes must not keep the run waiting forever
-            self.last_arrival = max(self.last_arrival or 0.0, last_discovery())
+        if found is not None:
+            # idle counts from the last file found, ready or not (not from
+            # its hand-off, which settling delays): a file that never
+            # completes must not keep the run waiting forever
+            self.last_arrival = max(self.last_arrival or 0.0, found)
         if not p.finished and self.reason is None:
             # after the scan, so a file found in it counts for --idle
             self.reason = "replay finished" if self.replay else ending(self.last_arrival)
@@ -228,7 +232,10 @@ class Schedule:
         # picks among the files still there as handed out: "latest" must not
         # skip step 1 for a step 2 that is gone already
         fresh = [it for it in ready if it.path not in self.chosen]
-        if self.policy.picks:
+        if self.policy.picks and not (self.replay and not p.finished):
+            # (replay: _release has just checked every file, and one rewritten
+            # holds the later steps; a second check here would defer it and
+            # let a later step take its pick)
             fresh = self._still_there(fresh, generation)
             ready = [it for it in ready if it.path in self.chosen] + fresh
             ready.sort(key=lambda it: (it.step, it.path))

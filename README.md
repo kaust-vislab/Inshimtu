@@ -76,7 +76,9 @@ A matching file is read only when all of these hold:
 
 * for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists,
   and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names (and the
-  pieces of a header it names in turn, such as a `.pvti` block);
+  pieces of a header it names in turn, such as a `.pvti` block: ParaView
+  6.2.1's VTK cannot read a `.pvti` inside a `.vtm`, so such a step fails to
+  read, and `--delete` keeps its files);
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
 * a legacy VTK file (`.vtk`) holds every section its data set type needs, each
   with all its values (ASCII or binary, file versions 4 and 5). A file cut
@@ -163,7 +165,11 @@ the CF conventions may fail (raw WRF output does: its `Time` dimension has no
 coordinate variable). Anything else goes through the reader ParaView chooses for that
 file name, so formats ParaView opens (legacy VTK, HDF5, Exodus, ...) can be
 watched too. A file that holds several times (a `.pvd`, an Exodus file) is
-read at its first time, and that time is given to Catalyst.
+read at its first time, and that time is given to Catalyst. A `.pvd` matched
+as an input is judged by itself only: whether it is ready, and whether it was
+rewritten, does not look at the data sets it names, so write those before the
+`.pvd` (or use a `--marker`), and a data set replaced under an unchanged `.pvd`
+is not a new step.
 
 The data is described to Catalyst as Conduit Mesh Blueprint without copying
 single-component field arrays (multi-component arrays, bit arrays and point
@@ -220,7 +226,8 @@ deleted or counted before its scripts ran.
 
 With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 
-* `metadata.json`: version, command line, options, the Catalyst library;
+* `metadata.json`: version, command line, options, the Catalyst library
+  (readable by its owner only: the command line may carry script arguments);
 * `summary.json`: files processed, skipped and failed, wall time, why it stopped,
   and `complete`: false after a fatal error, a failed Catalyst finalize, or a
   step log that could not be written (`step_log_error`: rank, and why), when
@@ -295,7 +302,9 @@ workflow has been checked.
   A simulation that writes every step into one directory it made only once
   must keep something else in it, or make it again before each step.
 * A file is claimed by renaming it to `NAME.inshimtu-deleting-PID` (a piece:
-  `NAME.inshimtu-deleting-piece-PID`), checked, then removed or put back. The header goes first and its pieces only after
+  `NAME.inshimtu-deleting-piece-PID`), checked, then removed or put back. A
+  name too long for that (about 225 bytes or more, where names may have 255)
+  cannot be claimed: the file is kept, and the cleanup says so. The header goes first and its pieces only after
   it, so a header replaced meanwhile keeps the pieces it names (one published
   again under the name stops the cleanup of the pieces; only one that appears
   in the instant between that check and a piece's removal is not seen), and an

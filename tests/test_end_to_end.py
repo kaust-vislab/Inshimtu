@@ -560,17 +560,14 @@ def test_signal_cuts_a_done_file_drain_short(tmp_path):
 def test_signal_between_steps_stops_a_batch(tmp_path):
     """A replay hands out every step at once; a SIGTERM during the first must
     not run the other nine."""
+    # the signal comes during step 20 (the second), from the script itself
     proc, rec = run(tmp_path, "--watch", GS, "--pattern", PATTERN, "--replay",
-                    "--script-arg", "sleep=1", "--perf-dir", str(tmp_path / "perf"), background=True)
-    deadline = time.time() + 120
-    while not records(rec):
-        assert time.time() < deadline and proc.poll() is None, "the first step never ran"
-        time.sleep(0.1)
-    signal_group(proc, signal.SIGTERM)
-    out, _ = finish(proc, timeout=60)
+                    "--script-arg", "kill=20", "--perf-dir", str(tmp_path / "perf"), background=True)
+    out, _ = finish(proc, timeout=120)
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     # the step running when the signal came is finished; the rest are not run
-    assert 1 <= s["processed"] <= 2 and s["processed"] + s["failed"] == 10, out
+    assert [r["step"] for r in records(rec)] == [10, 20], out
+    assert s["processed"] == 2 and s["failed"] == 8, out
     assert "SIGTERM" in s["ended_because"]
 
 

@@ -193,9 +193,10 @@ def _generation(path):
     OSError if the header changed while its pieces were listed (look again
     later)."""
     before = _stat(path)
+    nested = {}
     try:
         # a nested header not there yet: listed (unknown), the rest kept
-        pieces = all_pieces(path, tolerant=True)
+        pieces = all_pieces(path, tolerant=True, headers=nested)
     except (OSError, ValueError):
         pieces = []
     sig = []
@@ -204,8 +205,9 @@ def _generation(path):
             sig.append(_stat(f))
         except OSError:
             sig.append(None)
-    if _stat(path) != before:
-        raise OSError(f"{path} changed while its pieces were listed")
+    if _stat(path) != before or any(sig[i] != nested[f] for i, f in enumerate(pieces)
+                                    if f in nested and sig[i] is not None):
+        raise OSError(f"{path} (or a header it names) changed while its pieces were listed")
     return before, pieces, tuple(sig)
 
 
@@ -632,7 +634,8 @@ class Watcher:
             for f in pieces:
                 real, plain = os.path.realpath(f), os.path.abspath(f)
                 rel = os.path.relpath(plain, top)
-                if rel.startswith(os.pardir) or real != os.path.join(top_real, rel):
+                outside = rel == os.pardir or rel.startswith(os.pardir + os.sep)
+                if outside or real != os.path.join(top_real, rel):
                     volatile.append((header, f))   # (only where it leads now counts)
                 else:
                     stable.setdefault(real, set()).add(header)
@@ -671,19 +674,28 @@ class Watcher:
     def unseen_input(self, path):
         """Whether ``path`` is an input (it matches, where a scan looks) that
         no scan has found: one that came after the last scan listed the
-        directory. Not a file there before the watch (without --existing):
-        that is not an input."""
+        directory, or another generation where one was handed out. Not a file
+        there unchanged since before the watch (without --existing): that is
+        not an input."""
         name = os.path.basename(path)
         if not self.rx.fullmatch(name) or RESERVED.search(name):
             return False
         rel = os.path.relpath(os.path.abspath(path), os.path.abspath(self.directory))
         parts = rel.split(os.sep)
-        if rel.startswith(os.pardir) or (len(parts) > 1 and not self.recursive):
+        outside = rel == os.pardir or rel.startswith(os.pardir + os.sep)   # (not "..cache")
+        if outside or (len(parts) > 1 and not self.recursive):
             return False
         key = self.directory
         for part in parts:                   # as the scan names it (scandir's join)
             key = os.path.join(key, part)
-        return key not in self._first_seen and key not in self.done
+        if key in self.done:
+            # handed out (or there unchanged since the start, without
+            # --existing): another generation there now is new
+            try:
+                return not _unchanged(key, self.done[key])
+            except OSError:
+                return False                 # gone (or claimed) meanwhile
+        return key not in self._first_seen   # (found: pending)
 
     def found_no(self, path):
         """The number of the discovery of what is at ``path`` now (0: none)."""

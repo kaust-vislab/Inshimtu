@@ -116,3 +116,59 @@ def test_bit_arrays_survive_merging_a_polyline_with_another_grid():
     assert flag is not None
     assert list(np.asarray(blueprint.vtk_to_numpy(flag))) == [1, 1, 0]    # 2 segments, 1 triangle
     assert pd.GetCellData().GetArray("flag").GetDataType() == 1           # the input is unchanged
+
+
+@needs_vtk
+def test_particles_beside_a_line_keep_their_elements():
+    """A .vtpd: two particles (points, no cells) and a line: merged, each
+    particle is a vertex (it would otherwise be a point no element holds)."""
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPartitionedDataSet, vtkPolyData
+    from inshimtu2 import blueprint
+    particles = vtkPolyData()
+    pts = vtkPoints()
+    pts.InsertNextPoint(0, 0, 0)
+    pts.InsertNextPoint(1, 0, 0)
+    particles.SetPoints(pts)
+    line = vtkPolyData()
+    lp = vtkPoints()
+    lp.InsertNextPoint(0, 1, 0)
+    lp.InsertNextPoint(1, 1, 0)
+    line.SetPoints(lp)
+    cells = vtkCellArray()
+    cells.InsertNextCell(2, [0, 1])
+    line.SetLines(cells)
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, particles)
+    pds.SetPartition(1, line)
+    out = blueprint._merge(pds)
+    assert out.GetNumberOfPoints() == 4 and out.GetNumberOfCells() == 3
+
+
+@needs_vtk
+def test_merged_image_partitions_keep_double_coordinates():
+    """Two image partitions at x = 1e9 with spacing 1: merged, x = 1e9 and
+    1e9 + 1 stay two coordinates (float would make them one)."""
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import (vtkCellArray, vtkImageData,
+                                               vtkPartitionedDataSet, vtkPolyData)
+    from inshimtu2 import blueprint
+    pds = vtkPartitionedDataSet()
+    for i in range(2):
+        im = vtkImageData()
+        im.SetOrigin(1e9 + i, 0, 0)
+        im.SetDimensions(2, 2, 1)
+        pds.SetPartition(i, im)
+    tri = vtkPolyData()                      # (not all images: the append filter is used)
+    pts = vtkPoints()
+    pts.SetDataTypeToFloat()
+    for xyz in ((0, 0, 0), (1, 0, 0), (0, 1, 0)):
+        pts.InsertNextPoint(*xyz)
+    tri.SetPoints(pts)
+    c = vtkCellArray()
+    c.InsertNextCell(3, [0, 1, 2])
+    tri.SetPolys(c)
+    pds.SetPartition(2, tri)
+    out = blueprint._merge(pds)
+    xs = {round(out.GetPoint(i)[0]) for i in range(out.GetNumberOfPoints())}
+    assert {10 ** 9, 10 ** 9 + 1, 10 ** 9 + 2} <= xs

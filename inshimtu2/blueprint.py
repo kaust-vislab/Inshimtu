@@ -181,12 +181,20 @@ def _merge(pds):
                 "partitions with different point or cell arrays (merged, the arrays not on every "
                 f"partition would be dropped): {_array_difference(first, _arrays(p))}")
     from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkAppendPolyData
+    if any(p.GetNumberOfCells() for p in parts):
+        # particles (points without cells) beside partitions with cells: each
+        # point a vertex first, or after the append no element would hold
+        # them (alone, they are sent as a point cloud)
+        parts = [_as_vertices(p) if not p.GetNumberOfCells() else p for p in parts]
     if all(p.IsA("vtkPolyData") for p in parts):
         # stays poly data, so describe() splits its strips and lines and
         # triangulates its polygons over all the partitions together
         af = vtkAppendPolyData()
     else:
         af = vtkAppendFilter()
+        # double coordinates: from images or rectilinear grids the filter
+        # would make float ones (1e9 and 1e9 + 1 would be one x)
+        af.SetOutputPointsPrecision(af.DOUBLE_PRECISION)
         # poly data among other grids: its shapes made Blueprint shapes first
         parts = [_polydata_to_unstructured(p, polygons=True) if p.IsA("vtkPolyData") else p
                  for p in parts]
@@ -382,6 +390,16 @@ def _explicit_coords(ds, mesh):
         keep.append(col)
         cs[f"values/{axis}"].set_external(col)
     return keep
+
+
+def _as_vertices(ds):
+    """A cell-free point set as poly data with one vertex per point (its
+    point arrays kept)."""
+    from vtkmodules.vtkFiltersGeneral import vtkVertexGlyphFilter
+    f = vtkVertexGlyphFilter()
+    f.SetInputData(ds)
+    f.Update()
+    return f.GetOutput()
 
 
 def _polydata_to_unstructured(pd, polygons=False):

@@ -131,6 +131,7 @@ def test_repeatable_options():
 
 
 @pytest.mark.parametrize("opt,value", [("--settle", "-1"), ("--poll", "0"), ("--poll", "-2"),
+                                       ("--poll", "3000000"),
                                        ("--idle", "-1"), ("--drain-timeout", "-5"),
                                        ("--policy", "every:0"), ("--policy", "every:x"),
                                        ("--policy", "every:-2")])

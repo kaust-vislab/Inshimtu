@@ -236,3 +236,29 @@ def test_a_steps_directory_that_is_a_link_stops_every_rank(tmp_path):
         PerfLog(str(tmp_path), rank=1, size=2, comm=Comm())
     assert heard and "steps" in heard[0]
     assert list(elsewhere.iterdir()) == []
+
+
+def test_a_failed_start_lets_go_of_the_lock(tmp_path):
+    """summary.json is a directory: the start fails, and the lock is free for
+    the next try (no PerfLog was made for anyone to close)."""
+    (tmp_path / "inshimtu_timers" / "summary.json").mkdir(parents=True)
+    with pytest.raises(OSError) as failed:       # (kept: its traceback holds the frame)
+        PerfLog(str(tmp_path), rank=0)
+    (tmp_path / "inshimtu_timers" / "summary.json").rmdir()
+    log = PerfLog(str(tmp_path), rank=0)          # a held lock would refuse this
+    log.summary(processed=0)
+    del failed
+
+
+def test_the_metadata_is_readable_by_its_owner_only(tmp_path):
+    import os
+    import stat
+    old = os.umask(0o022)
+    try:
+        log = PerfLog(str(tmp_path), rank=0)
+        log.metadata(ranks=1, argv=["--script-arg", "token=x"])
+        log.summary(processed=0)
+    finally:
+        os.umask(old)
+    mode = stat.S_IMODE(os.stat(tmp_path / "inshimtu_timers" / "metadata.json").st_mode)
+    assert mode == 0o600

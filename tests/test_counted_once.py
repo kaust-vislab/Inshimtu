@@ -121,7 +121,7 @@ def test_a_step_rewritten_right_after_its_hand_off_at_the_drain_deadline_fails_o
         "--drain-timeout", "0"])
     assert state["rewritten"]
     outcomes = [o for o in sched.outcomes if o[1] == str(s1)]
-    assert len(outcomes) == 1, outcomes
+    assert len(outcomes) == 1 and outcomes[0][0] == "failed", outcomes
 
 
 def test_replay_a_step_rewritten_while_steps_are_released_at_the_deadline_fails_once(
@@ -143,8 +143,9 @@ def test_replay_a_step_rewritten_while_steps_are_released_at_the_deadline_fails_
     rc, sched, executed = _run(monkeypatch, W, [
         "--watch", str(tmp_path), "--pattern", r"s_(\d+)\.vti", "--replay",
         "--drain-timeout", "0"])
+    assert state["rewritten"] and executed == []      # (the replacement came, and was not run)
     outcomes = [o for o in sched.outcomes if o[1] == str(s1)]
-    assert len(outcomes) == 1, outcomes
+    assert len(outcomes) == 1 and outcomes[0][0] == "failed", outcomes
 
 
 # -- 2. a step counted twice: a held step "gone" in _release, then lost() as vanished

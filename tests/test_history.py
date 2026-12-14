@@ -361,3 +361,25 @@ def test_a_nested_header_another_step_names_keeps_its_pieces(tmp_path, monkeypat
     assert executed == [1]
     assert not (w_dir / "step-1.vtm").exists()
     assert (w_dir / "mesh.pvti").exists() and (w_dir / "m0.vti").exists()
+
+
+def test_a_skipped_input_that_a_picked_header_names_stays_while_a_later_pick_fails(
+        tmp_path, monkeypatch):
+    """--policy every:2 --delete: steps h_1.pvti (naming p_2.vti), p_2.vti and
+    s_3.vti; steps 1 and 3 are picked, 2 skipped. Step 1's cleanup must not
+    delete p_2.vti as its piece: step 3, picked over it, then fails, and a
+    skipped file goes only once the steps picked over it ran."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    _write(w_dir / "p_2.vti")
+    _write(w_dir / "h_1.pvti", _header(["p_2.vti"]))
+    _write(w_dir / "s_3.vti")
+
+    def on_read(path):
+        if path.endswith("s_3.vti"):
+            raise OSError("cannot read s_3.vti")
+    rc, sched, executed = _run(monkeypatch, Watcher, [
+        "--watch", str(w_dir), "--pattern", r"[hps]_(?P<step>\d+)\.p?vti", "--existing",
+        "--replay", "--policy", "every:2", "--delete"], on_read=on_read)
+    assert executed == [1], (executed, sched.outcomes)
+    assert (w_dir / "p_2.vti").exists()

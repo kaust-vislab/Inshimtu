@@ -41,12 +41,19 @@ KEYWORDS = {"DATASET", "DIMENSIONS", "ORIGIN", "SPACING", "ASPECT_RATIO", "POINT
             "METADATA", "SCALARS", "COLOR_SCALARS", "LOOKUP_TABLE", "VECTORS", "NORMALS",
             "TEXTURE_COORDINATES", "TENSORS", "TENSORS6", "GLOBAL_IDS", "PEDIGREE_IDS",
             "EDGE_FLAGS", "OFFSETS", "CONNECTIVITY"}
-# what each data set type must hold (a file cut before one of them would
-# otherwise look complete)
-REQUIRED = {"STRUCTURED_POINTS": {"DIMENSIONS"}, "STRUCTURED_GRID": {"DIMENSIONS", "POINTS"},
-            "RECTILINEAR_GRID": {"DIMENSIONS", "X_COORDINATES", "Y_COORDINATES",
-                                 "Z_COORDINATES"},
-            "POLYDATA": {"POINTS"}, "UNSTRUCTURED_GRID": {"POINTS"}}
+# what vtkDataWriter always writes for each data set type: one keyword of
+# each set (a file cut before one of them would otherwise look complete).
+# Checked at the end, so the order a file gives them in does not matter.
+REQUIRED = {
+    "STRUCTURED_POINTS": [{"DIMENSIONS"}, {"ORIGIN"}, {"SPACING", "ASPECT_RATIO"}],
+    "STRUCTURED_GRID": [{"DIMENSIONS"}, {"POINTS"}],
+    "RECTILINEAR_GRID": [{"DIMENSIONS"}, {"X_COORDINATES"}, {"Y_COORDINATES"},
+                         {"Z_COORDINATES"}],
+    "POLYDATA": [{"POINTS"}],
+    "UNSTRUCTURED_GRID": [{"POINTS"}],
+}
+# sections never written without another: (data set type, section) -> the other
+TOGETHER = {("UNSTRUCTURED_GRID", "CELLS"): "CELL_TYPES"}
 
 
 # complete() of a file whose last line has no newline: whole if the writer
@@ -282,10 +289,11 @@ def _check(r):
         _metadata(r)
     if dataset not in REQUIRED:
         raise _Unknown() if dataset else _Short()
-    if REQUIRED[dataset] - seen or empty is not None:
+    if any(not (one_of & seen) for one_of in REQUIRED[dataset]) or empty is not None:
         raise _Short()                       # cut before what it must hold
-    if dataset == "UNSTRUCTURED_GRID" and "CELLS" in seen and "CELL_TYPES" not in seen:
-        raise _Short()                       # cells are never written without their types
+    if any(d == dataset and kw in seen and other not in seen
+           for (d, kw), other in TOGETHER.items()):
+        raise _Short()                       # (cells without their types, say)
 
 
 def _metadata(r):

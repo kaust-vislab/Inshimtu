@@ -360,15 +360,22 @@ def run_world(script, mode, policy, settle=0.0):
 
             def failed_step(self, it, why=""):
                 # the generation it handed out (a later one, a header whose
-                # piece went, say, is a new input to account for)
-                w.outcome("failed", it.path, it)
-                self._mine = True
-                super().failed_step(it, why)
+                # piece went, say, is a new input to account for), recorded
+                # only if the schedule counts it (one the drain counted
+                # already, it does not)
+                self._mine = it
+                try:
+                    super().failed_step(it, why)
+                finally:
+                    self._mine = None
 
             def _outcome(self, kind, path, why=""):
-                if kind == "failed" and not getattr(self, "_mine", False):
-                    w.outcome("failed", path)
-                self._mine = False
+                mine = getattr(self, "_mine", None)
+                if kind == "failed":
+                    if mine is not None and mine.path == path:
+                        w.outcome("failed", path, mine)
+                    else:
+                        w.outcome("failed", path)
                 super()._outcome(kind, path, why)
 
             def plan(self, **kw):

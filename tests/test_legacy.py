@@ -172,3 +172,36 @@ def test_a_section_line_is_not_taken_for_ascii_values(tmp_path):
     last = tmp_path / "last.vtk"
     last.write_text(head + "1 2 nan")             # no final newline: may be cut there
     assert legacy.complete(str(last)) == legacy.UNTERMINATED
+
+
+def test_structured_points_cut_after_dimensions_is_incomplete(tmp_path):
+    from inshimtu2 import legacy
+    head = "# vtk DataFile Version 4.2\nx\nASCII\nDATASET STRUCTURED_POINTS\nDIMENSIONS 2 2 1\n"
+    f = tmp_path / "a.vtk"
+    f.write_text(head)
+    assert legacy.complete(str(f)) is False
+    f.write_text(head + "ORIGIN 5 5 0\nSPACING 0.5 0.5 1\n")
+    assert legacy.complete(str(f)) is True
+    f.write_text(head + "ASPECT_RATIO 0.5 0.5 1\nORIGIN 5 5 0\n")       # the old name
+    assert legacy.complete(str(f)) is True
+
+
+def test_a_file_cut_before_any_section_its_type_requires_is_incomplete(written, tmp_path):
+    """The REQUIRED table, against every type VTK writes: a cut right before a
+    required section (a cut between sections, otherwise invisible) is never
+    complete, and every type in the table is exercised."""
+    import re
+    from inshimtu2 import legacy
+    cut = tmp_path / "cut.vtk"
+    types = set()
+    for f in written:
+        data = f.read_bytes()
+        dataset = re.search(rb"^DATASET (\w+)", data, re.M).group(1).decode()
+        types.add(dataset)
+        needed = set().union(*legacy.REQUIRED[dataset])
+        needed |= {other for (d, kw), other in legacy.TOGETHER.items() if d == dataset}
+        for m in re.finditer(rb"^([A-Z_]+)\b", data, re.M):
+            if m.group(1).decode() in needed:
+                cut.write_bytes(data[:m.start()])
+                assert legacy.complete(str(cut)) is not True, (f.name, m.group(1))
+    assert types == set(legacy.REQUIRED)

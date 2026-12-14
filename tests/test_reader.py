@@ -153,3 +153,20 @@ def test_every_xml_suffix_has_a_reader(suffix):
     from inshimtu2.watch import XML_SUFFIXES
     assert suffix in XML_SUFFIXES
     assert getattr(io, XML_READERS[suffix])() is not None
+
+
+def test_a_vtm_naming_a_pvti_block_is_a_read_error(tmp_path):
+    """VTK (ParaView 6.2.1's) has no reader for a .pvti inside a .vtm: the
+    step is a read error (it fails, and --delete keeps its files), not data
+    with a block missing (README)."""
+    import shutil
+    from inshimtu2.reader import read
+    shutil.copy(PVTI, tmp_path / "mesh.pvti")
+    shutil.copytree(os.path.join(os.path.dirname(PVTI), "grayScott_step-000010"),
+                    tmp_path / "grayScott_step-000010")
+    (tmp_path / "s.vtm").write_text(
+        '<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet" version="1.0">'
+        '<vtkMultiBlockDataSet><DataSet index="0" file="mesh.pvti"/>'
+        '</vtkMultiBlockDataSet></VTKFile>\n')
+    with pytest.raises(OSError, match="mesh.pvti"):
+        read(str(tmp_path / "s.vtm"))

@@ -1,17 +1,18 @@
 """Inputs that go (pieces after a step, a pending file replaced by a link):
 every step ends exactly once, and one already processed does not fail."""
 import os
-import subprocess
 
 
 from inshimtu2 import cli, watch
 
+# Each test stops the run with a done file its own hook writes, once the
+# event it tests has happened (not --idle: files there at the start, with
+# --existing, are not new, so --idle alone would wait forever; not a timer:
+# a slow scan would start the drain before the event).
 
-def _simulation(seconds):
-    """--pid of a "simulation" that ends after this many seconds. (Not --idle:
-    files there at the start, with --existing, are not new, so --idle alone
-    would wait for a first new file forever.)"""
-    return str(subprocess.Popen(["sleep", str(seconds)]).pid)
+
+def _done(tmp_path):
+    (tmp_path / "done").write_text("")
 
 
 class _FakeData:
@@ -79,9 +80,11 @@ def test_piece_removed_after_processing_is_not_a_failure(tmp_path, monkeypatch):
 
     def on_execute(step):
         os.remove(w / "p_1.vti")             # the producer's own cleanup, piece first
+        _done(tmp_path)
     rc, executed, summ = _real_run(tmp_path, monkeypatch,
-                                   ["--pattern", r"h_(\d+)\.pvti", "--existing", "--pid", _simulation(0.4),
-                                    "--drain-timeout", "0.3"], on_execute=on_execute)
+                                   ["--pattern", r"h_(\d+)\.pvti", "--existing",
+                                    "--done", str(tmp_path / "done"), "--drain-timeout", "0.3"],
+                                   on_execute=on_execute)
     assert executed == [1]
     assert rc == 0, summ
 
@@ -96,11 +99,12 @@ def test_piece_gone_before_read_counts_once(tmp_path, monkeypatch, capsys):
     def item(**kw):
         it = real_item(**kw)
         os.remove(w / "p_1.vti")             # gone between the scan and the read
+        _done(tmp_path)
         return it
     monkeypatch.setattr(watch, "Item", item)
     rc, executed, summ = _real_run(tmp_path, monkeypatch,
-                                   ["--pattern", r"h_(\d+)\.pvti", "--existing", "--pid", _simulation(0.4),
-                                    "--drain-timeout", "0.3"])
+                                   ["--pattern", r"h_(\d+)\.pvti", "--existing",
+                                    "--done", str(tmp_path / "done"), "--drain-timeout", "0.3"])
     err = capsys.readouterr().err
     assert executed == []
     assert summ.get("failed") == 1, (summ, err)
@@ -119,10 +123,11 @@ def test_pending_file_replaced_by_a_dangling_link_is_counted(tmp_path, monkeypat
         if calls["n"] == 2:
             os.remove(w / "s_1.vti")
             os.symlink("nowhere", w / "s_1.vti")
+            _done(tmp_path)
         return real_vanished(self)
     monkeypatch.setattr(watch.Watcher, "vanished", vanished)
     rc, executed, summ = _real_run(tmp_path, monkeypatch,
-                                   ["--pattern", r"s_(\d+)\.vti", "--existing", "--pid", _simulation(0.3),
-                                    "--drain-timeout", "0.2"])
+                                   ["--pattern", r"s_(\d+)\.vti", "--existing",
+                                    "--done", str(tmp_path / "done"), "--drain-timeout", "0.2"])
     err = capsys.readouterr().err
     assert summ.get("failed") == 1, (summ, err)

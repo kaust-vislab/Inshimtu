@@ -54,3 +54,35 @@ def test_replay_a_step_rewritten_since_the_scan_holds_the_later_ones():
                waiting_steps=lambda: [], last_discovery=lambda: None, ending=lambda last: None,
                generation=lambda it: "same", exists=lambda p: True, vanished=lambda: [])
     assert [it.step for it in p.items] == [1] and [it.step for it in p.skip] == [2]
+
+
+def test_idle_counts_from_discovery_not_hand_off():
+    """--idle 10: found at t=100, handed out at t=108 (settling): the run
+    may end at t=110, not t=118."""
+    s = Schedule(replay=False, policy=Policy("all", 1), drain_timeout=5, report=lambda m: None)
+    s1 = Item(path="w/s_1.vti", step=1)
+    seen = []
+    s.plan(now=lambda: 108, signal=None, scan=lambda: [s1], waiting=lambda: [],
+           waiting_steps=lambda: [], last_discovery=lambda: 100.0,
+           ending=lambda last: seen.append(last), generation=lambda it: "same",
+           exists=lambda p: True, vanished=lambda: [])
+    assert s.last_arrival == 100.0 and seen == [100.0]
+
+
+def test_replay_a_rewrite_after_the_release_does_not_let_a_later_step_take_its_pick():
+    """--replay --policy every:2: step 1 passes the release check, then is
+    rewritten. Replay checks once (in the release): step 1 keeps its pick and
+    step 2 is the skipped one (a rewrite after it is found at the read)."""
+    s = Schedule(replay=True, policy=Policy("every", 2), drain_timeout=5, report=lambda m: None)
+    s1, s2 = Item(path="w/s_1.vti", step=1), Item(path="w/s_2.vti", step=2)
+    calls = {"n": 0}
+
+    def generation(it):
+        if it.step == 1:
+            calls["n"] += 1
+            return "same" if calls["n"] == 1 else "changed"
+        return "same"
+    p = s.plan(now=lambda: 0, signal=None, scan=lambda: [s1, s2], waiting=lambda: [],
+               waiting_steps=lambda: [], last_discovery=lambda: None, ending=lambda last: None,
+               generation=generation, exists=lambda p: True, vanished=lambda: [])
+    assert [it.step for it in p.items] == [1] and [it.step for it in p.skip] == [2]

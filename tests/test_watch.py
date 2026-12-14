@@ -986,3 +986,21 @@ def test_a_nested_header_rewritten_while_it_is_read_is_not_handed_out(tmp_path, 
     monkeypatch.setattr(watch_mod, "piece_files", piece_files)
     with pytest.raises(OSError):
         w._snapshot(str(tmp_path / "step-1.vtm"))
+
+
+def test_a_directory_whose_name_starts_with_two_dots_is_inside(tmp_path):
+    w = Watcher(str(tmp_path), r"p_(\d+)\.vti", recursive=True)
+    assert w.unseen_input(str(tmp_path / "..cache" / "p_2.vti"))
+    assert not w.unseen_input(str(tmp_path / ".." / "p_2.vti"))
+
+
+def test_another_generation_where_one_was_handed_out_is_unseen(tmp_path):
+    """s_1.vti was handed out; a new s_1.vti published over it (no scan has
+    seen it yet) is an input to keep."""
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    assert [i.step for i in w.scan(force=True)] == [1]
+    assert not w.unseen_input(str(tmp_path / "s_1.vti"))
+    os.remove(tmp_path / "s_1.vti")
+    write(tmp_path / "s_1.vti", XML + "  ")
+    assert w.unseen_input(str(tmp_path / "s_1.vti"))

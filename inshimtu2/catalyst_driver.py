@@ -240,7 +240,8 @@ def _field_time(data):
         return None
     for name in ("TimeValue", "TIME", "time"):
         arr = fd.GetArray(name)
-        # one component: GetTuple1 of a 2-tuple warns and returns its first
-        if arr is not None and arr.GetNumberOfComponents() == 1 and arr.GetNumberOfTuples() > 0:
+        # one value: GetTuple1 of a 2-tuple warns and returns its first, and
+        # of two values which would be the time is not known
+        if arr is not None and arr.GetNumberOfComponents() == 1 and arr.GetNumberOfTuples() == 1:
             return float(arr.GetTuple1(0))
     return None
