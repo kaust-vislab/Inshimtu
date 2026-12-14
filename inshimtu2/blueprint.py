@@ -7,7 +7,8 @@ alive until ``catalyst.execute`` returns.
 Supported: image data (uniform), rectilinear grids, structured grids, unstructured
 grids and poly data (one cell shape, or mixed shapes). A composite data set
 (multiblock, partitioned) becomes one mesh per non-empty leaf, for Catalyst's
-``multimesh`` channel type. Arrays that are not numeric (strings, bits) are skipped.
+``multimesh`` channel type. Arrays that are not numeric (strings) are skipped;
+bit arrays are passed one byte per bit.
 
 ParaView's ``mesh`` channel takes one domain per rank, so each rank describes the
 single data set it read; a rank with no data describes an empty mesh.
@@ -27,7 +28,14 @@ def vtk_to_numpy(array):
         tuples, comps = array.GetNumberOfTuples(), array.GetNumberOfComponents()
         bits = np.unpackbits(np.frombuffer(array, dtype=np.uint8))[:tuples * comps]
         return bits.reshape(tuples, comps) if comps > 1 else bits
-    return convert(array)
+    values = convert(array)
+    # 64-bit integers come as numpy's "long long" (VTK's IdType, Int64 and
+    # UInt64 arrays), which Conduit refuses; the "long" of the same size is
+    # the same memory (a view, not a copy)
+    for kind, same in (("q", np.dtype("l")), ("Q", np.dtype("L"))):
+        if values.dtype.char == kind and same.itemsize == values.dtype.itemsize:
+            values = values.view(same)
+    return values
 
 # VTK cell type -> Blueprint shape name. The ids double as the shape_map values,
 # which is what ParaView's Conduit source expects for mixed topologies.
@@ -134,6 +142,15 @@ def _merge(pds):
         return None
     if len(parts) == 1:
         return parts[0]
+    # the append filters keep only the arrays every partition has (with the
+    # same components and type): an array on some partitions only would be
+    # dropped unseen, and a script that does not ask for it would succeed
+    first = _arrays(parts[0])
+    for p in parts[1:]:
+        if _arrays(p) != first:
+            raise UnsupportedData(
+                "partitions with different point or cell arrays (merged, the arrays not on every "
+                f"partition would be dropped): {_array_difference(first, _arrays(p))}")
     from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkAppendPolyData
     if all(p.IsA("vtkPolyData") for p in parts):
         # stays poly data, so describe() splits its strips and lines and
@@ -147,7 +164,27 @@ def _merge(pds):
     for p in parts:
         af.AddInputData(p)
     af.Update()
-    return af.GetOutput()
+    out = af.GetOutput()
+    if _arrays(out) != first:
+        raise UnsupportedData("merging the partitions changed their arrays: "
+                              f"{_array_difference(first, _arrays(out))}")
+    return out
+
+
+def _arrays(ds):
+    """{(point or cell, name): (components, type)} of a data set's arrays."""
+    out = {}
+    for where, data in (("point", ds.GetPointData()), ("cell", ds.GetCellData())):
+        for i in range(data.GetNumberOfArrays()):
+            a = data.GetAbstractArray(i)
+            out[(where, a.GetName())] = (a.GetNumberOfComponents(), a.GetDataType())
+    return out
+
+
+def _array_difference(a, b):
+    diff = sorted({k for k in a.keys() | b.keys() if a.get(k) != b.get(k)},
+                  key=lambda k: (k[0], str(k[1])))
+    return ", ".join(f"{where} array {name!r}" for where, name in diff)
 
 
 def _path_safe(name):
@@ -215,11 +252,13 @@ def _describe_dataset(ds, mesh):
         keep += _explicit_coords(ds, mesh)
         ext = ds.GetExtent()
         dims = [ext[1] - ext[0] + 1, ext[3] - ext[2] + 1, ext[5] - ext[4] + 1]
-        topo = mesh["topologies/mesh"]
-        topo["coordset"] = "coords"
         if all(d <= 1 for d in dims):
-            topo["type"] = "points"          # a single point has no structured cells
+            # a single point: VTK gives it one (vertex) cell, which its cell
+            # data needs; a structured topology has no cells there
+            keep += _point_cloud(ds, mesh)
         else:
+            topo = mesh["topologies/mesh"]
+            topo["coordset"] = "coords"
             topo["type"] = "structured"
             # elements over the axes with more than one point, in order: a grid
             # flat in j is numbered over i and k, which Blueprint calls i and j
@@ -442,6 +481,11 @@ def _normalize_unstructured(ug):
     if not ug.GetNumberOfCells():
         return ug
     types = set(np.unique(vtk_to_numpy(_cell_types(ug))).tolist())
+    # every shape is checked before any is rebuilt: VTK's own code must not
+    # be handed one this does not support (a polyhedron beside a polyline)
+    unknown = sorted(types - set(VTK_SHAPES) - set(_SPLIT) - set(REORDER))
+    if unknown:
+        raise UnsupportedData(f"VTK cell types {unknown} have no Blueprint shape here")
     if types & set(_SPLIT):
         ug = _split_cells(ug)
         types = set(np.unique(vtk_to_numpy(_cell_types(ug))).tolist())

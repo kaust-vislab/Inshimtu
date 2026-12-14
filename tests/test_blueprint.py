@@ -601,8 +601,17 @@ def test_a_one_point_structured_grid_is_a_point_mesh():
     sg = vtkStructuredGrid()
     sg.SetDimensions(1, 1, 1)
     sg.SetPoints(pts)
+    from vtkmodules.vtkCommonCore import vtkFloatArray
+    cell = vtkFloatArray()
+    cell.SetName("c")
+    cell.InsertNextValue(4.0)
+    sg.GetCellData().AddArray(cell)                        # VTK gives it one cell
+    assert sg.GetNumberOfCells() == 1
     n, _ = describe(sg)                                    # verified
-    assert n["topologies/mesh/type"] == "points"
+    assert n["topologies/mesh/elements/shape"] == "point"
+    assert np.ravel(n["topologies/mesh/elements/connectivity"]).tolist() == [0]
+    assert n["fields/c/association"] == "element"
+    assert np.ravel(n["fields/c/values"]).tolist() == [4.0]
 
 
 def _poly(points, **cells):
@@ -818,3 +827,40 @@ def test_a_partition_that_is_not_a_data_set_fails_the_step():
     pdc.SetPartitionedDataSet(0, pds)
     with pytest.raises(blueprint.UnsupportedData, match="vtkHyperTreeGrid"):
         blueprint.blocks(pdc)
+
+
+def test_partitions_with_different_arrays_fail_the_step():
+    """Merged, an array on one partition only would be dropped unseen."""
+    from vtkmodules.vtkCommonDataModel import vtkPartitionedDataSet
+    from inshimtu2 import blueprint
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, _cell_field(_poly(SIX, Polys=[[0, 1, 2]]), [1.0]))
+    pds.SetPartition(1, _poly(SIX, Polys=[[3, 4, 5]]))
+    with pytest.raises(blueprint.UnsupportedData, match="cell array 'c'"):
+        blueprint.blocks(pds)
+    # the same arrays on both: merged as before
+    pds.SetPartition(1, _cell_field(_poly(SIX, Polys=[[3, 4, 5]]), [2.0]))
+    node = meshes(pds)
+    assert sorted(node["block_0/fields/c/values"]) == [1.0, 2.0]
+
+
+def test_unsupported_cells_are_refused_before_any_is_rebuilt(monkeypatch):
+    """A polyline beside a quadratic edge: the polyline would be split by
+    VTK's own code first, with a shape this cannot send beside it."""
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkUnstructuredGrid
+    from inshimtu2 import blueprint
+    pts = vtkPoints()
+    for p in SIX:
+        pts.InsertNextPoint(p)
+    ug = vtkUnstructuredGrid()
+    ug.SetPoints(pts)
+    ug.InsertNextCell(4, 3, [0, 1, 2])              # VTK_POLY_LINE
+    ug.InsertNextCell(21, 3, [3, 4, 5])             # VTK_QUADRATIC_EDGE
+
+    def rebuilt(*a):
+        raise AssertionError("rebuilt before the shapes were checked")
+    monkeypatch.setattr(blueprint, "_split_cells", rebuilt)
+    monkeypatch.setattr(blueprint, "_triangulate_polygons", rebuilt)
+    with pytest.raises(blueprint.UnsupportedData, match="21"):
+        describe(ug)

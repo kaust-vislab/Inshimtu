@@ -822,3 +822,61 @@ def test_a_file_gone_and_back_with_the_same_stat_is_new(tmp_path, monkeypatch):
     w.forget(str(f))
     write(f, XML)
     assert [it.step for it in w.scan(force=True)] == [1]
+
+
+def test_a_fifo_in_a_headers_place_does_not_block(tmp_path):
+    """Opening a FIFO waits for a writer: the parse would hang the run."""
+    import threading
+    os.mkfifo(tmp_path / "h-1.pvti")
+    out = []
+
+    def parse():
+        try:
+            piece_files(str(tmp_path / "h-1.pvti"))
+        except (OSError, ValueError) as e:
+            out.append(e)
+    t = threading.Thread(target=parse, daemon=True)
+    t.start()
+    t.join(5)
+    if t.is_alive():                       # unblock the thread before failing
+        fd = os.open(tmp_path / "h-1.pvti", os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+    assert not t.is_alive() and out
+
+
+def test_step_inside_a_format_spec_counts(tmp_path):
+    assert watch_mod._uses_step("{path:{step}}")
+    assert not watch_mod._uses_step("{path:>{width}}")
+
+
+def test_the_settle_time_starts_when_the_change_is_seen(tmp_path):
+    """A scan that took long must not count as time the file sat unchanged."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"g-(\d+)\.raw", settle=5, clock=clock)
+    write(tmp_path / "g-1.raw", "x", mtime=clock.t)
+    start = clock.t
+    clock.t += 10                          # the scan began at start; it is now later
+    w._is_ready(str(tmp_path / "g-1.raw"), 1, start)
+    assert not w._is_ready(str(tmp_path / "g-1.raw"), 1, clock.t)[0]
+
+
+def test_a_header_set_aside_unread_keeps_its_pieces(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
+    write(tmp_path / "h-1.pvti.inshimtu-unread-7", PVTI.format(pieces='<Piece Source="shared.vti"/>'))
+    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_a_directory_that_cannot_be_read_keeps_everything(tmp_path):
+    """Its headers may name any file: the inventory says so."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", recursive=True, clock=clock)
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    hidden.chmod(0)
+    try:
+        owners = w.piece_owners()
+    finally:
+        hidden.chmod(0o755)
+    assert owners.get(watch_mod.UNREADABLE) == {str(hidden)}

@@ -20,7 +20,7 @@ import stat
 import sys
 from dataclasses import dataclass
 
-from .watch import file_generation
+from .watch import UNREADABLE, file_generation
 
 DELETE, KEEP, GONE = "delete", "keep", "gone"
 INPUT, PIECE = "input", "piece"
@@ -48,6 +48,7 @@ class Seen:
     needed: bool = False         # a step still to run in this pass reads it
     waiting: bool = False        # an input found and not processed yet
     named_by: frozenset = frozenset()   # other headers there now that name it
+    unreadable: frozenset = frozenset()  # parts of the tree whose headers cannot be read
 
 
 def verdict(handed, seen, *, role=INPUT, stopped=None, header_removed=True,
@@ -72,6 +73,9 @@ def verdict(handed, seen, *, role=INPUT, stopped=None, header_removed=True,
         return Verdict(KEEP, "it is an input not processed yet", quiet=True)
     if seen.named_by:
         return Verdict(KEEP, f"{sorted(seen.named_by)[0]} names it", quiet=True)
+    if seen.unreadable:
+        return Verdict(KEEP, f"{sorted(seen.unreadable)[0]} cannot be read, and a header there "
+                       "may name it")
     if not seen.in_tree:
         return Verdict(KEEP, "not under the watched directory without links")
     if not seen.same_place:
@@ -261,14 +265,18 @@ class Keep:
         self._fresh = True                   # the first look of this cleanup
 
     def facts(self, real):
-        """(needed, waiting, named_by) for the file at ``real``."""
+        """(needed, waiting, named_by, unreadable) for the file at ``real``."""
         owners = self.owners
         if callable(owners):
             # where names through links lead: looked up again when a cleanup
             # starts (the tree's own changes are seen at every call)
             owners, self._fresh = owners(fresh=self._fresh), False
-        named = frozenset(h for h in (owners or {}).get(real, ()) if h != self.header)
-        return real in self.needed, real in self.waiting, named
+        owners = owners or {}
+        named = frozenset(h for h in owners.get(real, ()) if h != self.header)
+        # a part of the tree that could not be read may hold a header naming
+        # anything: nothing is deleted while it is so
+        return (real in self.needed, real in self.waiting, named,
+                frozenset(owners.get(UNREADABLE, ())))
 
 
 # -- looking at a file ----------------------------------------------------
@@ -276,7 +284,8 @@ class Keep:
 def _seen(f, name, at, keep, real, moved=False):
     """The snapshot of a file of a step: ``name`` in ``at`` (the file, or its
     claim), whose plain path is ``f`` and real path ``real``."""
-    needed, waiting, named = keep.facts(real) if keep is not None else (False, False, frozenset())
+    needed, waiting, named, unreadable = (keep.facts(real) if keep is not None else
+                                          (False, False, frozenset(), frozenset()))
     d = os.path.dirname(os.path.abspath(f))
     try:
         same = os.path.realpath(os.path.dirname(f) or ".") == os.path.realpath(d)
@@ -294,7 +303,7 @@ def _seen(f, name, at, keep, real, moved=False):
         except DirMoved:
             moved = True
     return Seen(generation=gen, same_place=same, moved=moved, needed=needed, waiting=waiting,
-                named_by=named)
+                named_by=named, unreadable=unreadable)
 
 
 # -- deleting -------------------------------------------------------------
@@ -312,18 +321,25 @@ def delete(item, root=None, keep=None):
         return False
     if delete_file(item, item.path, root, keep, role=INPUT) != DELETE:
         return False
-    emptied = {}                             # directory -> (device, inode) a piece left
-    for f in item.pieces:
-        header_back = os.path.lexists(item.path)
-        if stopped is not None or header_back:
-            why = (f"--delete has stopped ({stopped})" if stopped is not None else
-                   f"a new {os.path.basename(item.path)} appeared")
-            _say(f"not deleting the rest of {item.path}'s pieces: {why}")
-            break
-        delete_file(item, f, root, keep, role=PIECE, emptied=emptied)
-    base = os.path.dirname(os.path.abspath(item.path))
-    for d in sorted(set(emptied) - {base}, key=len, reverse=True):
-        _remove_dir(d, emptied[d], root)
+    # directory -> ((device, inode), an fd open on it) a piece left: open
+    # until the decision, so a directory made anew there cannot have its inode
+    emptied = {}
+    try:
+        for f in item.pieces:
+            header_back = os.path.lexists(item.path)
+            if stopped is not None or header_back:
+                why = (f"--delete has stopped ({stopped})" if stopped is not None else
+                       f"a new {os.path.basename(item.path)} appeared")
+                _say(f"not deleting the rest of {item.path}'s pieces: {why}")
+                break
+            delete_file(item, f, root, keep, role=PIECE, emptied=emptied)
+        base = os.path.dirname(os.path.abspath(item.path))
+        for d in sorted(set(emptied) - {base}, key=len, reverse=True):
+            _remove_dir(d, emptied[d][0], root)
+    finally:
+        for _ident, fd in emptied.values():
+            if fd is not None:
+                os.close(fd)
     return True
 
 
@@ -438,14 +454,19 @@ def delete_file(item, f, root, keep, role=INPUT, emptied=None, at=None):
 
 
 def _note_left(emptied, d, at):
-    """Record the identity of the directory a file was just removed from."""
-    if emptied is None:
+    """Record the identity of the directory a file was just removed from, and
+    keep it open (its inode stays allocated: no new directory gets it)."""
+    if emptied is None or d in emptied:
         return
     try:
-        st = os.fstat(at.fd) if at.fd is not None else os.stat(d)
+        if at.fd is not None:
+            fd = os.dup(at.fd)
+            st = os.fstat(fd)
+        else:
+            fd, st = None, os.stat(d)
     except OSError:
         return
-    emptied[d] = (st.st_dev, st.st_ino)
+    emptied[d] = ((st.st_dev, st.st_ino), fd)
 
 
 # -- claims ---------------------------------------------------------------

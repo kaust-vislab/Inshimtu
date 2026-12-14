@@ -20,6 +20,11 @@ class Policy:
     def __init__(self, name, every):
         self.name, self.every, self.count = name, every, 0
 
+    @property
+    def picks(self):
+        """Whether it may skip a file (else it runs them all)."""
+        return self.name == "latest" or self.every > 1
+
     def select(self, items):
         """Return (to process, skipped)."""
         if self.name == "latest" and len(items) > 1:
@@ -174,8 +179,15 @@ class Schedule:
         if self.replay and not p.finished:
             ready = self._release(ready, waiting_steps(), t, generation, exists)
         # the policy picks each file once: one handed back (a later step of a
-        # batch whose earlier step must be found again) keeps its pick
-        picked, p.skip = self.policy.select([it for it in ready if it.path not in self.chosen])
+        # batch whose earlier step must be found again) keeps its pick. It
+        # picks among the files still there as handed out: "latest" must not
+        # skip step 1 for a step 2 that is gone already
+        fresh = [it for it in ready if it.path not in self.chosen]
+        if self.policy.picks:
+            fresh = self._still_there(fresh, generation)
+            ready = [it for it in ready if it.path in self.chosen] + fresh
+            ready.sort(key=lambda it: (it.step, it.path))
+        picked, p.skip = self.policy.select(fresh)
         picked = {id(it) for it in picked}
         p.items = [it for it in ready if it.path in self.chosen or id(it) in picked]
         self.chosen.update(it.path for it in p.items)
@@ -203,6 +215,20 @@ class Schedule:
         self.late = self.drain_until is not None and t >= self.drain_until
         return p
 
+    def _still_there(self, items, generation):
+        """``items`` that are still the generation handed out; one rewritten
+        is found again (deferred), one gone fails now."""
+        out = []
+        for it in items:
+            state = generation(it)
+            if state == "same":
+                out.append(it)
+            elif state == "changed":
+                self.deferred[it.path] = it.step
+            else:
+                self._outcome("failed", it.path, f"{it.path} (or a piece) is gone: not processed")
+        return out
+
     def _release(self, ready, blocked, t, generation, exists):
         """Replay keeps step order: a step waits while an earlier one is still
         incomplete, until the drain gives up on it."""
@@ -224,13 +250,10 @@ class Schedule:
             state = "same" if it.path in fresh else generation(it)
             if state == "same":
                 released.append(it)
-            elif state == "changed" or exists(it.path):
-                # rewritten, or a piece gone while the header is there: the
-                # watcher waits for it again, and that wait (or the deadline)
-                # decides it, once
+            elif state == "changed":
+                # rewritten: the watcher finds the new generation, and that
+                # wait (or the deadline) decides it, once
                 self.deferred[it.path] = it.step
-                if state != "changed":
-                    self.chosen.discard(it.path)   # incomplete: it takes no pick
                 if self.drain_until is None or t < self.drain_until:
                     # step order: the later steps wait for it again (they keep
                     # their policy picks, by path)

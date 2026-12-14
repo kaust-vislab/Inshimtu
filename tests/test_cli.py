@@ -8,6 +8,16 @@ from inshimtu2.watch import Item
 BASE = ["--watch", "w", "--pattern", "x", "--script", __file__]
 
 
+@pytest.fixture(autouse=True)
+def _a_sigterm_never_ends_pytest():
+    """Tests here send SIGTERM (some from a timer): one that comes while no
+    Inshimtu handler is in place must not end the test run."""
+    import signal
+    old = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    yield
+    signal.signal(signal.SIGTERM, old)
+
+
 def items(n):
     return [Item(path=f"f{i}", step=i) for i in range(n)]
 
@@ -540,6 +550,9 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
         def waiting_steps(self):
             return list(self._waiting)
 
+        def pending(self):
+            return self.waiting()
+
         def waiting_pieces(self):
             return set()
 
@@ -1016,6 +1029,21 @@ def test_pieces_go_only_after_the_header(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
 
 
+_REAL_LSTAT = os.lstat
+
+
+def _rename_noreplace(src, dst, dir_fd=None):
+    """deletion._rename_noreplace for tests, whatever the file system offers
+    (one test at a time: the check and the rename are not one step; the
+    real lstat, which a test may have replaced)."""
+    try:
+        _REAL_LSTAT(dst, dir_fd=dir_fd)
+    except FileNotFoundError:
+        os.rename(src, dst, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return
+    raise FileExistsError(17, "File exists", dst)
+
+
 def test_restore_without_hard_links_never_replaces_a_newer_file(tmp_path, monkeypatch):
     """The fallback used to check the name was free, then rename over it: a
     file published in between was lost."""
@@ -1025,6 +1053,7 @@ def test_restore_without_hard_links_never_replaces_a_newer_file(tmp_path, monkey
     def no_links(*a, **kw):
         raise PermissionError(1, "hard links not supported")
     monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(deletion, "_rename_noreplace", _rename_noreplace)
     real_exists = os.path.exists
     monkeypatch.setattr(os.path, "exists",
                         lambda p: False if str(p) == str(f) else real_exists(p))
@@ -1040,6 +1069,7 @@ def test_restore_without_hard_links_puts_the_file_back(tmp_path, monkeypatch):
     def no_links(*a, **kw):
         raise PermissionError(1, "hard links not supported")
     monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(deletion, "_rename_noreplace", _rename_noreplace)
     assert deletion._restore(str(claim), str(f)) == "restored"
     assert f.read_text() == "claimed" and not claim.exists()
 
@@ -1849,11 +1879,12 @@ def test_a_file_complete_only_after_the_deadline_is_not_admitted(tmp_path, monke
 
 
 def test_a_held_header_whose_piece_went_is_counted_once_at_the_deadline(tmp_path, monkeypatch):
-    """Replay holds step 2; a piece of it goes, so the watcher waits for its
-    header again. At the deadline it is one failure, not two."""
+    """Replay holds step 2; a piece of it goes. It fails then, once (the
+    watcher keeps a header handed out as done while only a piece is
+    missing), and step 1 fails at the deadline."""
     (tmp_path / "s_2.vti").write_text("header")
     monkeypatch.setattr(cli, "_generation", lambda it: "gone")
-    rc, executed = _scripted_run(tmp_path, monkeypatch, [([2], [1]), ([], [1, 2])], "--replay",
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([2], [1]), ([], [1])], "--replay",
                                  "--drain-timeout", "0.2", "--perf-dir", str(tmp_path / "perf"))
     assert executed == [] and _summary(tmp_path)["failed"] == 2
 
@@ -1877,6 +1908,7 @@ def test_a_blank_mpi_launcher_still_lets_the_end_to_end_tests_load(tmp_path):
     import sys
     from conftest import ROOT
     env = dict(os.environ, INSHIMTU_MPIEXEC="  ")
+    env.pop("PYTEST_ADDOPTS", None)          # the parent's selection (-k) is not the child's
     p = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p",
                         "no:cacheprovider", os.path.join("tests", "test_end_to_end.py")],
                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
@@ -1909,6 +1941,8 @@ def test_a_claim_that_cannot_be_set_aside_stops_deleting(tmp_path, monkeypatch):
             raise PermissionError(1, "no")
         return real_lstat(path, *a, **kw)
     monkeypatch.setattr(deletion, "file_generation", check_then_write)
+    # the claim is taken whatever the file system offers; setting it aside fails
+    monkeypatch.setattr(deletion, "_rename_noreplace", _rename_noreplace)
     monkeypatch.setattr(os, "lstat", lstat)
     deletion.delete(it, str(tmp_path))
     monkeypatch.setattr(os, "lstat", real_lstat)
@@ -2335,6 +2369,28 @@ def test_a_piece_directory_made_again_is_not_removed(tmp_path, monkeypatch):
     assert (tmp_path / "d").is_dir() and not (tmp_path / "s.pvti").exists()
 
 
+def test_a_piece_directory_stays_open_until_it_is_removed(tmp_path, monkeypatch):
+    """Open, its inode cannot go to a directory made anew at that path (ext4
+    reuses inodes): the identity check then tells the two apart."""
+    _tree(tmp_path, ["s.pvti", "d/p_0.vti"])
+    it = _handed_item(path=str(tmp_path / "s.pvti"), step=1, pieces=[str(tmp_path / "d" / "p_0.vti")])
+    real, open_then = deletion._remove_dir, []
+
+    def remove_dir(d, recorded, root):
+        held = set()
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                st = os.fstat(int(fd))
+                held.add((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+        open_then.append(recorded in held)
+        return real(d, recorded, root)
+    monkeypatch.setattr(deletion, "_remove_dir", remove_dir)
+    deletion.delete(it, str(tmp_path))
+    assert open_then == [True] and not (tmp_path / "d").exists()
+
+
 def test_a_link_outside_the_tree_repointed_since_the_last_inventory_protects(tmp_path):
     """b.pvti names out/link/a.pvti, outside the watched tree (a collection
     may name another step's header). The link is pointed at the watched
@@ -2425,3 +2481,57 @@ def test_a_header_put_back_while_a_piece_is_claimed_keeps_it(tmp_path, monkeypat
     deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=a))
     assert (tmp_path / "p1.vti").read_text() == XML
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
+
+
+def test_latest_deletes_a_skipped_file_only_once_the_picked_step_ran(tmp_path, monkeypatch):
+    """Step 2 is picked over step 1 and cannot be read: step 1 stays, the
+    newest data that is still there."""
+    for st in (1, 2):
+        (tmp_path / f"s_{st}.vti").write_text("x")
+    _with_stats(monkeypatch)
+
+    def read(path, rank=0, size=1):
+        if path.endswith("s_2.vti"):
+            raise OSError("cannot read it")
+        return _FakeData()
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])],
+                                 "--replay", "--policy", "latest", "--delete", read=read)
+    assert executed == [] and rc == 1
+    assert (tmp_path / "s_1.vti").exists()
+
+
+class SignalOnRankOne(RankZeroOfTwo):
+    """Rank 1 gets a SIGTERM once the files are found; rank 0 does not."""
+
+    def __init__(self):
+        super().__init__((True, None))
+        self.asked = 0
+
+    def allgather(self, obj):
+        if obj is not None:
+            return [obj, obj]
+        self.asked += 1                      # the pass start, then before each step
+        return [None, "SIGTERM" if self.asked > 1 else None]
+
+
+def test_a_signal_on_any_rank_stops_every_rank(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_mpi_op", lambda name: name)
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])], "--replay",
+                                 comm=SignalOnRankOne())
+    assert executed == [] and rc == 1
+
+
+def test_a_signal_during_finalize_still_gets_its_summary(tmp_path, monkeypatch):
+    """Inshimtu's handler stays until the summary is written."""
+    import json
+    import signal
+    got = []
+    old = signal.signal(signal.SIGTERM, lambda s, f: got.append(s))
+    try:
+        rc, _ = _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                              "--perf-dir", str(tmp_path / "perf"),
+                              finalize=lambda: os.kill(os.getpid(), signal.SIGTERM))
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert got == []
+    assert json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())

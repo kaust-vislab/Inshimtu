@@ -23,3 +23,15 @@ def test_a_step_stopped_by_a_signal_is_counted_once():
     assert p.finished
     assert sorted(path for _k, path, _w in s.outcomes) == ["w/s_1.vti", "w/s_2.vti"]
     assert s.failed == 2
+
+
+def test_latest_picks_among_the_files_still_there():
+    """Step 2 is gone before the pick: "latest" runs step 1, not nothing."""
+    s = Schedule(replay=False, policy=Policy("latest", 1), drain_timeout=5, report=lambda m: None)
+    s1, s2 = Item(path="w/s_1.vti", step=1), Item(path="w/s_2.vti", step=2)
+    p = s.plan(now=lambda: 0, signal=None, scan=lambda: [s1, s2], waiting=lambda: [],
+               waiting_steps=lambda: [], last_discovery=lambda: None, ending=lambda last: None,
+               generation=lambda it: "gone" if it.step == 2 else "same",
+               exists=lambda p: True, vanished=lambda: [])
+    assert p.items == [s1] and p.skip == []
+    assert s.failed == 1

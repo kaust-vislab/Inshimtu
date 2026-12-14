@@ -103,9 +103,11 @@ def test_zombie_child_counts_as_exited():
         p.wait()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root may signal any process")
-def test_process_we_may_not_signal_is_alive():
-    assert ending_mod._alive(1) is True        # init: kill(0) raises PermissionError
+def test_process_we_may_not_signal_is_alive(monkeypatch):
+    def refused(pid, sig):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(ending_mod.os, "kill", refused)
+    assert ending_mod._alive(12345) is True
 
 
 def test_dead_pid_is_not_alive():
@@ -145,6 +147,9 @@ case "$FAKE_SQUEUE_MODE" in
   gone) echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1 ;;
   broken) echo "slurm_load_jobs error: Unable to contact slurm controller" >&2; exit 1 ;;
   step) echo "  123.4" ;;
+  step_later) case "$*" in *--steps*) ;; *) echo RUNNING ;; esac ;;
+  step_never) case "$*" in *--steps*) ;; *) echo COMPLETED ;; esac ;;
+  filtered) [ -n "$SQUEUE_STATES$SQUEUE_USERS" ] || echo RUNNING ;;
   array) printf 'COMPLETED\nRUNNING\n' ;;
   array_done) printf 'COMPLETED\nFAILED\n' ;;
   slow) exec sleep 60 ;;      # exec: the process timed out is the one waiting
@@ -159,6 +164,11 @@ def squeue(tmp_path, monkeypatch):
     exe = bin_dir / "squeue"
     exe.write_text(FAKE_SQUEUE)
     exe.chmod(0o755)
+    # accounting: knows no step unless a test says so ("absent": none to ask)
+    (bin_dir / "sacct").write_text('#!/bin/sh\ncase "$FAKE_SACCT" in\n'
+                                   '  absent) exit 1 ;;\n  ?*) echo "123.1|$FAKE_SACCT" ;;\nesac\n')
+    (bin_dir / "sacct").chmod(0o755)
+    monkeypatch.delenv("FAKE_SACCT", raising=False)
     log = tmp_path / "squeue.log"
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_SQUEUE_LOG", str(log))
@@ -217,10 +227,41 @@ def test_squeue_asks_for_the_job_unambiguously(squeue):
 
 
 def test_slurm_step_listed_is_running_and_unlisted_is_gone(squeue):
+    e = Ending(slurm_job="123.4", slurm_every=0)
     squeue("step")
-    assert Ending(slurm_job="123.4").check() is None
-    squeue("empty")
-    assert "gone" in Ending(slurm_job="123.4").check()
+    assert e.check() is None
+    squeue("step_later")             # its job still runs: the step ended
+    assert "gone" in e.check()
+
+
+def test_a_slurm_step_not_started_yet_is_not_ended(squeue):
+    """Inshimtu first, then the simulation's srun step: squeue --steps lists
+    only running steps, so a step not listed yet is still to come."""
+    e = Ending(slurm_job="123.1", slurm_every=0)
+    squeue("step_later")
+    assert e.check() is None
+    squeue("step_never")             # its job ended without it
+    assert "never ran" in e.check()
+
+
+def test_a_short_step_that_ran_between_two_looks_has_ended(squeue, monkeypatch):
+    """Never listed (it ran and ended between squeue's looks): accounting says
+    so, or the files it wrote do. Waiting for the job would never end: the
+    batch script waits for Inshimtu."""
+    squeue("step_later")
+    monkeypatch.setenv("FAKE_SACCT", "CANCELLED by 1234")
+    assert "CANCELLED" in Ending(slurm_job="123.1").check()
+    monkeypatch.setenv("FAKE_SACCT", "absent")
+    assert Ending(slurm_job="123.1").check() is None
+    assert "files arrived" in Ending(slurm_job="123.1").check(last_arrival=5.0)
+
+
+def test_squeue_filters_in_the_environment_are_ignored(squeue, monkeypatch):
+    """SQUEUE_STATES in the user's environment must not hide the job."""
+    squeue("filtered")
+    monkeypatch.setenv("SQUEUE_STATES", "PENDING")
+    monkeypatch.setenv("SQUEUE_USERS", "someone")
+    assert Ending(slurm_job="123").check() is None
 
 
 def test_squeue_is_asked_at_most_every_slurm_every_seconds(squeue):

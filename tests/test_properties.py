@@ -63,6 +63,15 @@ actions = st.integers(0, 39).flatmap(
     lambda r: common if r < 30 else rare if r < 39 else st.just(("signal",)))
 
 
+def _same_step(now, before):
+    """Whether an input is still the generation ``before``, as the watcher
+    tells them apart: the same file, and each piece the same or gone (old
+    output cleaned up, pieces first, is not a new step; a piece put back that
+    differs is)."""
+    return (now[0] == before[0] and len(now[1]) == len(before[1])
+            and all(n is None or n == b for n, b in zip(now[1], before[1])))
+
+
 class World:
     """The watched directory, what was done to it, and the checks."""
 
@@ -82,6 +91,10 @@ class World:
         # the run can know it went (deleted by it, or missing at a scan): only
         # then is a file there later with the same stat a new one to it
         self.gone = {}
+        # input path -> the generation the watcher last handed out, while it
+        # holds it as done (a scan that finds it changed finds a new input)
+        self.handed = {}
+        self.history = {}        # input path -> every generation it had, in order
         self.deletable = set()   # (path, generation) of files processed or skipped
         self.violations = []
         self.counts = dict(processed=0, skipped=0, failed=0, deleted=0, signal=0, acts=0)
@@ -180,18 +193,34 @@ class World:
                 # back, looking just the same, and no one saw the gap: the
                 # same file as far as anyone can tell (a known limit)
                 self.gens[f] = self.gone.pop(f)[0]
-            elif now is None or g != now[1]:
+            elif f in self.handed and None in g[1] and _same_step(g, self.handed[f][1]):
+                # a piece of a step handed out is gone: what the watcher
+                # holds is that step still (one between, never scanned, was
+                # replaced before anyone could see it)
+                self.gens[f] = self.handed[f]
+            elif now is None or not _same_step(g, now[1]):
                 self.gone.pop(f, None)
                 self.serial += 1
                 self.gens[f] = (self.serial, g)
                 self.uncovered.setdefault(f, []).append(self.gens[f])
+                self.history.setdefault(f, []).append(self.gens[f])
 
     def scanned(self):
         for f, g in self.gens.items():
             if g is not None:
                 self.seen.add(g[0])
+                if f in self.handed and not _same_step(g[1], self.handed[f][1]):
+                    del self.handed[f]       # found changed: a new input
             elif f in self.gone:
                 self.gone[f] = (self.gone[f][0], True)
+                self.handed.pop(f, None)     # found gone: forgotten
+
+    def handed_out(self, items):
+        for it in items:
+            value = self.handed_generation(it)
+            same = [g for g in self.history.get(it.path, []) if g[1] == value]
+            if same:
+                self.handed[it.path] = same[-1]
 
     # -- accounting -------------------------------------------------------
 
@@ -287,7 +316,9 @@ def run_world(script, mode, policy, settle=0.0):
             def scan(self, force=False):
                 w.act("before a scan")
                 w.scanned()
-                return super().scan(force=force)
+                items = super().scan(force=force)
+                w.handed_out(items)
+                return items
 
         class Driver:
             implementation_path = None
@@ -390,18 +421,20 @@ gens = st.one_of(st.none(), st.tuples(st.integers(0, 2)))
        stopped=st.sampled_from([None, "why"]), header_removed=st.booleans(),
        header_back=st.booleans(), pieces_same=st.booleans(), in_tree=st.booleans(),
        same_place=st.booleans(), moved=st.booleans(), needed=st.booleans(),
-       waiting=st.booleans(), named=st.booleans())
+       waiting=st.booleans(), named=st.booleans(), unreadable=st.booleans())
 def test_a_file_is_deleted_only_when_every_condition_holds(
         handed, now, role, stopped, header_removed, header_back, pieces_same, in_tree,
-        same_place, moved, needed, waiting, named):
+        same_place, moved, needed, waiting, named, unreadable):
     seen = deletion.Seen(generation=now, in_tree=in_tree, same_place=same_place, moved=moved,
                          needed=needed, waiting=waiting,
-                         named_by=frozenset({"h"}) if named else frozenset())
+                         named_by=frozenset({"h"}) if named else frozenset(),
+                         unreadable=frozenset({"d"}) if unreadable else frozenset())
     v = deletion.verdict(handed, seen, role=role, stopped=stopped, header_removed=header_removed,
                          header_back=header_back, pieces_same=pieces_same)
     if v.action == deletion.DELETE:
         assert stopped is None and handed is not None and now == handed
-        assert in_tree and same_place and not moved and not (needed or waiting or named)
+        assert in_tree and same_place and not moved
+        assert not (needed or waiting or named or unreadable)
         assert role == deletion.INPUT and pieces_same or (
             role == deletion.PIECE and header_removed and not header_back)
     if now is None and v.action != deletion.KEEP:

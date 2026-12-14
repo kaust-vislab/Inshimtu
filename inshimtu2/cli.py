@@ -17,7 +17,7 @@ import time
 import traceback
 
 from . import __version__, blueprint, deletion
-from .catalyst_driver import Driver, ExecuteError, MissingBindings, data_time
+from .catalyst_driver import Driver, ExecuteError, SetupError, data_time
 from .ending import Ending
 from .perf import PerfLog
 from .reader import read
@@ -180,7 +180,7 @@ def main(argv=None):
                 comm.Barrier()           # all ranks are here: rank 0's summary is written
             # the other ranks may be waiting in a collective: end them all
             comm.Abort(1)
-        if isinstance(e, MissingBindings):
+        if isinstance(e, SetupError):
             raise SystemExit(str(e)) from e      # what is missing, not a traceback
         raise
 
@@ -229,6 +229,17 @@ def _run(a, comm):
     def on_signal(signum, _frame):
         stop.setdefault("signal", signal.Signals(signum).name)
 
+    def signalled():
+        """The signal that stops the run, if any rank has had one (every
+        rank calls this together; a handler must not enter a collective)."""
+        mine = stop.get("signal")
+        if comm is None or size == 1:
+            return mine
+        name = next((n for n in comm.allgather(mine) if n), None)
+        if name:
+            stop.setdefault("signal", name)
+        return name
+
     t_start = time.time()
     crashed = False
     ended = None                 # why the run ended, if not the schedule's reason
@@ -242,7 +253,7 @@ def _run(a, comm):
         (headers may come or change during the cleanup too); only headers
         there then, so one under a name this run deleted is a replacement,
         and protects too."""
-        if deletion.delete(it, a.watch, deletion.Keep(needed=needed, waiting=watcher.waiting(),
+        if deletion.delete(it, a.watch, deletion.Keep(needed=needed, waiting=watcher.pending(),
                                                        owners=watcher.piece_owners,
                                                        header=it.path)):
             # removed: a file there before the next scan is new, even if it
@@ -287,13 +298,15 @@ def _run(a, comm):
         while True:
             items, finished = [], False
             again = False                # a step to find again: do not stop this pass
+            policy_skipped, ran = [], set()   # rank 0: skipped by the policy; processed this pass
+            signalled()                  # a signal any rank had: every rank stops
             if rank == 0:
                 plan = sched.plan(
                     now=time.time, signal=stop.get("signal"),
                     scan=lambda: watcher.scan(force=a.replay), waiting=lambda: watcher.waiting(),
                     waiting_steps=lambda: watcher.waiting_steps(),
                     last_discovery=lambda: watcher.last_discovery, ending=ending.check,
-                    generation=_generation, exists=os.path.lexists,
+                    generation=_generation, exists=os.path.isfile,
                     vanished=lambda: watcher.vanished())
                 if plan.drain_started and "signal" in stop:
                     say(f"stopping: {plan.drain_started}")
@@ -308,16 +321,9 @@ def _run(a, comm):
                         except OSError as e:
                             print(f"inshimtu2: cannot add to {a.ready_file}: {e}",
                                   file=sys.stderr, flush=True)
-                keep = deletion.Needed(plan.items + sched.held) if a.delete and plan.skip else ()
                 for it in plan.skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
-                    if a.delete and "signal" in stop:
-                        # stopping: delete nothing more (the policy's choice
-                        # assumed the picked step would run)
-                        print(f"inshimtu2: not deleting {it.path}: stopped by a signal",
-                              file=sys.stderr, flush=True)
-                    elif a.delete:
-                        cleanup(it, keep)
+                policy_skipped = plan.skip
                 items, finished = plan.items, plan.finished
             items, finished, late = bcast((items, finished, rank == 0 and sched.late))
             needed = deletion.Needed(items + sched.held) if a.delete and rank == 0 else None
@@ -328,7 +334,7 @@ def _run(a, comm):
                     sched.consumed(it)
                     if needed is not None:
                         needed.drop(it)          # now: what items[i + 1:] and held read
-                if bcast(rank == 0 and "signal" in stop):
+                if signalled():
                     # a signal before this step: it and the rest are not run
                     if rank == 0:
                         sched.halted(items[i:])
@@ -419,6 +425,7 @@ def _run(a, comm):
                 del data, blocks
                 if rank == 0:
                     sched.done(it)               # visualized: what --delete may now remove
+                    ran.add(it.path)
                 t3 = t2
                 if a.delete:
                     if comm:
@@ -434,6 +441,22 @@ def _run(a, comm):
                 say(f"step {it.step} <- {os.path.basename(it.path)} "
                     f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
 
+            if rank == 0 and a.delete and policy_skipped:
+                # the skipped files go only once the steps picked over them
+                # ran: "latest" skipped step 1 for step 2, which may have
+                # failed (and a signal stops all deleting)
+                unrun = [it for it in items if it.path not in ran]
+                keep = deletion.Needed(sched.held)     # (every step of this pass ran)
+                for it in policy_skipped:
+                    if "signal" in stop:
+                        why = "stopped by a signal"
+                    elif unrun:
+                        why = (f"step {unrun[0].step} ({os.path.basename(unrun[0].path)}), "
+                               "picked over it, was not processed")
+                    else:
+                        cleanup(it, keep)
+                        continue
+                    print(f"inshimtu2: not deleting {it.path}: {why}", file=sys.stderr, flush=True)
             if finished and not halted and not again:
                 break
             if not items:
@@ -442,7 +465,10 @@ def _run(a, comm):
                     wait = a.poll
                     if sched.reason and sched.drain_until is not None:
                         wait = min(wait, max(0.0, sched.drain_until - time.time()))
-                    select.select([wake[0]], [], [], wait)
+                    # poll(), not select(): the pipe's fd may be 1024 or more
+                    waiter = select.poll()
+                    waiter.register(wake[0], select.POLLIN)
+                    waiter.poll(wait * 1000)
                     try:
                         while os.read(wake[0], 64):
                             pass
@@ -459,60 +485,64 @@ def _run(a, comm):
         ended = f"fatal error: {type(e).__name__}: {e}"
         raise
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        if wake is not None:
-            if wake[2] is not None:
-                signal.set_wakeup_fd(wake[2])
-            os.close(wake[0])
-            os.close(wake[1])
-        finalized = False
-        processed, skipped, failed = ((sched.processed, sched.skipped, sched.failed)
-                                      if sched is not None else (0, 0, 0))
-        reason = ended or (sched.reason if sched is not None else None)
+        # the handlers stay until the summary is written: a signal during a
+        # long finalize must not end the run without one
         try:
-            if not (crashed and size > 1):
-                # with several ranks, Catalyst's finalize may wait for ranks that
-                # are stuck in a collective: main() aborts them all instead
-                driver.finalize()
-                finalized = True
-        finally:
-            # also when finalize fails: the counts still describe the run, and
-            # "complete" says whether they are the whole of it
-            wall = time.time() - t_start
-            log_error = perf.close_steps()
-            mine = f"{type(log_error).__name__}: {log_error}" if log_error else None
-            together = comm is not None and size > 1 and not crashed
-            if together:
-                # a shutdown every rank reaches: rank 0's summary speaks for
-                # all of them (finalize and step log on each). Not after a
-                # crash: main() aborts, and a collective could hang
-                results = comm.gather((finalized, mine), root=0)
-            else:
-                results = [(finalized, mine)]
-            if rank == 0:
-                every = all(f for f, _ in results)
-                errors = {str(r if len(results) > 1 else rank): e
-                          for r, (_, e) in enumerate(results) if e}
-            else:
-                every, errors = finalized, ({str(rank): mine} if mine else {})
+            finalized = False
+            processed, skipped, failed = ((sched.processed, sched.skipped, sched.failed)
+                                          if sched is not None else (0, 0, 0))
+            reason = ended or (sched.reason if sched is not None else None)
             try:
-                perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
-                             ended_because=reason, ranks=size, complete=not crashed and every,
-                             finalized=every, step_log_error=errors)
+                if not (crashed and size > 1):
+                    # with several ranks, Catalyst's finalize may wait for ranks that
+                    # are stuck in a collective: main() aborts them all instead
+                    driver.finalize()
+                    finalized = True
             finally:
+                # also when finalize fails: the counts still describe the run, and
+                # "complete" says whether they are the whole of it
+                wall = time.time() - t_start
+                log_error = perf.close_steps()
+                mine = f"{type(log_error).__name__}: {log_error}" if log_error else None
+                together = comm is not None and size > 1 and not crashed
                 if together:
-                    # no rank raises its own error (finalize, step log), which
-                    # aborts the job, before rank 0 has written the summary
-                    comm.Barrier()
-            if log_error is not None:
-                if crashed:
-                    # the error in flight (an agreed CatalystFailed, say) is the
-                    # one main() must see; this one is in the summary
-                    print(f"inshimtu2: cannot close the step log: {mine}", file=sys.stderr,
-                          flush=True)
+                    # a shutdown every rank reaches: rank 0's summary speaks for
+                    # all of them (finalize and step log on each). Not after a
+                    # crash: main() aborts, and a collective could hang
+                    results = comm.gather((finalized, mine), root=0)
                 else:
-                    raise log_error
+                    results = [(finalized, mine)]
+                if rank == 0:
+                    every = all(f for f, _ in results)
+                    errors = {str(r if len(results) > 1 else rank): e
+                              for r, (_, e) in enumerate(results) if e}
+                else:
+                    every, errors = finalized, ({str(rank): mine} if mine else {})
+                try:
+                    perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
+                                 ended_because=reason, ranks=size, complete=not crashed and every,
+                                 finalized=every, step_log_error=errors)
+                finally:
+                    if together:
+                        # no rank raises its own error (finalize, step log), which
+                        # aborts the job, before rank 0 has written the summary
+                        comm.Barrier()
+                if log_error is not None:
+                    if crashed:
+                        # the error in flight (an agreed CatalystFailed, say) is the
+                        # one main() must see; this one is in the summary
+                        print(f"inshimtu2: cannot close the step log: {mine}", file=sys.stderr,
+                              flush=True)
+                    else:
+                        raise log_error
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            if wake is not None:
+                if wake[2] is not None:
+                    signal.set_wakeup_fd(wake[2])
+                os.close(wake[0])
+                os.close(wake[1])
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
     failed = bcast(failed)          # rank 0's count is the run's
     return 0 if failed == 0 else 1
