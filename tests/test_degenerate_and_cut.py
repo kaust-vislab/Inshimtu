@@ -28,7 +28,7 @@ def test_unstructured_grid_cut_before_cell_types_is_not_complete(tmp_path, binar
     data = whole.read_bytes()
     cut = tmp_path / "cut.vtk"
     cut.write_bytes(data[:data.index(b"CELL_TYPES")])
-    assert legacy.complete(str(cut)) is not True
+    assert legacy.complete(str(cut)) is False
 
 
 @needs_vtk
@@ -172,3 +172,45 @@ def test_merged_image_partitions_keep_double_coordinates():
     out = blueprint._merge(pds)
     xs = {round(out.GetPoint(i)[0]) for i in range(out.GetNumberOfPoints())}
     assert {10 ** 9, 10 ** 9 + 1, 10 ** 9 + 2} <= xs
+
+
+@needs_vtk
+def test_a_string_cell_array_on_a_polyline_and_a_triangle_merges():
+    """Both partitions (a polyline, a triangle of an unstructured grid)
+    carry a string cell array 'labels' and a numeric 'id'. Converting the
+    poly data splits the polyline and drops 'labels' (strings are never passed): the
+    merge must not refuse the step for it, and 'id' must come through."""
+    from vtkmodules.vtkCommonCore import vtkIntArray, vtkPoints, vtkStringArray
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPartitionedDataSet, vtkPolyData
+    from inshimtu2 import blueprint
+
+    def part(kind, n):
+        pd = vtkPolyData()
+        pts = vtkPoints()
+        for i in range(n):
+            pts.InsertNextPoint(i, i % 2, 0)
+        pd.SetPoints(pts)
+        ca = vtkCellArray()
+        ca.InsertNextCell(n, list(range(n)))
+        getattr(pd, kind)(ca)
+        labels = vtkStringArray()
+        labels.SetName("labels")
+        labels.InsertNextValue("a")
+        ids = vtkIntArray()
+        ids.SetName("id")
+        ids.InsertNextValue(7)
+        pd.GetCellData().AddArray(labels)
+        pd.GetCellData().AddArray(ids)
+        return pd
+    from vtkmodules.vtkCommonDataModel import VTK_TRIANGLE, vtkUnstructuredGrid
+    tri = part("SetPolys", 3)
+    ug = vtkUnstructuredGrid()                 # beside another grid: the poly data is converted
+    ug.SetPoints(tri.GetPoints())
+    ug.InsertNextCell(VTK_TRIANGLE, 3, [0, 1, 2])
+    for i in range(tri.GetCellData().GetNumberOfArrays()):
+        ug.GetCellData().AddArray(tri.GetCellData().GetAbstractArray(i))
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, part("SetLines", 3))
+    pds.SetPartition(1, ug)
+    out = blueprint._merge(pds)
+    assert out.GetCellData().GetArray("id") is not None

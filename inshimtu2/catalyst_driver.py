@@ -1,5 +1,6 @@
 """Hand data to ParaView Catalyst 2 through its Python bindings."""
 import os
+import sys
 import time
 
 from . import blueprint
@@ -64,6 +65,26 @@ def _paraview_pipelines():
     return helper if helper.IsInitialized() else None
 
 
+# top-level modules ParaView's Catalyst loads in its own Python before it
+# imports the scripts (besides the ones loaded here too)
+_CATALYST_LOADS = ("catalyst", "catalyst_conduit", "conduit", "paraview", "vtk", "vtkmodules",
+                   "numpy")
+
+
+def _shadowed(script):
+    """Why ParaView would not run ``script``, or None. It imports a script
+    as a module named after its file (s.py: "s"); a module of that name
+    already loaded in its Python (the standard library's signal or json,
+    Catalyst's own "catalyst") is what it gets instead, and ParaView reports
+    the script registered all the same. Its Python is not this one, so what
+    is loaded here, Python's built-ins and Catalyst's packages stand for it."""
+    name = os.path.splitext(os.path.basename(script))[0]
+    if name in sys.modules or name in sys.builtin_module_names or name in _CATALYST_LOADS:
+        return (f"Catalyst would not run the script {script}: ParaView imports it as the "
+                f"module {name!r}, which is already a module it has loaded; rename the script")
+    return None
+
+
 def _check_registered(scripts, before):
     """Raise ScriptNotLoaded unless every script was registered. ParaView's
     own list where this process can see it (its scripts are named scriptN);
@@ -71,10 +92,12 @@ def _check_registered(scripts, before):
     one there before and after was there when Catalyst looked."""
     helper = _paraview_pipelines()
     for i, (s, was) in enumerate(zip(scripts, before)):
+        # the same file after initialize as before it (one there before and
+        # after was there when Catalyst looked); and, where this process can
+        # see ParaView's own list, in it
+        ok = was is not None and _identity(s) == was
         if helper is not None:
-            ok = helper.GetPipeline(f"script{i}") is not None
-        else:
-            ok = was is not None and _identity(s) == was
+            ok = ok and helper.GetPipeline(f"script{i}") is not None
         if not ok:
             raise ScriptNotLoaded(f"Catalyst did not load the script {s} (it was missing, or "
                                   "replaced, when Catalyst started): no step would run it")
@@ -102,18 +125,32 @@ class Driver:
         # precedence over the environment; Catalyst 2.0 ignores it.
         node["catalyst/async/enabled"] = 0
         scripts = [os.path.abspath(s) for s in scripts]
+        if implementation == "paraview":
+            for s in scripts:
+                why = _shadowed(s)
+                if why:
+                    raise ScriptNotLoaded(why)
         before = [_identity(s) for s in scripts]
         self.catalyst.initialize(node)
         self._held = None
         self.implementation_path = self._about()
         try:
             _check_registered(scripts, before)
-        except ScriptNotLoaded:
+            problem = None
+        except ScriptNotLoaded as e:
+            problem = e
+        # every rank decides together: one rank finalizing alone could wait
+        # in the scripts' catalyst_finalize for ranks that went on
+        if comm is not None and comm.Get_size() > 1:
+            bad = [p for p in comm.allgather(str(problem) if problem else None) if p]
+            if bad and problem is None:
+                problem = ScriptNotLoaded(f"{bad[0]} (on another rank)")
+        if problem is not None:
             try:
                 self.catalyst.finalize(self.conduit.Node())
             except Exception:  # the run ends with the setup error either way
                 pass
-            raise
+            raise problem
 
     def _about(self):
         about = self.conduit.Node()

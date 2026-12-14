@@ -109,9 +109,50 @@ def test_the_summary_is_written_when_the_step_log_cannot_close(tmp_path):
     assert s["finalized"] is True and s["ended_because"] == "done file"
 
 
-def test_a_second_launch_with_the_same_perf_dir_is_refused(tmp_path):
-    """It would clear the first launch's records and write over them."""
+def _flock_works(d):
+    import fcntl
+    import os
+    f = os.path.join(d, "probe")
+    with open(f, "a") as a, open(f, "a") as b:
+        try:
+            fcntl.flock(a, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False                     # (ENOLCK on some network file systems)
+        try:
+            fcntl.flock(b, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False                     # not exclusive between two opens
+        except BlockingIOError:
+            return True
+        finally:
+            os.remove(f)
+
+
+def test_a_second_launch_with_the_same_perf_dir_is_refused(tmp_path, monkeypatch):
+    """It would clear the first launch's records and write over them. (Where
+    the file system has no flock, one held per file is stood in for it: the
+    refusal is what is tested here.)"""
+    from inshimtu2 import perf
     from inshimtu2.perf import PerfLog
+    if not _flock_works(str(tmp_path)):
+        import fcntl
+        import os
+        held = {}
+
+        def flock(f, op):
+            key = os.fstat(f.fileno()).st_ino
+            if op & fcntl.LOCK_EX:
+                if held.get(key, f) is not f:
+                    raise BlockingIOError(11, "Resource temporarily unavailable")
+                held[key] = f
+        real_close = perf.PerfLog.summary
+
+        def summary(self, **kw):
+            try:
+                return real_close(self, **kw)
+            finally:
+                held.clear()
+        monkeypatch.setattr(perf.fcntl, "flock", flock)
+        monkeypatch.setattr(perf.PerfLog, "summary", summary)
     first = PerfLog(str(tmp_path))
     first.step(step=1)
     with pytest.raises(RuntimeError, match="own --perf-dir"):
@@ -262,3 +303,23 @@ def test_the_metadata_is_readable_by_its_owner_only(tmp_path):
         os.umask(old)
     mode = stat.S_IMODE(os.stat(tmp_path / "inshimtu_timers" / "metadata.json").st_mode)
     assert mode == 0o600
+
+
+def test_rank_0_stops_when_another_rank_cannot_start(tmp_path):
+    """Rank 0 was fine; rank 1 could not open its tree: rank 0 hears it in
+    the allgather and stops too, before the barrier other ranks never reach."""
+    met = []
+
+    class Comm:
+        def allgather(self, obj):
+            return [obj, "cannot use /x/steps (rank 1)"]
+
+        def bcast(self, obj, root=0):
+            return obj
+
+        def Barrier(self):
+            met.append(1)
+    with pytest.raises(RuntimeError, match="rank 1"):
+        PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
+    assert met == []
+    PerfLog(str(tmp_path)).summary(processed=0)          # (its lock was let go)

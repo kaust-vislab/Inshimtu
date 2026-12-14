@@ -16,9 +16,11 @@ else from the order of arrival. The time comes from the named group ``time``, if
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
+import sys
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -243,10 +245,48 @@ def _complete(f):
     return True
 
 
+# errors that say a path is not there, or leads nowhere (a link to nothing, a
+# link loop): not an input. Any other is not taken for "nothing there"
+_NOT_THERE = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
+class ListingError(OSError):
+    """The watched directory (or a subdirectory) could not be listed: not
+    the same as finding nothing there."""
+
+
+def _gone(path):
+    """Whether ``path`` is no longer an input: not there, or not a regular
+    file (a dangling link, a directory, a FIFO). Any other error (EACCES,
+    ESTALE, EIO) tells nothing: it is not taken for gone."""
+    try:
+        return not stat.S_ISREG(os.stat(path).st_mode)
+    except OSError as e:
+        return e.errno in _NOT_THERE
+
+
+def _start_generation(path):
+    """The generation of a file there at the start; None if it went, or was
+    rewritten while its pieces were listed: either way one there later is
+    new. Any other error stops the start (ListingError): a file there that
+    cannot be told apart later would be taken for new, or for old, at random."""
+    try:
+        return _generation(path)
+    except OSError as e:
+        if e.errno is None or e.errno in _NOT_THERE:
+            return None
+        raise ListingError(e.errno, f"cannot look at {path}: {e.strerror}", path) from e
+
+
 class Watcher:
     def __init__(self, directory, pattern, *, settle=0.0, marker=None, existing=False,
-                 recursive=False, clock=time.time):
+                 recursive=False, clock=time.time, strict=False, report=None):
         self.directory = directory
+        # strict (replay): a listing error ends the run; otherwise a pass
+        # that cannot list is skipped (reported once), never read as empty
+        self.strict = strict
+        self.report = report or (lambda m: print(f"inshimtu2: {m}", file=sys.stderr, flush=True))
+        self._listing_failed = None
         self.rx = re.compile(pattern)
         self.settle = settle
         self.marker = marker
@@ -266,19 +306,22 @@ class Watcher:
         self._found_no = {}          # path -> the number of its current discovery
         self.vanished_found = {}     # path -> that number, for what vanished() reported
         self._pending = set()        # found, not handed out yet (see vanished())
+        self._went = set()           # ... and missing from a listing since (gone then)
         self._last = {}              # path -> signature at the previous scan
         self._changed_at = {}        # path -> when we last saw that signature change
+        self._settle_of = {}         # path -> the settle time its last check asked
         self._arrival_step = {}      # path -> step, when the name carries none
         self._arrivals = 0
         self._marker_used = {}       # path -> marker signature that released it last
         self._marker_seen = {}
+        # (what is there at the start must be known: a listing or stat error
+        # here stops the run, see ListingError and _start_generation)
         if existing:
             for path, name in self._candidates():
                 if self.rx.fullmatch(name):
-                    try:
-                        self._at_start[path] = _generation(path)
-                    except OSError:
-                        continue             # gone already: one there later is new
+                    gen = _start_generation(path)
+                    if gen is not None:      # (gone already: one there later is new)
+                        self._at_start[path] = gen
 
         else:
             # Files already there are not new. A snapshot, not an mtime test, so
@@ -286,10 +329,10 @@ class Watcher:
             for path, name in self._candidates():
                 m = self.rx.fullmatch(name)
                 if m:
-                    try:
-                        self.done[path] = _generation(path)
-                    except OSError:
+                    gen = _start_generation(path)
+                    if gen is None:
                         continue
+                    self.done[path] = gen
                     if marker:
                         # its marker is old too: a replacement needs a new one
                         step = self._name_step(m)
@@ -308,26 +351,40 @@ class Watcher:
         device: opening one could block the scan for good."""
         recursive = self.recursive if recursive is None else recursive
         dirs = [self.directory]
+        out = []
         while dirs:
             d = dirs.pop()
             try:
                 entries = list(os.scandir(d))
-            except OSError:              # gone, or not readable: nothing there
-                continue
+            except OSError as e:
+                # not there (yet, or a subdirectory removed during the scan):
+                # nothing in it. Any other error is not "empty"
+                if e.errno in _NOT_THERE:
+                    continue
+                raise ListingError(e.errno, f"cannot list {d}: {e.strerror}", d) from e
             for e in entries:
                 try:
                     if recursive and e.is_dir(follow_symlinks=False):
                         dirs.append(e.path)
                     elif e.is_file():
-                        yield e.path, e.name
-                except OSError:
-                    continue
+                        out.append((e.path, e.name))
+                except OSError as err:
+                    if err.errno in _NOT_THERE:
+                        continue         # (went during the scan)
+                    raise ListingError(err.errno, f"cannot look at {e.path}: {err.strerror}",
+                                       e.path) from err
+        return out
 
     def _matches(self):
-        out = []
+        """(matches, rewritten, listed_at): the matching paths not handed out
+        (or handed out and rewritten since: those are in ``rewritten`` too),
+        and when the listing saw them. Changes nothing (scan() records)."""
         # name order (numbers by value), so files without a step in the name
         # are numbered and processed in the order their names give
-        for path, name in sorted(self._candidates(), key=lambda c: _natural(c[0])):
+        listing = sorted(self._candidates(), key=lambda c: _natural(c[0]))
+        listed_at = self.clock()             # when these files were seen
+        out, rewritten = [], []
+        for path, name in listing:
             m = self.rx.fullmatch(name)
             if not m:
                 continue
@@ -339,11 +396,26 @@ class Watcher:
                     continue
                 # rewritten since we handed it out (a simulation that overwrites
                 # its output each step, or only its pieces): it is a new file
-                del self.done[path]
-                self._first_seen.pop(path, None)
-                self._arrival_step.pop(path, None)
+                rewritten.append(path)
             out.append((path, m))
-        return out
+        return out, rewritten, listed_at
+
+    def _listed(self):
+        """_matches(), or None when the directory could not be listed (strict:
+        the error is raised; otherwise reported once, and this pass skipped)."""
+        try:
+            got = self._matches()
+        except ListingError as e:
+            if self.strict:
+                raise
+            if self._listing_failed != str(e):
+                self._listing_failed = str(e)
+                self.report(f"{e} (looking again next pass)")
+            return None
+        if self._listing_failed is not None:
+            self._listing_failed = None
+            self.report(f"{self.directory} can be listed again")
+        return got
 
     # -- readiness ---------------------------------------------------------
     def _signature(self, files):
@@ -413,32 +485,54 @@ class Watcher:
             self._last[path] = sig
             self._changed_at[path] = self.clock()
             return False, pieces, sig
+        self._settle_of[path] = settle
         return self.clock() - self._changed_at[path] >= settle, pieces, sig
 
     def scan(self, *, force=False):
         """Return newly ready items, sorted by step. ``force`` skips the
         stability wait (not the completeness checks): used for replay."""
-        now = self.clock()
         ready = []
         # a file handed out that is gone now: one put there later is new, even
         # with the same inode, size and time (a freed inode reused within one
         # tick of the file system's clock)
-        for path in [p for p in self.done if not os.path.isfile(p)]:
+        for path in [p for p in self.done if _gone(p)]:
             self.forget(path)
-        for path, m in self._matches():
+        listed = self._listed()
+        if listed is None:
+            return []
+        matches, rewritten, now = listed
+        # a pending file a whole listing did not show went: that one is gone,
+        # though a new file may be there by the time vanished() looks
+        self._went |= self._pending - {path for path, _m in matches}
+        for path in rewritten:
+            # a new generation of a handed-out file: a new discovery, not
+            # one there at the start
+            del self.done[path]
+            self._first_seen.pop(path, None)
+            self._arrival_step.pop(path, None)
+            self._found_at_start.discard(path)
+        for path, m in matches:
             if path not in self._first_seen:
+                # discovered now (when the listing saw it). There at the
+                # start (--existing): not an arrival while it is that file
                 self._first_seen[path] = now
-                start = self._at_start.pop(path, None)
-                try:
-                    unchanged = start is not None and _generation(path) == start
-                except OSError:
-                    unchanged = False
-                if unchanged:
+                if path in self._at_start:
                     self._found_at_start.add(path)
                 else:
                     self.last_discovery = now
                 self.found += 1
                 self._found_no[path] = self.found
+            if path in self._found_at_start:
+                # still the start-up generation? Replaced while pending (or
+                # completed in place) is an arrival, whenever it happens
+                try:
+                    same = _generation(path) == self._at_start[path]
+                except OSError:
+                    same = True              # (cannot tell now: next pass)
+                if not same:
+                    self._found_at_start.discard(path)
+                    del self._at_start[path]
+                    self.last_discovery = now
             self._pending.add(path)
             step = self._step(m, path)
             if force:
@@ -461,7 +555,10 @@ class Watcher:
             self._pending.discard(path)
             self._last.pop(path, None)
             ready_at = self.clock()
-            complete_at = self._changed_at.pop(path, ready_at)
+            # complete: unchanged since it last changed, for the settle time
+            # (when it was first seen ready, not when a later scan got to it)
+            complete_at = min(ready_at, self._changed_at.pop(path, ready_at)
+                              + self._settle_of.pop(path, 0.0))
             if path in self._marker_seen:
                 self._marker_used[path] = self._marker_seen.pop(path)
             ready.append(Item(path=path, step=step, time=_number(m.groupdict().get("time")),
@@ -470,7 +567,9 @@ class Watcher:
                               first_seen=self._first_seen[path], ready_at=ready_at,
                               complete_at=complete_at,
                               found=self._found_no.get(path, 0),
-                              at_start=path in self._found_at_start,
+                              # handed out as the start-up generation itself
+                              at_start=(path in self._found_at_start
+                                        and self._at_start.pop(path, None) is not None),
                               pieces=pieces,
                               stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
@@ -483,6 +582,7 @@ class Watcher:
         self._first_seen.pop(path, None)
         self._found_no.pop(path, None)       # a file there later is another discovery
         self._found_at_start.discard(path)
+        self._at_start.pop(path, None)
         self._arrival_step.pop(path, None)
 
     def _complete_only(self, path, step=None):
@@ -523,29 +623,43 @@ class Watcher:
         return self._arrival_step[path]
 
     def waiting(self):
-        """Paths that match but are not ready yet."""
-        return [p for p, _m in self._matches()]
+        """Paths that match but are not ready yet. (If the directory cannot
+        be listed now: the ones found and still pending, so a drain does
+        not end on a listing that failed.)"""
+        listed = self._listed()
+        if listed is None:
+            return sorted(self._pending)
+        return [p for p, _m in listed[0]]
 
     def found_no(self, path):
         """The number of the discovery of what is at ``path`` now (0: none)."""
         return self._found_no.get(path, 0)
 
     def waiting_steps(self):
-        """The steps of the files that match but are not ready yet."""
-        return [self._step(m, p) for p, m in self._matches()]
+        """The steps of the files that match but are not ready yet (as
+        waiting())."""
+        listed = self._listed()
+        if listed is None:
+            return [self._step(self.rx.fullmatch(os.path.basename(p)), p)
+                    for p in sorted(self._pending)]
+        return [self._step(m, p) for p, m in listed[0]]
 
     def vanished(self):
         """Files found but never handed out that are no longer there, each
         reported once: they were never visualized."""
         # (an input is a regular file, or a link to one, as found: one that
         # is now a dangling link, a directory or a FIFO is gone too)
-        gone = sorted(p for p in self._pending if not os.path.isfile(p))
+        # (an error other than "not there" is not taken for gone: _gone)
+        gone = sorted(p for p in self._pending if p in self._went or _gone(p))
+        self._went.clear()
         for p in gone:
             self._pending.discard(p)
             self.vanished_found[p] = self._found_no.pop(p, 0)
             self._found_at_start.discard(p)
+            self._at_start.pop(p, None)      # a file there later is new
             self._first_seen.pop(p, None)
             self._arrival_step.pop(p, None)  # a later file there is a new arrival
             self._last.pop(p, None)
             self._changed_at.pop(p, None)
+            self._settle_of.pop(p, None)
         return gone

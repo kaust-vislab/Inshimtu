@@ -65,7 +65,7 @@ def _run(monkeypatch, watcher_cls, args, on_execute=None, on_read=None):
 
     class Sched(cli.Schedule):
         def __init__(self, **kw):
-            super().__init__(**kw)
+            super().__init__(record=True, **kw)
             box["s"] = self
 
     def read(path, rank=0, size=1):

@@ -468,6 +468,9 @@ def test_signal_stops_cleanly(tmp_path, sig, behind_launcher):
     assert proc.returncode in ok, out
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 1 and sig in s["ended_because"]
+    # (the launcher's exit code may be the signal's: the summary says the
+    # run itself finished cleanly)
+    assert s["finalized"] is True and s["complete"] is True, s
 
 
 def test_multiblock_whose_blocks_cannot_be_read_is_a_failure(tmp_path):

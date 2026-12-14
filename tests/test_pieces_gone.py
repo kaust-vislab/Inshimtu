@@ -15,6 +15,24 @@ def _done(tmp_path):
     (tmp_path / "done").write_text("")
 
 
+SCANS = 200      # a budget: past it, the event never came (the test fails, not hangs)
+
+
+def _budget(monkeypatch):
+    """Fail the run, with what was seen, if the watcher scans SCANS times
+    without the test's event having ended it."""
+    real = watch.Watcher.scan
+    n = {"scans": 0}
+
+    def scan(self, **kw):
+        n["scans"] += 1
+        if n["scans"] > SCANS:
+            raise AssertionError(f"{SCANS} scans and the tested event never happened "
+                                 f"(pending: {sorted(self._pending)}, done: {sorted(self.done)})")
+        return real(self, **kw)
+    monkeypatch.setattr(watch.Watcher, "scan", scan)
+
+
 class _FakeData:
     def IsA(self, name):
         return False
@@ -33,6 +51,7 @@ def _pvti(d, name, *pieces):
 
 def _real_run(tmp_path, monkeypatch, args, on_execute=None, on_read=None):
     executed = []
+    _budget(monkeypatch)
 
     class FakeDriver:
         implementation_path = None

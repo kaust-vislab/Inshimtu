@@ -35,6 +35,9 @@ class FakeComm:
     def py2f(self):
         return 91
 
+    def Get_size(self):
+        return 1
+
 
 @pytest.fixture
 def make(monkeypatch):
@@ -344,14 +347,60 @@ def test_paraview_says_which_scripts_it_registered(tmp_path):
         pytest.skip("needs pvpython, Catalyst Python bindings and INSHIMTU_CATALYST_LIB")
     there = tmp_path / "s.py"
     there.write_text("def catalyst_execute(info):\n    pass\n")
-    code = ("import sys; sys.path.insert(0, %r)\n"
-            "from inshimtu2.catalyst_driver import Driver, ScriptNotLoaded\n"
-            "import os\n"
-            "Driver([%r], search_path=os.environ['INSHIMTU_CATALYST_LIB']).finalize()\n"
-            "try:\n"
-            "    Driver([%r, %r], search_path=os.environ['INSHIMTU_CATALYST_LIB'])\n"
-            "except ScriptNotLoaded as e:\n"
-            "    print('refused:', e)\n") % (ROOT, str(there), str(there), str(tmp_path / "no.py"))
-    out = subprocess.run([pvpython, "-c", code], capture_output=True, text=True, timeout=120)
-    assert out.returncode == 0, out.stderr
-    assert "refused:" in out.stdout and "no.py" in out.stdout
+
+    def fresh(*scripts):
+        # each in a process of its own: the check is tried on a Catalyst
+        # initialized once, as in a run
+        code = ("import sys; sys.path.insert(0, %r)\n"
+                "from inshimtu2.catalyst_driver import Driver, ScriptNotLoaded, _paraview_pipelines\n"
+                "import os\n"
+                "try:\n"
+                "    Driver(%r, search_path=os.environ['INSHIMTU_CATALYST_LIB']).finalize()\n"
+                "    print('loaded; ParaView list seen:', _paraview_pipelines() is not None)\n"
+                "except ScriptNotLoaded as e:\n"
+                "    print('refused:', e)\n") % (ROOT, [str(x) for x in scripts])
+        out = subprocess.run([pvpython, "-c", code], capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0, out.stderr
+        return out.stdout
+    assert "loaded" in fresh(there)
+    out = fresh(there, tmp_path / "no.py")
+    assert "refused:" in out and "no.py" in out
+
+
+@pytest.mark.parametrize("name", ["catalyst", "signal", "json", "sys"])
+def test_a_script_named_like_a_loaded_module_is_refused(make, tmp_path, name):
+    """ParaView imports a script as a module named after its file: a module
+    of that name already loaded runs instead (probed with ParaView 6.2.1:
+    signal.py and catalyst.py "registered", and never ran)."""
+    from inshimtu2 import catalyst_driver
+    script = tmp_path / f"{name}.py"
+    script.write_text("def catalyst_execute(info):\n    pass\n")
+    fake = FakeCatalyst()
+    with pytest.raises(catalyst_driver.ScriptNotLoaded, match="rename"):
+        make(fake, scripts=[str(script)])
+    assert not [c for c in fake.calls if c[0] == "initialize"]
+
+
+def test_a_script_named_like_no_loaded_module_is_taken(make, tmp_path):
+    script = tmp_path / "my_pipeline_7.py"
+    script.write_text("")
+    make(FakeCatalyst(), scripts=[str(script)])
+
+
+def test_a_script_missing_on_another_rank_stops_every_rank(make, tmp_path):
+    """Every rank finalizes together: one rank alone would wait in the
+    scripts' catalyst_finalize for ranks that went on."""
+    from inshimtu2 import catalyst_driver
+    script = tmp_path / "s.py"
+    script.write_text("")
+
+    class TwoRanks(FakeComm):
+        def Get_size(self):
+            return 2
+
+        def allgather(self, mine):
+            return [mine, "Catalyst did not load the script s.py"]
+    fake = FakeCatalyst()
+    with pytest.raises(catalyst_driver.ScriptNotLoaded, match="another rank"):
+        make(fake, scripts=[str(script)], comm=TwoRanks())
+    assert fake.calls[-1][0] == "finalize"

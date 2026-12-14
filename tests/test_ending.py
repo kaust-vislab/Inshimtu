@@ -31,6 +31,50 @@ def test_done_file_touched_when_it_already_existed(tmp_path):
     assert e.check() is not None
 
 
+def test_a_pid_not_running_at_the_start_is_an_error():
+    from inshimtu2.ending import StopConditionError
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    with pytest.raises(StopConditionError, match="no such process"):
+        Ending(pid=p.pid)
+
+
+def test_a_pid_given_to_another_process_later_counts_as_exited(monkeypatch):
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        e = Ending(pid=p.pid)
+        assert e.check() is None
+        # the simulation exited, and the number went to a new process
+        monkeypatch.setattr(ending_mod, "_start_time", lambda pid: b"0")
+        assert "exited" in e.check()
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_done_file_rewritten_with_its_old_time_ends(tmp_path):
+    """cp -p, touch -r, rsync -t: the time is kept, the change time is not."""
+    d = tmp_path / "done"
+    d.write_text("stale")
+    st = os.stat(d)
+    e = Ending(done=str(d))
+    time.sleep(0.01)
+    d.write_text("fresh")
+    os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert e.check() is not None
+
+
+def test_a_relative_done_file_does_not_move_with_the_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    e = Ending(done="done")
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    (tmp_path / "elsewhere" / "done").write_text("")
+    assert e.check() is None
+    (tmp_path / "done").write_text("")
+    assert e.check() is not None
+
+
 def test_pid_exit():
     p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     e = Ending(pid=p.pid)
@@ -137,21 +181,26 @@ import time  # noqa: E402
 FAKE_SQUEUE = """#!/bin/sh
 echo "$@" >> "$FAKE_SQUEUE_LOG"
 case "$FAKE_SQUEUE_MODE" in
-  running) echo RUNNING ;;
-  pending) echo PENDING ;;
-  completed) echo COMPLETED ;;
-  failed) echo FAILED ;;
-  stopped) echo STOPPED ;;
-  held) echo RESV_DEL_HOLD ;;
+  running) echo "123|RUNNING" ;;
+  pending) echo "123|PENDING" ;;
+  completed) echo "123|COMPLETED" ;;
+  failed) echo "123|FAILED" ;;
+  stopped) echo "123|STOPPED" ;;
+  held) echo "123|RESV_DEL_HOLD" ;;
+  revoked) echo "123|REVOKED" ;;
   empty) ;;
   gone) echo "slurm_load_jobs error: Invalid job id specified" >&2; exit 1 ;;
   broken) echo "slurm_load_jobs error: Unable to contact slurm controller" >&2; exit 1 ;;
   step) echo "  123.4" ;;
-  step_later) case "$*" in *--steps*) ;; *) echo RUNNING ;; esac ;;
-  step_never) case "$*" in *--steps*) ;; *) echo COMPLETED ;; esac ;;
-  filtered) [ -n "$SQUEUE_STATES$SQUEUE_USERS" ] || echo RUNNING ;;
-  array) printf 'COMPLETED\nRUNNING\n' ;;
-  array_done) printf 'COMPLETED\nFAILED\n' ;;
+  step_later) case "$*" in *--steps*) ;; *) echo "123|RUNNING" ;; esac ;;
+  step_never) case "$*" in *--steps*) ;; *) echo "123|COMPLETED" ;; esac ;;
+  filtered) [ -n "$SQUEUE_STATES$SQUEUE_USERS" ] || echo "123|RUNNING" ;;
+  array) printf '123_1|COMPLETED\n123_2|RUNNING\n' ;;
+  array_done) printf '123_1|COMPLETED\n123_2|FAILED\n' ;;
+  # squeue -M prints a header per cluster, even with -h
+  cluster) printf 'CLUSTER: c\n123|COMPLETED\n' ;;
+  cluster_step) case "$*" in *--steps*) echo "CLUSTER: c" ;; *) printf 'CLUSTER: c\n123|RUNNING\n' ;; esac ;;
+  other_job) echo "1234|COMPLETED" ;;
   slow) exec sleep 60 ;;      # exec: the process timed out is the one waiting
 esac
 """
@@ -165,10 +214,15 @@ def squeue(tmp_path, monkeypatch):
     exe.write_text(FAKE_SQUEUE)
     exe.chmod(0o755)
     # accounting: knows no step unless a test says so ("absent": none to ask)
-    (bin_dir / "sacct").write_text('#!/bin/sh\ncase "$FAKE_SACCT" in\n'
-                                   '  absent) exit 1 ;;\n  ?*) echo "123.1|$FAKE_SACCT" ;;\nesac\n')
+    # (FAKE_SACCT_JOB: what it knows of job 123 itself)
+    (bin_dir / "sacct").write_text('#!/bin/sh\necho "sacct $*" >> "$FAKE_SQUEUE_LOG"\n'
+                                   '[ -n "$FAKE_SACCT_JOB" ] && echo "123|$FAKE_SACCT_JOB"\n'
+                                   'case "$FAKE_SACCT" in\n'
+                                   '  absent) exit 1 ;;\n  ?*) echo "123.1|$FAKE_SACCT" ;;\nesac\n'
+                                   'exit 0\n')
     (bin_dir / "sacct").chmod(0o755)
-    monkeypatch.delenv("FAKE_SACCT", raising=False)
+    for v in ("FAKE_SACCT", "FAKE_SACCT_JOB", "SLURM_CLUSTERS"):
+        monkeypatch.delenv(v, raising=False)
     log = tmp_path / "squeue.log"
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_SQUEUE_LOG", str(log))
@@ -203,12 +257,83 @@ def test_slurm_job_active_keeps_watching(squeue, mode):
     assert Ending(slurm_job="123").check() is None
 
 
-@pytest.mark.parametrize("mode,word", [("completed", "COMPLETED"), ("failed", "FAILED"),
-                                       ("empty", "gone"), ("gone", "gone")])
+@pytest.mark.parametrize("mode,word", [("completed", "COMPLETED"), ("failed", "FAILED")])
 def test_slurm_job_finished_ends(squeue, mode, word):
     squeue(mode)
     r = Ending(slurm_job="123").check()
     assert r is not None and word in r
+
+
+@pytest.mark.parametrize("mode", ["empty", "gone"])
+def test_a_job_squeue_listed_and_no_longer_lists_is_gone(squeue, mode):
+    e = Ending(slurm_job="123", slurm_every=0)
+    assert e.check() is None
+    squeue(mode)
+    assert "gone" in e.check()
+
+
+@pytest.mark.parametrize("mode", ["empty", "gone", "other_job"])
+def test_a_job_neither_squeue_nor_sacct_knows_is_an_error_not_the_end(squeue, mode):
+    """A wrong number, a job on another cluster, or one this user may not
+    see (PrivateData): not "ended" with nothing processed."""
+    from inshimtu2.ending import StopConditionError
+    squeue(mode)
+    with pytest.raises(StopConditionError, match="not known"):
+        Ending(slurm_job="123").check()
+
+
+def test_a_job_that_ended_before_the_first_look_ends_as_accounting_says(squeue, monkeypatch):
+    squeue("empty")
+    monkeypatch.setenv("FAKE_SACCT_JOB", "COMPLETED")
+    assert "COMPLETED" in Ending(slurm_job="123").check()
+    monkeypatch.setenv("FAKE_SACCT_JOB", "RUNNING")      # (squeue cannot see it: wait)
+    assert Ending(slurm_job="123").check() is None
+
+
+def test_a_revoked_job_is_running_elsewhere_not_ended(squeue):
+    squeue("revoked")
+    assert Ending(slurm_job="123").check() is None
+
+
+def test_squeue_cluster_header_is_not_a_state(squeue):
+    squeue("cluster")
+    assert "COMPLETED" in Ending(slurm_job="123").check()
+
+
+def test_squeue_cluster_header_is_not_a_step(squeue):
+    """The header alone (no step rows) is not the step running: it is still
+    to come, and its job is running."""
+    squeue("cluster_step")
+    e = Ending(slurm_job="123.1", slurm_every=0)
+    assert e.check() is None and e._step_seen is False
+
+
+def test_the_cluster_asked_is_the_same_for_squeue_and_sacct(squeue, monkeypatch):
+    monkeypatch.setenv("SLURM_CLUSTERS", "c")
+    squeue("step_later")
+    Ending(slurm_job="123.1").check()
+    calls = squeue.log.read_text().splitlines()
+    assert len(calls) == 3 and all("--clusters=c" in c.split() for c in calls), calls
+    assert calls[1].startswith("sacct ")
+
+
+def test_several_clusters_are_refused(squeue, monkeypatch):
+    from inshimtu2.ending import StopConditionError
+    monkeypatch.setenv("SLURM_CLUSTERS", "a,b")
+    with pytest.raises(StopConditionError, match="one cluster"):
+        Ending(slurm_job="123")
+
+
+@pytest.mark.parametrize("job", ["l23", "123.", "123 ", "-1", "123.4.5", "*"])
+def test_a_malformed_slurm_job_is_refused(squeue, job):
+    from inshimtu2.ending import StopConditionError
+    with pytest.raises(StopConditionError, match="not a Slurm job"):
+        Ending(slurm_job=job)
+
+
+@pytest.mark.parametrize("job", ["123", "123_4", "123+1", "123.4", "123.batch", "123_4.0"])
+def test_slurm_job_ids_of_every_kind_are_taken(squeue, job):
+    Ending(slurm_job=job)
 
 
 def test_squeue_failure_is_not_the_end(squeue):
@@ -275,6 +400,13 @@ def test_squeue_is_asked_at_most_every_slurm_every_seconds(squeue):
     squeue("completed")
     assert e.check() is not None
     assert len(squeue.log.read_text().splitlines()) == 2
+
+
+def test_squeue_asks_every_partition(squeue):
+    """Without --all, squeue hides jobs in hidden partitions: the job would
+    never be listed."""
+    Ending(slurm_job="123").check()
+    assert "--all" in squeue.log.read_text().split()
 
 
 def test_squeue_hanging_is_not_the_end(squeue, monkeypatch):

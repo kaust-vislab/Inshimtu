@@ -83,11 +83,14 @@ from inshimtu2 import cli  # noqa: E402
 
 def _handed_item(**kw):
     """An Item as the watcher hands it out: with the generation of each of
-    its files that is there."""
+    its files that is there (the ones a test's hook recorded at hand-out
+    are kept: the file may have been replaced since)."""
     from inshimtu2 import watch
     from inshimtu2.watch import file_generation
     it = watch.Item(**kw)                    # (as patched by a test)
     for f in [it.path] + list(it.pieces):
+        if f in it.stats:
+            continue
         try:
             it.stats[f] = file_generation(f)
         except OSError:
@@ -380,15 +383,6 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
         def waiting_steps(self):
             return list(self._waiting)
 
-        def pending(self):
-            return self.waiting()
-
-        def waiting_pieces(self):
-            return set()
-
-        def forget(self, path):
-            pass
-
         def vanished(self):
             # (an optional third entry per scan: steps gone since it)
             gone, self._gone = getattr(self, "_gone", []), []
@@ -492,10 +486,20 @@ def test_a_rewritten_file_runs_as_its_new_generation(tmp_path, monkeypatch, when
     """The old generation is not run (nor counted as failed); the new one,
     found again, is."""
     (tmp_path / "s_1.vti").write_text("old")
-    read = _rewrite_once(tmp_path, monkeypatch, when)
+    rewrite = _rewrite_once(tmp_path, monkeypatch, when)
+    seen = []
+
+    def read(path, rank=0, size=1):
+        seen.append(open(path).read())       # what the reader opens
+        return rewrite(path, rank, size)
     rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([1], []), ([], [])],
                                  "--replay", read=read)
     assert executed == [1] and rc == 0
+    # the run that counted read the new generation; after hand-out, the
+    # stale hand-off is never read at all
+    assert seen[-1] == "a new generation"
+    if when == "after hand-out":
+        assert seen == ["a new generation"], seen
 
 
 def test_replay_keeps_step_order_when_a_step_is_rewritten(tmp_path, monkeypatch):
@@ -760,7 +764,7 @@ def test_a_setup_failure_still_writes_a_summary(tmp_path):
     import json
     (tmp_path / "w").write_text("not a directory")
     perf = tmp_path / "perf"
-    with pytest.raises(OSError):
+    with pytest.raises(SystemExit, match="not a directory"):
         cli.main(["--watch", str(tmp_path / "w"), "--pattern", "x", "--script", __file__,
                   "--perf-dir", str(perf), "--quiet", "--mpi", "off", "--replay"])
     s = json.loads((perf / "inshimtu_timers" / "summary.json").read_text())
@@ -813,6 +817,7 @@ def test_missing_bindings_write_a_summary_and_say_what_is_missing(tmp_path, monk
         raise catalyst_driver.MissingBindings("inshimtu2 needs Catalyst 2 ... CATALYST_WRAP_PYTHON")
     monkeypatch.setattr(catalyst_driver, "_import_catalyst", missing)
     monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    (tmp_path / "w").mkdir()
     perf = tmp_path / "perf"
     with pytest.raises(SystemExit, match="CATALYST_WRAP_PYTHON"):
         cli.main(["--watch", str(tmp_path / "w"), "--pattern", "x", "--script", __file__,
@@ -946,16 +951,29 @@ def test_a_path_rejected_at_the_deadline_is_counted_once(tmp_path, monkeypatch):
 
 
 def test_a_ready_file_that_cannot_take_the_drain_line_does_not_end_the_run(tmp_path, monkeypatch):
-    """The 'stopping:' line is a courtesy: a ready file made read-only (or
-    removed with its directory) must not turn a finished run into a failure."""
+    """The 'stopping:' line is a courtesy: a ready file that cannot take it
+    (a full file system, say) must not turn a finished run into a failure."""
     ready = tmp_path / "flags" / "ready"
     ready.parent.mkdir()
+    real = cli._publish_ready
+
+    class Full:
+        def __init__(self, f):
+            self.f = f
+
+        def write(self, text):
+            raise OSError(28, "No space left on device")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.f.close()
+    monkeypatch.setattr(cli, "_publish_ready", lambda path: Full(real(path)))
 
     done = []
 
     def lock(step, kw):
-        ready.unlink()
-        ready.parent.rmdir()                     # the append then has nowhere to go
         done.append(step)
 
     class AfterStep1:
@@ -1241,3 +1259,108 @@ def test_a_rewrite_rejected_at_the_deadline_is_not_read_again(tmp_path, monkeypa
                                  "--replay", "--drain-timeout", "0.1", read=read)
     assert len(reads) == 1 and executed == [] and rc == 1
     assert (tmp_path / "s_1.vti").exists()
+
+
+def test_the_step_catalyst_fails_on_is_counted_failed(tmp_path, monkeypatch):
+    """Catalyst fails on step 1 of 2: the run ends; the summary counts step 1
+    failed (step 2 was never tried, and is not counted)."""
+    from inshimtu2.catalyst_driver import CatalystFailed
+
+    def fail(step, kw):
+        raise CatalystFailed(f"step {step}: catalyst_execute failed")
+    with pytest.raises(CatalystFailed):
+        _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])], "--replay",
+                      "--perf-dir", str(tmp_path / "perf"), on_execute=fail)
+    s = _summary(tmp_path)
+    assert s["failed"] == 1 and s["processed"] == 0 and s["complete"] is False, s
+
+
+def test_a_summary_error_does_not_replace_a_catalyst_failure(tmp_path, monkeypatch, capsys):
+    from inshimtu2.catalyst_driver import CatalystFailed
+    from inshimtu2.perf import PerfLog
+
+    def fail(step, kw):
+        raise CatalystFailed(f"step {step}: catalyst_execute failed")
+
+    def broken(self, **kw):
+        raise IsADirectoryError(21, "Is a directory", "summary.json.tmp")
+    monkeypatch.setattr(PerfLog, "summary", broken)
+    with pytest.raises(CatalystFailed):
+        _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                      "--perf-dir", str(tmp_path / "perf"), on_execute=fail)
+    assert "cannot write the timing summary" in capsys.readouterr().err
+
+
+def test_no_skip_fails_a_run_with_a_skip_even_without_the_terminal_reporter(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+    from conftest import ROOT
+    shutil.copy(os.path.join(ROOT, "tests", "conftest.py"), tmp_path / "conftest.py")
+    (tmp_path / "test_s.py").write_text("import pytest\n\n\ndef test_s():\n    pytest.skip('x')\n")
+    env = dict(os.environ, INSHIMTU_TESTS_NO_SKIP="1")
+    env.pop("PYTEST_ADDOPTS", None)
+    p = subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-p", "no:terminal",
+                        "test_s.py"], cwd=tmp_path, env=env, capture_output=True, text=True,
+                       timeout=120)
+    assert p.returncode == 1 and "not allowed here" in p.stdout, p.stdout + p.stderr
+
+
+def test_replay_of_a_missing_directory_is_an_error_not_an_empty_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    with pytest.raises(SystemExit, match="nothing to replay"):
+        cli.main(["--watch", str(tmp_path / "typo"), "--pattern", "x", "--script", __file__,
+                  "--quiet", "--replay"])
+    assert not (tmp_path / "typo").exists()
+
+
+def test_a_malformed_slurm_job_is_refused_up_front(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/true")
+    with pytest.raises(SystemExit):
+        parse_args(["--watch", str(tmp_path), "--pattern", "x", "--script", __file__,
+                    "--slurm-job", "l23"])
+
+
+def test_a_pid_not_running_ends_the_run_with_its_message(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    with pytest.raises(SystemExit, match="no such process"):
+        cli.main(["--watch", str(tmp_path), "--pattern", "x", "--script", __file__,
+                  "--quiet", "--pid", str(p.pid)])
+
+
+def test_the_drain_line_goes_to_the_ready_file_published_not_one_put_there_since(tmp_path,
+                                                                               monkeypatch):
+    """The ready file is published whole (renamed into place) and the stop
+    line is added to that file: one another process put under the name
+    later is not written to."""
+    ready = tmp_path / "ready"
+    seen = {}
+
+    def swap(step, kw):
+        seen["published"] = ready.read_text()
+        os.rename(ready, tmp_path / "ours")
+        ready.write_text("someone else's\n")
+
+    done = []
+
+    def mark(step, kw):
+        swap(step, kw)
+        done.append(step)
+
+    class AfterStep1:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival):
+            return "done file" if done else None
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])],
+                                 "--done", str(tmp_path / "done"), "--ready-file", str(ready),
+                                 on_execute=mark, ending=AfterStep1)
+    assert rc == 0 and seen["published"] == f"{os.getpid()}\n"
+    assert ready.read_text() == "someone else's\n"
+    assert (tmp_path / "ours").read_text().endswith("stopping: done file\n")
+    assert not [f for f in os.listdir(tmp_path) if f.startswith(".inshimtu-ready-")]

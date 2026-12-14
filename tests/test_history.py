@@ -67,7 +67,7 @@ def _run(monkeypatch, watcher_cls, args, on_read=None):
 
     class Sched(cli.Schedule):
         def __init__(self, **kw):
-            super().__init__(**kw)
+            super().__init__(record=True, **kw)
             box["s"] = self
 
     def read(path, rank=0, size=1):
@@ -142,7 +142,7 @@ def fake_slurm(tmp_path, monkeypatch):
     bin_dir.mkdir()
     (bin_dir / "squeue").write_text(
         "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --steps=*) exit 0;; esac; done\n"
-        "echo RUNNING\n")
+        "echo '123|RUNNING'\n")
     (bin_dir / "sacct").write_text("#!/bin/sh\nexit 0\n")
     for exe in ("squeue", "sacct"):
         p = bin_dir / exe

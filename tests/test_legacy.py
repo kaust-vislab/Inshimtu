@@ -152,9 +152,13 @@ def test_a_legacy_file_waits_until_it_is_complete(tmp_path):
 def test_what_it_does_not_follow_is_read_as_before(tmp_path):
     from inshimtu2 import legacy
     f = tmp_path / "s.vtk"
+    f.write_text("# vtk DataFile Version 3.0\nt\nASCII\nDATASET TABLE\nROW_DATA 1\n"
+                 "FIELD FieldData 1\nc 1 1 float\n1\n")
+    assert legacy.complete(str(f)) is None
+    # (strings are followed: a line each)
     f.write_text("# vtk DataFile Version 3.0\nt\nASCII\nDATASET POLYDATA\nPOINTS 1 float\n0 0 0\n"
                  "POINT_DATA 1\nSCALARS names string\nLOOKUP_TABLE default\nabc\n")
-    assert legacy.complete(str(f)) is None
+    assert legacy.complete(str(f)) is True
 
 
 def test_a_section_line_is_not_taken_for_ascii_values(tmp_path):
@@ -165,7 +169,7 @@ def test_a_section_line_is_not_taken_for_ascii_values(tmp_path):
             "POINT_DATA 1\nSCALARS u float 3\nLOOKUP_TABLE default\n")
     cut = tmp_path / "cut.vtk"
     cut.write_text(head + "FIELD FieldData 0\n")
-    assert legacy.complete(str(cut)) is not True
+    assert legacy.complete(str(cut)) is False
     whole = tmp_path / "whole.vtk"
     whole.write_text(head + "1 2 3\n")
     assert legacy.complete(str(whole)) is True
@@ -203,5 +207,129 @@ def test_a_file_cut_before_any_section_its_type_requires_is_incomplete(written, 
         for m in re.finditer(rb"^([A-Z_]+)\b", data, re.M):
             if m.group(1).decode() in needed:
                 cut.write_bytes(data[:m.start()])
-                assert legacy.complete(str(cut)) is not True, (f.name, m.group(1))
+                assert legacy.complete(str(cut)) is False, (f.name, m.group(1))
     assert types == set(legacy.REQUIRED)
+
+
+# -- the writers' table, from VTK 9.7.2's vtkDataWriter (CodeRabbit round 7;
+# bytes trimmed from what ParaView 6.2.1's VTK wrote) --
+import struct  # noqa: E402
+
+from inshimtu2 import legacy  # noqa: E402
+
+HEAD = b"# vtk DataFile Version 5.1\nvtk output\nASCII\nDATASET POLYDATA\nPOINTS 1 float\n0 0 0 \n"
+
+
+def _check_bytes(tmp_path, data):
+    f = tmp_path / "f.vtk"
+    f.write_bytes(data)
+    return legacy.complete(str(f))
+
+
+def test_an_unnamed_component_does_not_end_metadata(tmp_path):
+    # vtkFloatArray "pv" (3 comps), only component 2 named: VTK writes a blank line per unnamed one
+    whole = (HEAD + b"POINT_DATA 1\nVECTORS pv float\n1.5 2.5 3.5 \n"
+             b"METADATA\nCOMPONENT_NAMES\n\n\nz\n\nNORMALS n float\n0 0 1 \n")
+    assert _check_bytes(tmp_path, whole) is True
+    cut = whole[:whole.index(b"COMPONENT_NAMES\n") + len(b"COMPONENT_NAMES\n\n")]
+    assert _check_bytes(tmp_path, cut) is False
+
+
+def test_an_empty_string_in_an_information_key_does_not_end_metadata(tmp_path):
+    whole = (HEAD + b"POINT_DATA 1\nVECTORS v float\n1 2 3 \nMETADATA\nINFORMATION 1\n"
+             b"NAME INPUT_REQUIRED_DATA_TYPE LOCATION vtkAlgorithm\nDATA 2\n\nvtkX\n\n"
+             b"NORMALS n float\n0 0 1 \n")
+    assert _check_bytes(tmp_path, whole) is True
+    # cut after "DATA 2" and its blank first string: an integer key ("DATA
+    # 2") at the end of a whole file looks the same, so not True but maybe
+    cut = whole[:whole.index(b"DATA 2\n") + len(b"DATA 2\n\n")]
+    assert _check_bytes(tmp_path, cut) == legacy.UNTERMINATED
+    # cut inside the strings, with more to come: no reading fits
+    assert _check_bytes(tmp_path, whole[:whole.index(b"vtkX")]) is not True
+
+
+def test_a_named_lookup_table_follows_its_scalars(tmp_path):
+    scal = HEAD + b"POINT_DATA 1\nSCALARS lsc float \nLOOKUP_TABLE mylut\n1.5 \n"
+    assert _check_bytes(tmp_path, scal) is False
+    assert _check_bytes(tmp_path, scal + b"LOOKUP_TABLE mylut 1\n1 0 0 1\n\n") is True
+
+
+def test_vtkidtype_is_always_four_bytes(tmp_path):
+    head = (b"# vtk DataFile Version 5.1\nvtk output\nBINARY\nDATASET STRUCTURED_POINTS\n"
+            b"DIMENSIONS 3 3 2\nSPACING 1 1 1\nORIGIN 0 0 0\nCELL_DATA 4\nGLOBAL_IDS gid vtkIdType\n"
+            + struct.pack(">4i", 0, 1, 2, 3))
+    assert _check_bytes(tmp_path, head + b"\nFIELD FieldData ") is False
+    assert _check_bytes(tmp_path, head + b"\nFIELD FieldData") is False
+    assert _check_bytes(tmp_path, head + b"\nFIELD FieldData 1\nf 1 4 float\n"
+                 + struct.pack(">4f", 1, 1, 1, 1) + b"\n") is True
+
+
+def test_extent_replaces_dimensions(tmp_path):
+    # vtkStructuredPointsWriter.SetWriteExtent(True)
+    head = (b"# vtk DataFile Version 4.2\nvtk output\nASCII\nDATASET STRUCTURED_POINTS\n"
+            b"EXTENT 1 3 0 2 2 3\nSPACING 0.5 1 2\nORIGIN 1 2 3\nPOINT_DATA 18\nSCALARS s float\n"
+            b"LOOKUP_TABLE default\n")
+    vals = b"1 1 1 1 1 1 1 1 1 \n1 1 1 1 1 1 1 1 1 \n"
+    assert _check_bytes(tmp_path, head + vals) is True
+    assert _check_bytes(tmp_path, head + vals[:20]) is False
+    assert _check_bytes(tmp_path, head.replace(b"EXTENT 1 3 0 2 2 3\n", b"")) is False
+
+
+def test_a_section_line_has_all_its_values(tmp_path):
+    f = (b"# vtk DataFile Version 4.2\nx\nASCII\nDATASET STRUCTURED_POINTS\nDIMENSIONS 2 2 1\n"
+         b"ORIGIN 0 0 0\nSPACING 1 1\n")
+    assert _check_bytes(tmp_path, f) is not True
+
+
+def test_a_cut_string_array_is_incomplete(tmp_path):
+    # counted: a line per string (ASCII)
+    head = (b"# vtk DataFile Version 4.2\nx\nASCII\nDATASET POLYDATA\nFIELD FieldData 1\n"
+            b"names 1 3 string\nn0\nn1\n")
+    assert _check_bytes(tmp_path, head) is False
+    assert _check_bytes(tmp_path, head + b"n2\nPOINTS 1 float\n0 0 0 \n") is True
+
+
+def test_a_cut_binary_string_array_is_incomplete(tmp_path):
+    def s(v):
+        return bytes([0xC0 | len(v)]) + v
+    head = (b"# vtk DataFile Version 4.2\nx\nBINARY\nDATASET POLYDATA\nFIELD FieldData 1\n"
+            b"names 1 3 string\n")
+    vals = s(b"n0") + s(b"") + s(b"n2") + b"\n"
+    tail = b"POINTS 1 float\n" + struct.pack(">3f", 0, 0, 0) + b"\n"
+    assert _check_bytes(tmp_path, head + vals + tail) is True
+    for n in range(len(vals) - 1):
+        assert _check_bytes(tmp_path, head + vals[:n]) is False, n
+    long = b"x" * 100                       # a two-byte length
+    assert _check_bytes(tmp_path, head.replace(b"1 3", b"1 1") + bytes([0x80, 100]) + long
+                        + b"\n" + tail) is True
+
+
+def test_a_field_only_file_is_complete_when_its_field_is(tmp_path):
+    """vtkDataObjectWriter: no DATASET, a FIELD block only."""
+    whole = (b"# vtk DataFile Version 5.1\nvtk output\nASCII\nFIELD FieldData 1\n"
+             b"a 1 2 float\n1 2 \n")
+    assert _check_bytes(tmp_path, whole) is True
+    assert _check_bytes(tmp_path, whole[:whole.index(b"1 2 \n")]) is False
+
+
+def test_a_long_array_whose_shorter_reading_is_cut_is_incomplete(tmp_path):
+    """long is 4 or 8 bytes; the 4-byte reading followed by a cut line is a
+    cut file, whatever the 8-byte one says."""
+    head = (b"# vtk DataFile Version 4.2\nx\nBINARY\nDATASET POLYDATA\nPOINTS 1 float\n"
+            + struct.pack(">3f", 0, 0, 0) + b"\nPOINT_DATA 2\nSCALARS l long\nLOOKUP_TABLE default\n")
+    assert _check_bytes(tmp_path, head + struct.pack(">2i", 1, 2) + b"\nVECTORS v float\n"
+                        + struct.pack(">6f", *range(6)) + b"\n") is True
+    assert _check_bytes(tmp_path, head + struct.pack(">2i", 1, 2) + b"\nVECTO") is False
+    assert _check_bytes(tmp_path, head + struct.pack(">2q", 1, 2)) is False
+
+
+def test_a_read_error_part_way_is_not_complete(tmp_path, monkeypatch):
+    """An I/O error while the file is checked tells nothing: not yet (None
+    would let it be read as if finished)."""
+    f = tmp_path / "f.vtk"
+    f.write_bytes(HEAD)
+
+    def failing(r):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(legacy, "_check", failing)
+    assert legacy.complete(str(f)) is False

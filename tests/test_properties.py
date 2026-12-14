@@ -89,6 +89,10 @@ class World:
         # holds it as done (a scan that finds it changed finds a new input)
         self.handed = {}
         self.history = {}        # input path -> every generation it had, in order
+        # input path -> serial of the last generation there when a scan saw
+        # the path empty: those generations went as inputs of their own (a
+        # later file's outcome does not account for them; their failure does)
+        self.vanish_seen = {}
         self.violations = []
         self.counts = dict(processed=0, skipped=0, failed=0, signal=0, acts=0)
         self.done = os.path.join(root, "..", os.path.basename(root) + ".done")
@@ -207,6 +211,10 @@ class World:
             elif f in self.gone:
                 self.gone[f] = (self.gone[f][0], True)
                 self.handed.pop(f, None)     # found gone: forgotten
+                # (a generation no scan saw was never found: not an input)
+                found = [g[0] for g in self.uncovered.get(f, []) if g[0] in self.seen]
+                if found:
+                    self.vanish_seen.setdefault(f, found[-1])
 
     def handed_out(self, items):
         for it in items:
@@ -235,13 +243,20 @@ class World:
                 return
             # it, and the generations before it (replaced before they were
             # read); the newest of equal values (a freed inode reused within
-            # one mtime tick looks the same as before: it is the later file)
-            self.uncovered[path] = left[at[-1] + 1:]
+            # one mtime tick looks the same as before: it is the later file).
+            # Not ones that went before a scan saw the path empty: they are
+            # inputs of their own, and need their own failure
+            cut = self.vanish_seen.get(path)
+            self.uncovered[path] = ([g for g in left[:at[-1] + 1] if g[0] <= cut] if cut else []) \
+                + left[at[-1] + 1:]
         else:
             if not left:
                 self.violations.append(f"failed {path}: nothing left to account for (counted twice?)")
                 return
-            self.uncovered[path] = []
+            cut = self.vanish_seen.pop(path, None)
+            # a failure with no hand-off: the generations that went (up to
+            # what a scan saw go), or, with none seen to go, all of them
+            self.uncovered[path] = [g for g in left if g[0] > cut] if cut else []
 
     def check_end(self):
         for f, gens in self.uncovered.items():
@@ -305,9 +320,14 @@ def run_world(script, mode, policy, settle=0.0):
             return _FakeData()
 
         class Recorded(cli.Schedule):
+            # every outcome is credited where the schedule commits it
+            # (_outcome), with the generation it was for when there is one
             def done(self, it):
-                w.outcome("processed", it.path, it)
-                super().done(it)
+                self._mine = it
+                try:
+                    super().done(it)
+                finally:
+                    self._mine = None
 
             def failed_step(self, it, why=""):
                 # the generation it handed out (a later one, a header whose
@@ -322,17 +342,20 @@ def run_world(script, mode, policy, settle=0.0):
 
             def _outcome(self, kind, path, why=""):
                 mine = getattr(self, "_mine", None)
-                if kind == "failed":
-                    if mine is not None and mine.path == path:
-                        w.outcome("failed", path, mine)
-                    else:
-                        w.outcome("failed", path)
+                if kind == "skipped":
+                    self._skipped.append(path)   # (its item: plan() below)
+                elif mine is not None and mine.path == path:
+                    w.outcome(kind, path, mine)
+                else:
+                    w.outcome(kind, path)
                 super()._outcome(kind, path, why)
 
             def plan(self, **kw):
+                self._skipped = []
                 p = super().plan(**kw)
-                for it in p.skip:
-                    w.outcome("skipped", it.path, it)
+                by_path = {it.path: it for it in p.skip}
+                for path in self._skipped:
+                    w.outcome("skipped", path, by_path.get(path))
                 return p
 
         before = signal.signal(signal.SIGTERM, signal.SIG_DFL)

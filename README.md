@@ -81,9 +81,11 @@ A matching file is read only when all of these hold:
   read);
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
 * a legacy VTK file (`.vtk`) holds every section its data set type needs, each
-  with all its values (ASCII or binary, file versions 4 and 5). A file cut
+  with all its values (ASCII or binary, file versions 4 and 5), as VTK 9.7's
+  writers write them (`EXTENT` too, array `METADATA`, string arrays, a named
+  lookup table after its scalars). A file cut
   exactly between two sections, after the last required one, looks complete;
-  a construct the check does not know (a string array, say) is left to the
+  a construct the check does not know (a `TABLE`, say) is left to the
   settle time and the reader. A file whose last line has no newline (written
   by hand, say) is read once it has been unchanged for 2 s (at once with
   `--replay`): until then its last value may still be being written;
@@ -113,22 +115,22 @@ name per step.
 
 | Option | Meaning |
 | :--- | :--- |
-| `--watch DIR` | directory the simulation writes into (`--recursive` for subdirectories) |
+| `--watch DIR` | directory the simulation writes into (`--recursive` for subdirectories). Created if missing (not with `--replay`, where a missing one is an error). A directory that cannot be listed stops the start and `--replay`; while watching, a pass that cannot list it is skipped and said once |
 | `--pattern RE` | regular expression for the whole file name. Named group `step`, else group 1 if it has no name, is the step; named group `time`, if present, the time. With no step in the name, files are numbered from 0 in the order they are found (name order, numbers by value, among files found in the same scan) |
 | `--existing` | also process matching files already there at start |
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
-| `--pid P` | stop when process `P` exits (same node) |
-| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once new files arrived (not ones there at the start, with `--existing`) and squeue does not list it (unless `sacct` says it still runs), or when its job ends. A new matching file is taken as proof that the step ran, so `--pattern` must match only that step's output (a file can not tell which step wrote it). `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
+| `--pid P` | stop when process `P` exits (same node). `P` must be running when Inshimtu starts; a process given the same number later does not keep the watch going (its start time is checked) |
+| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once new files arrived (not ones there at the start, with `--existing`) and squeue does not list it (unless `sacct` says it still runs), or when its job ends. A new matching file is taken as proof that the step ran, so `--pattern` must match only that step's output (a file can not tell which step wrote it). `SQUEUE_*` and `SACCT_*` filters in the environment are ignored. A job is "gone" only once squeue has listed it; one neither squeue nor `sacct` knows (a mistyped number, a job on another cluster, one you may not see) stops Inshimtu with an error. `SLURM_CLUSTERS` names the cluster to ask (one), for both squeue and `sacct` |
 | `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first new file (files there at the start, with `--existing`, are not new): if none may ever come, add `--done`, `--pid` or `--slurm-job` |
 | `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker`, if given, is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
+| `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script. ParaView imports a script as a module named after its file, so a name that is already a module (`catalyst.py`, `signal.py`, `json.py`) is refused: rename it |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
-| `--ready-file F` | create `F` once watching has started (its first line is the pid); a batch script can wait for it before starting the simulation. When a stop condition starts the drain, a line `stopping: <reason>` is added |
+| `--ready-file F` | create `F` once watching has started (its first line is the pid); a batch script can wait for it before starting the simulation. It is written whole, then renamed into place. When a stop condition starts the drain, a line `stopping: <reason>` is added to that file |
 | `--perf-dir D` | write timings (below) |
 | `--quiet`, `--version` | no line per processed file; print the version |
 

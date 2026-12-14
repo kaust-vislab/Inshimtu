@@ -57,7 +57,7 @@ class Schedule:
     ``drain_timeout``: how long to wait for incomplete files once the run is
     stopping. ``report(msg)``: where messages go."""
 
-    def __init__(self, *, replay, policy, drain_timeout, report=None):
+    def __init__(self, *, replay, policy, drain_timeout, report=None, record=False):
         self.replay, self.policy, self.drain_timeout = replay, policy, drain_timeout
         self.report = report or (lambda m: print(f"inshimtu2: {m}", file=sys.stderr, flush=True))
         self.held = []           # replay: ready steps waiting for an earlier one
@@ -70,7 +70,9 @@ class Schedule:
         self.drain_until = None
         self.signalled = False
         self.last_arrival = None
-        self.outcomes = []       # (kind, path, why): one per input
+        # (kind, path, why), one per input: kept only when asked (tests), as
+        # a watch may run for a long time
+        self.outcomes = [] if record else None
         self.late = False        # the drain's deadline has passed (as of the last pass)
         # one input, one outcome. The watcher numbers each discovery (a
         # rewrite is found anew). A failure counted for a path covers the
@@ -88,7 +90,8 @@ class Schedule:
     # -- outcomes ---------------------------------------------------------
 
     def _outcome(self, kind, path, why=""):
-        self.outcomes.append((kind, path, why))
+        if self.outcomes is not None:
+            self.outcomes.append((kind, path, why))
         if kind == "processed":
             self.processed += 1
         elif kind == "skipped":
@@ -239,20 +242,28 @@ class Schedule:
             self._outcome("skipped", it.path)
         if self.reason and not p.finished:
             left = [q for q in waiting() if q not in self.rejected]
-            if not left and not self.held:
+            # (a rewritten file, deferred, is found again: the drain waits
+            # for it as for one still being written)
+            if not left and not self.held and not self.deferred:
                 p.finished = True
             elif t >= self.drain_until:
                 self.rejected.update(left)
                 for q in left:
                     self._fail(q, f"{_name(q)} never became complete")
+                # one outcome per input: a path counted here (a generation
+                # handed out this pass, rewritten since and still being
+                # written) is not also run
+                p.items = [it for it in p.items if it.path not in self.rejected]
+                self.chosen.difference_update(left)
                 p.finished = True
         if p.finished:
             self.lost(vanished(), exists)
-            # still there but not found again in time (the waiting files
-            # above are counted already)
-            counted = set(waiting()) | self.rejected
+            # still there but not found again in time: each counted here
+            # unless it has its outcome already (a path waiting now but not
+            # rejected above has none: it is counted here too)
             for q, found in list(self.deferred.items()):
-                if q not in counted:
+                if q not in self.rejected:
+                    self.rejected.add(q)
                     self._fail(q, f"{_name(q)} was rewritten and not read again: not processed",
                                found or 0)
             self.deferred.clear()

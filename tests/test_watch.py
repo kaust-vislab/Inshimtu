@@ -880,3 +880,180 @@ def test_a_fifo_never_blocks_the_scan(tmp_path, recursive):
     t.start()
     t.join(10)
     assert done and done[0] == ([], [])
+
+
+# -- one discovery rule; a listing error is not "empty" (CodeRabbit round 7) --
+def _replace(path, text=XML):
+    write(str(path) + ".tmp", text)
+    os.replace(str(path) + ".tmp", path)
+
+
+def test_a_start_up_file_replaced_while_pending_is_an_arrival(tmp_path):
+    """--existing: s_1 is there, incomplete; it is then replaced. Its
+    hand-off is an arrival (--idle counts from it), not the start-up file."""
+    write(tmp_path / "s_1.vti", XML[:-12])
+    c = Clock()
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True, clock=c)
+    assert w.scan() == [] and w.last_discovery is None
+    c.t += 5
+    _replace(tmp_path / "s_1.vti")
+    w.scan()
+    c.t += 1
+    [it] = w.scan()
+    assert not it.at_start and w.last_discovery == 1005.0
+
+
+def test_a_start_up_file_handed_out_unchanged_is_at_start(tmp_path):
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    [it] = w.scan(force=True)
+    assert it.at_start and w.last_discovery is None
+
+
+def test_a_start_up_file_rewritten_after_hand_off_is_not_at_start(tmp_path):
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    [it] = w.scan(force=True)
+    assert it.at_start
+    _replace(tmp_path / "s_1.vti", XML + " ")
+    [it] = w.scan(force=True)
+    assert not it.at_start and w.last_discovery is not None
+
+
+def test_discovery_time_is_when_the_listing_saw_the_file(tmp_path, monkeypatch):
+    """A slow listing (a large directory, a slow file system): the time is
+    when the file was seen, not when the scan began."""
+    from inshimtu2 import watch
+    c = Clock()
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", clock=c)
+    write(tmp_path / "s_1.vti")
+    real = os.scandir
+
+    def slow(d):
+        c.t += 30
+        return real(d)
+    monkeypatch.setattr(watch.os, "scandir", slow)
+    w.scan()
+    assert w.last_discovery == 1030.0
+    assert w._first_seen[str(tmp_path / "s_1.vti")] == 1030.0
+
+
+def test_an_unlistable_watch_directory_stops_the_start(tmp_path):
+    from inshimtu2.watch import ListingError
+    write(tmp_path / "s_1.vti")
+    os.chmod(tmp_path, 0o300)
+    try:
+        with pytest.raises(ListingError):
+            Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    finally:
+        os.chmod(tmp_path, 0o700)
+
+
+def test_an_unlistable_subdirectory_stops_a_strict_scan(tmp_path):
+    from inshimtu2.watch import ListingError
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True, recursive=True, strict=True)
+    write(tmp_path / "sub" / "s_1.vti")
+    os.chmod(tmp_path / "sub", 0o300)
+    try:
+        with pytest.raises(ListingError):
+            w.scan(force=True)
+    finally:
+        os.chmod(tmp_path / "sub", 0o700)
+
+
+def test_a_live_scan_that_cannot_list_is_skipped_and_said_once(tmp_path):
+    """Live: the pass is skipped (not "nothing there"), what was pending
+    stays waiting, and the error is reported once until listing works."""
+    said = []
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", report=said.append)
+    write(tmp_path / "s_1.vti", XML[:-12])
+    w.scan()
+    os.chmod(tmp_path, 0o300)
+    try:
+        assert w.scan() == [] and w.scan() == []
+        assert w.waiting() == [str(tmp_path / "s_1.vti")] and w.waiting_steps() == [1]
+    finally:
+        os.chmod(tmp_path, 0o700)
+    w.scan()
+    assert len(said) == 2 and "cannot list" in said[0] and "again" in said[1], said
+
+
+def test_a_missing_watch_directory_is_waited_for_and_an_empty_one_is_fine(tmp_path):
+    w = Watcher(str(tmp_path / "later"), r"s_(\d+)\.vti")
+    assert w.scan() == []
+    write(tmp_path / "later" / "s_1.vti")
+    w.scan()
+    assert len(w.scan()) == 1
+    assert Watcher(str(tmp_path), r"x").scan() == []
+
+
+def test_a_failed_stat_does_not_hand_a_start_up_file_out(tmp_path, monkeypatch):
+    """One stat error (EACCES, ESTALE) on a file there at the start is not
+    "gone": it is not forgotten and then handed out as new."""
+    from inshimtu2 import watch
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti")
+    w.done[str(tmp_path / "s_1.vti")]          # (there at the start)
+    real = os.stat
+    state = {"done": False}
+
+    def flaky(p, *a, **k):
+        if str(p).endswith("s_1.vti") and not state["done"]:
+            state["done"] = True
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *a, **k)
+    monkeypatch.setattr(watch.os, "stat", flaky)
+    assert w.scan() + w.scan() + w.scan() == []
+
+
+def test_a_pending_file_a_stat_fails_on_is_not_vanished(tmp_path, monkeypatch):
+    from inshimtu2 import watch
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti")
+    write(tmp_path / "s_1.vti", XML[:-12])
+    w.scan()
+    real = os.stat
+
+    def denied(p, *a, **k):
+        if str(p).endswith("s_1.vti"):
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *a, **k)
+    monkeypatch.setattr(watch.os, "stat", denied)
+    assert w.vanished() == []
+
+
+def test_a_link_loop_or_a_dangling_link_is_not_an_input_nor_an_error(tmp_path):
+    os.symlink(tmp_path / "s_1.vti", tmp_path / "s_1.vti")       # loops on itself
+    os.symlink(tmp_path / "nowhere", tmp_path / "s_2.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True, strict=True)
+    write(tmp_path / "s_3.vti")
+    assert [it.step for it in w.scan(force=True)] == [3]
+
+
+def test_a_pending_file_a_scan_found_gone_is_vanished_though_replaced_since(tmp_path):
+    """Removed (a scan's listing did not show it), then written again before
+    vanished() looked: the first one went, the new one is a new input."""
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti")
+    write(tmp_path / "s_1.vti", XML[:-12])
+    w.scan()
+    first = w.found_no(str(tmp_path / "s_1.vti"))
+    os.remove(tmp_path / "s_1.vti")
+    w.scan()
+    write(tmp_path / "s_1.vti", XML[:-12])
+    assert w.vanished() == [str(tmp_path / "s_1.vti")]
+    w.scan()
+    assert w.found_no(str(tmp_path / "s_1.vti")) > first
+
+
+def test_complete_at_is_when_the_settle_time_ran_out(tmp_path):
+    """--settle: a file is complete once unchanged for the settle time, not
+    when it stopped changing (the drain's deadline is checked against it);
+    nor later, when a slow scan got to it."""
+    c = Clock()
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", settle=5, clock=c)
+    write(tmp_path / "s_1.vti")
+    assert w.scan() == []                    # seen at 1000
+    c.t = 1003
+    assert w.scan() == []
+    c.t = 1020                               # (a scan long after it settled)
+    [it] = w.scan()
+    assert it.complete_at == 1005.0 and it.ready_at == 1020.0

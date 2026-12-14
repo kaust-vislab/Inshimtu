@@ -13,16 +13,17 @@ import shutil
 import select
 import signal
 import sys
+import tempfile
 import time
 import traceback
 
 from . import __version__, blueprint
-from .catalyst_driver import Driver, ExecuteError, SetupError, data_time
-from .ending import Ending
+from .catalyst_driver import CatalystFailed, Driver, ExecuteError, SetupError, data_time
+from .ending import JOB_ID, Ending, StopConditionError
 from .perf import PerfLog
 from .reader import read
 from .schedule import Policy, Schedule
-from .watch import Watcher, file_generation
+from .watch import ListingError, Watcher, file_generation
 
 
 def _times(step, dt):
@@ -108,6 +109,9 @@ def parse_args(argv=None):
         # 0 and negative numbers name process groups (ours included), not a
         # process; kill() takes a C int, so a larger number is no process id
         p.error("--pid must be a process id (1 to 2147483647)")
+    if a.slurm_job and not JOB_ID.fullmatch(a.slurm_job):
+        # (a typo must not read as a job that has ended)
+        p.error(f"--slurm-job {a.slurm_job}: not a Slurm job or step id (123, 123_4, 123+1, 123.4)")
     if a.slurm_job and not shutil.which("squeue"):
         p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):
@@ -189,7 +193,7 @@ def main(argv=None):
                 comm.Barrier()           # all ranks are here: rank 0's summary is written
             # the other ranks may be waiting in a collective: end them all
             comm.Abort(1)
-        if isinstance(e, SetupError):
+        if isinstance(e, (SetupError, StopConditionError)):
             raise SystemExit(str(e)) from e      # what is missing, not a traceback
         raise
 
@@ -210,10 +214,18 @@ def _run(a, comm):
     watcher = ending = None
     try:
         if rank == 0:
+            if a.replay and not os.path.isdir(a.watch):
+                # (replay processes what is there: a mistyped --watch must
+                # not end the run as a success with nothing processed)
+                raise SetupError(f"--watch {a.watch} is not a directory: nothing to replay")
             if not os.path.isdir(a.watch):
                 os.makedirs(a.watch, exist_ok=True)
-            watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
-                              existing=a.existing, recursive=a.recursive)
+            try:
+                # (strict in replay: a listing error ends the run, not "nothing there")
+                watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
+                                  existing=a.existing, recursive=a.recursive, strict=a.replay)
+            except ListingError as e:
+                raise SetupError(f"cannot take stock of {a.watch} at the start: {e}") from e
             ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
         driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
                         search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
@@ -228,6 +240,7 @@ def _run(a, comm):
     stop = {}
     previous = {}
     wake = None                  # (read end, write end, the wakeup fd it replaced)
+    ready = None                 # the --ready-file published (open: the stop line goes to it)
 
     def on_signal(signum, _frame):
         stop.setdefault("signal", signal.Signals(signum).name)
@@ -286,8 +299,7 @@ def _run(a, comm):
             say(f"watching {a.watch} for {a.pattern} on {size} rank(s)")
             if a.ready_file:
                 # files written before this point count as already there
-                with open(a.ready_file, "w") as f:
-                    f.write(f"{os.getpid()}\n")
+                ready = _publish_ready(a.ready_file)
         while True:
             items, finished = [], False
             again = False                # a step to find again: do not stop this pass
@@ -304,12 +316,13 @@ def _run(a, comm):
                     say(f"stopping: {plan.drain_started}")
                 elif plan.drain_started:
                     say(f"stopping: {plan.drain_started}; finishing pending files")
-                    if a.ready_file:
+                    if ready is not None:
                         # (a test, or a script, can see the drain begin; a
-                        # courtesy: a file that cannot take it is no failure)
+                        # courtesy: a file that cannot take it is no failure).
+                        # The file published, not whatever has the name now
                         try:
-                            with open(a.ready_file, "a") as f:
-                                f.write(f"stopping: {plan.drain_started}\n")
+                            ready.write(f"stopping: {plan.drain_started}\n")
+                            ready.flush()
                         except OSError as e:
                             print(f"inshimtu2: cannot add to {a.ready_file}: {e}",
                                   file=sys.stderr, flush=True)
@@ -409,6 +422,12 @@ def _run(a, comm):
                     if rank == 0:
                         sched.failed_step(it, f"step {it.step} ({it.path}): {e}")
                     continue
+                except CatalystFailed as e:
+                    # the run ends; the step Catalyst failed on is its input's
+                    # failure in the summary (the ones not tried are not counted)
+                    if rank == 0:
+                        sched.failed_step(it, f"step {it.step} ({it.path}): {e}")
+                    raise
                 t2 = time.time()
                 del data, blocks
                 if rank == 0:
@@ -486,6 +505,13 @@ def _run(a, comm):
                     perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
                                  ended_because=reason, ranks=size, complete=not crashed and every,
                                  finalized=every, step_log_error=errors)
+                except Exception as e:
+                    if not crashed:
+                        raise
+                    # the error in flight is the one main() must see (every
+                    # rank agreed on it): this one is only reported
+                    print(f"inshimtu2: cannot write the timing summary: {type(e).__name__}: {e}",
+                          file=sys.stderr, flush=True)
                 finally:
                     if together:
                         # no rank raises its own error (finalize, step log), which
@@ -500,6 +526,11 @@ def _run(a, comm):
                     else:
                         raise log_error
         finally:
+            if ready is not None:
+                try:
+                    ready.close()
+                except OSError:
+                    pass
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             if wake is not None:
@@ -510,6 +541,34 @@ def _run(a, comm):
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")
     failed = bcast(failed)          # rank 0's count is the run's
     return 0 if failed == 0 else 1
+
+
+def _publish_ready(path):
+    """Publish the ready file: written whole under a name only this run
+    made (created exclusively), then renamed into place, so a launcher
+    waiting for ``path`` never sees part of it and nothing else put there
+    stands for it. Returns it open for appending: later lines go to this
+    file, not to whatever has the name by then."""
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".inshimtu-ready-", dir=d)
+    f = None
+    try:
+        f = os.fdopen(fd, "a")
+        f.write(f"{os.getpid()}\n")
+        f.flush()
+        os.fchmod(fd, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        if f is not None:
+            f.close()
+        else:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return f
 
 
 def _mpi_op(name):

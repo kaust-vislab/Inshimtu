@@ -42,14 +42,22 @@ def pvpython_or_skip():
     return exe
 
 
+_SKIPPED = []
+
+
+def pytest_runtest_logreport(report):
+    """Every skip, from the reports themselves (not the terminal reporter,
+    which ``-p no:terminal`` turns off)."""
+    if report.skipped and not hasattr(report, "wasxfail"):
+        _SKIPPED.append(report)
+
+
 def pytest_sessionfinish(session, exitstatus):
     """With INSHIMTU_TESTS_NO_SKIP set (the ParaView CI job), a skipped test is
     a failure: that job exists to run every test."""
-    if not os.environ.get("INSHIMTU_TESTS_NO_SKIP"):
+    if not os.environ.get("INSHIMTU_TESTS_NO_SKIP") or not _SKIPPED:
         return
-    tr = session.config.pluginmanager.get_plugin("terminalreporter")
-    skipped = tr.stats.get("skipped", []) if tr else []
-    if skipped:
-        for r in skipped:
-            print(f"SKIPPED (not allowed here): {r.nodeid}: {r.longrepr[-1] if r.longrepr else ''}")
-        session.exitstatus = 1
+    for r in _SKIPPED:
+        why = r.longrepr[-1] if isinstance(r.longrepr, tuple) else r.longrepr
+        print(f"SKIPPED (not allowed here): {r.nodeid}: {why}")
+    session.exitstatus = 1

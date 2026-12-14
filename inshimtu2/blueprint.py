@@ -175,6 +175,7 @@ def _merge(pds):
     # same components and type): an array on some partitions only would be
     # dropped unseen, and a script that does not ask for it would succeed
     first = _arrays(parts[0])
+    passed = set(_arrays(parts[0], passed=True))     # (before any conversion)
     for p in parts[1:]:
         if _arrays(p) != first:
             raise UnsupportedData(
@@ -206,9 +207,12 @@ def _merge(pds):
         af.AddInputData(p)
     af.Update()
     out = af.GetOutput()
-    if _arrays(out) != first:
+    # what reaches Catalyst must have come through whole; arrays describe()
+    # never passes (strings) are not checked again here
+    kept = {k: v for k, v in first.items() if k in passed}
+    if _arrays(out, passed=True) != kept:
         raise UnsupportedData("merging the partitions changed their arrays: "
-                              f"{_array_difference(first, _arrays(out))}")
+                              f"{_array_difference(kept, _arrays(out, passed=True))}")
     return out
 
 
@@ -233,12 +237,16 @@ def _bits_as_bytes(ds):
     return out
 
 
-def _arrays(ds):
-    """{(point or cell, name): (components, type)} of a data set's arrays."""
+def _arrays(ds, passed=False):
+    """{(point or cell, name): (components, type)} of a data set's arrays;
+    with ``passed``, only those describe() passes on (named numeric arrays:
+    string arrays, say, are not, and converting cells may drop them)."""
     out = {}
     for where, data in (("point", ds.GetPointData()), ("cell", ds.GetCellData())):
         for i in range(data.GetNumberOfArrays()):
             a = data.GetAbstractArray(i)
+            if passed and (not a.GetName() or not a.IsA("vtkDataArray")):
+                continue
             out[(where, a.GetName())] = (a.GetNumberOfComponents(), a.GetDataType())
     return out
 
