@@ -12,7 +12,7 @@ step and restart count, when set): a summary whose
 ``run_id`` is not the metadata's, or that started before the batch job did, is
 from an earlier launch (one stopped before it could clear them).
 * ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
-  ``read``, ``wrap`` (Blueprint), ``execute`` (Catalyst), and on rank 0
+  ``read``, ``wrap`` (Blueprint), ``execute`` (Catalyst), ``delete``, and on rank 0
   only ``wait_ready`` (first seen to ready) and ``lag`` (first seen to done). Each
   carries the ``run_id`` too.
 

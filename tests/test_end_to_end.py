@@ -175,6 +175,23 @@ def test_burst_then_done_processes_every_file_once(tmp_path):
     assert [x["step"] for x in records(rec)] == STEPS
 
 
+def test_live_with_delete(tmp_path):
+    w = tmp_path / "in"
+    w.mkdir()
+    done = tmp_path / "done.flag"
+    proc, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--done", str(done),
+                    "--delete", background=True)
+    wait_until_watching(tmp_path, proc)
+    for s in STEPS[:4]:
+        copy_step(w, s)
+        time.sleep(0.5)
+    done.write_text("")
+    out, _ = finish(proc)
+    assert proc.returncode == 0, out
+    assert [x["step"] for x in records(rec)] == STEPS[:4]
+    assert os.listdir(w) == []          # headers, pieces and piece folders all gone
+
+
 def test_policy_latest_skips_older_ready_files(tmp_path):
     w = tmp_path / "in"
     w.mkdir()
@@ -417,6 +434,19 @@ def test_multiblock_has_the_same_layout_on_every_rank(tmp_path, names, ranks):
         assert sum(blocks[i][1] for blocks in per_rank) == (4 + i) * 4 * 4
 
 
+def test_policy_skipped_files_are_deleted_too(tmp_path):
+    """With --delete, files a policy skips must go as well, or the disk fills."""
+    w = tmp_path / "in"
+    w.mkdir()
+    for s in STEPS[:4]:
+        copy_step(w, s)
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", PATTERN, "--replay",
+                 "--policy", "latest", "--delete")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [x["step"] for x in records(rec)] == [40]
+    assert os.listdir(w) == []
+
+
 def test_file_never_completed_is_a_failure(tmp_path):
     """A file still incomplete when the drain timeout ends was not visualized:
     the run must not report success."""
@@ -541,3 +571,15 @@ def test_signal_between_steps_stops_a_batch(tmp_path):
     assert "SIGTERM" in s["ended_because"]
 
 
+def test_policy_latest_delete_keeps_a_shared_block(tmp_path):
+    """Two .vtm headers naming the same block file: deleting the skipped one
+    must not take the block the selected one still needs."""
+    w = tmp_path / "in"
+    w.mkdir()
+    write_multiblock(w / "mb_1.vtm", ["a"])
+    text = (w / "mb_1.vtm").read_text()
+    (w / "mb_2.vtm").write_text(text)                   # names the same block file
+    p, rec = run(tmp_path, "--watch", str(w), "--pattern", r"mb_(\d+)\.vtm", "--existing",
+                 "--replay", "--policy", "latest", "--delete")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert [r["step"] for r in records(rec)] == [2]

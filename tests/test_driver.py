@@ -297,7 +297,7 @@ def test_with_one_rank_a_script_failure_ends_the_run_too(make):
 
 
 def test_catalyst_runs_each_step_before_execute_returns(make):
-    """Catalyst 2.1's background execution would count a step processed
+    """Catalyst 2.1's background execution would let --delete remove a file
     before its script ran: it is turned off at initialize."""
     _, fake = make(FakeCatalyst(), scripts=[])
     import re
