@@ -180,7 +180,7 @@ def test_policy_every_with_nothing_ready():
     assert [i.step for i in keep] == [0, 2]
 
 
-@pytest.mark.parametrize("var", ["OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "SLURM_NTASKS"])
+@pytest.mark.parametrize("var", ["OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE"])
 def test_launcher_ranks(monkeypatch, var):
     for v in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS", "SLURM_NTASKS"):
         monkeypatch.delenv(v, raising=False)
@@ -188,6 +188,15 @@ def test_launcher_ranks(monkeypatch, var):
     monkeypatch.setenv(var, "4")
     assert cli._launcher_ranks() == 4
     monkeypatch.setenv(var, "junk")
+    assert cli._launcher_ranks() == 1
+
+
+def test_the_jobs_task_count_alone_is_not_several_ranks(monkeypatch):
+    """One process run straight from a batch script of a 128-task job sees
+    SLURM_NTASKS=128; it is still one rank, and needs no mpi4py."""
+    for v in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("SLURM_NTASKS", "128")
     assert cli._launcher_ranks() == 1
 
 

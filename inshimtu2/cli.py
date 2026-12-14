@@ -136,8 +136,9 @@ def parse_args(argv=None):
 
 
 def _launcher_ranks():
-    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS",
-                "SLURM_NTASKS"):
+    # set for each process an MPI launcher (srun too) started; not the
+    # job's SLURM_NTASKS: one process run from the batch script is one rank
+    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS"):
         v = os.environ.get(var)
         if v and v.isdigit():
             return int(v)
