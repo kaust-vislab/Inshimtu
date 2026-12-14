@@ -764,3 +764,20 @@ def test_inshimtu_s_own_names_are_never_inputs(tmp_path, recursive):
     clock.t += 10
     found = {os.path.basename(it.path) for it in w.scan()} | {os.path.basename(p) for p in w.waiting()}
     assert found == {"a.raw"}
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_a_fifo_never_blocks_the_scan(tmp_path, recursive):
+    """A FIFO with no writer that matches the pattern: opening it would wait
+    for a writer forever."""
+    import threading
+    (tmp_path / "sub").mkdir()
+    os.mkfifo(tmp_path / "sub" / "input.vti")
+    os.mkfifo(tmp_path / "top.vti")
+    w = Watcher(str(tmp_path), r".*\.vti", existing=True, recursive=recursive, settle=0)
+    done = []
+    t = threading.Thread(target=lambda: done.append((w.scan(), w.scan(), w.piece_owners())),
+                         daemon=True)
+    t.start()
+    t.join(10)
+    assert done and done[0][0] == [] and done[0][1] == []

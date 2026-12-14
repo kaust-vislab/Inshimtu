@@ -21,7 +21,7 @@ from .catalyst_driver import Driver, ExecuteError, MissingBindings, data_time
 from .ending import Ending
 from .perf import PerfLog
 from .reader import read
-from .watch import Watcher, file_generation
+from .watch import RESERVED, Watcher, file_generation
 
 
 def parse_args(argv=None):
@@ -61,7 +61,8 @@ def parse_args(argv=None):
                    help="time = step * dt, when the name carries no time (it overrides a time "
                         "stored in the data)")
     g.add_argument("--delete", action="store_true",
-                   help="delete each file (and its pieces) once Catalyst is done with it")
+                   help="delete each file (and its pieces) once it has been visualized, and "
+                        "each file the policy skips (see README, Deleting)")
     g = p.add_argument_group("backend")
     g.add_argument("--backend", choices=("catalyst", "ascent"), default="catalyst",
                    help="'catalyst' (default): Catalyst scripts; 'ascent': Ascent actions")
@@ -208,6 +209,11 @@ def _open_dir_in(root, d):
     return fd
 
 
+class _DirMoved(PermissionError):
+    """A pinned directory is no longer the one at its path under the watched
+    directory (never "the file is gone": nothing is known about the file)."""
+
+
 class _At:
     """A directory to work in: names are relative to its descriptor (from
     ``_open_dir_in``), or plain paths when there is none."""
@@ -225,13 +231,16 @@ class _At:
         between is left to the trust README Deleting describes.)"""
         if self.fd is None or self.root is None:
             return
-        now = _open_dir_in(self.root, self.shown)
+        try:
+            now = _open_dir_in(self.root, self.shown)
+        except OSError as e:
+            raise _DirMoved(1, f"no longer reachable under {self.root} ({e})", self.shown) from e
         try:
             a, b = os.fstat(now), os.fstat(self.fd)
         finally:
             os.close(now)
         if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
-            raise PermissionError(1, f"no longer that directory under {self.root}", self.shown)
+            raise _DirMoved(1, f"no longer that directory under {self.root}", self.shown)
 
 
 _HERE = _At()
@@ -256,8 +265,8 @@ def _take(f, claim, at=_HERE):
     (an earlier run's claim, one whose process had this pid: it may hold the
     only copy of a generation). FileNotFoundError if ``f`` is gone;
     FileExistsError if the claim name is taken."""
+    at.check()                               # _DirMoved: nothing is done
     try:
-        at.check()
         _rename_noreplace(f, claim, at.fd)
         return
     except (FileNotFoundError, FileExistsError, PermissionError):
@@ -324,6 +333,7 @@ def _set_aside(claim, f, at=_HERE):
     older generation back once the newer one is gone. Returns the name it has
     (the claim name if it could not be renamed)."""
     try:
+        at.check()
         aside = f"{f}.inshimtu-unread-{os.lstat(claim, dir_fd=at.fd).st_ino}"
         try:
             _rename_noreplace(claim, aside, at.fd)
@@ -345,8 +355,15 @@ CLAIM = re.compile(r"(.+)\.inshimtu-deleting-(\d+)$")
 def _restore(claim, f, at=_HERE):
     """Put ``claim`` back under ``f``, never replacing a file there (one the
     simulation published meanwhile). Returns "restored"; "taken" if a file has
-    the name; or "left" where the file system can do neither safely, with the
-    claim left under its name and reported (it may be the only copy)."""
+    the name; or "left" where the file system can do neither safely, or the
+    directory is no longer the one under the watched directory, with the claim
+    left under its name and reported (it may be the only copy). "left" stops
+    --delete for the run (see ``_stop_deleting``)."""
+    try:
+        at.check()
+    except OSError as e:
+        _stop_deleting(f"{at.show(claim)} left under that name: its directory moved ({e})")
+        return "left"
     try:
         # never replaces a file already there; a claimed link is put back as
         # the link (not as its target, which may not even be there yet)
@@ -370,8 +387,8 @@ def _restore(claim, f, at=_HERE):
     except FileExistsError:
         return "taken"
     except OSError as e:
-        print(f"inshimtu2: cannot put {at.show(claim)} back as {at.show(f)} without risking "
-              f"a newer file ({e}); it is left under that name", file=sys.stderr, flush=True)
+        _stop_deleting(f"cannot put {at.show(claim)} back as {at.show(f)} without risking a "
+                       f"newer file ({e}); it is left under that name")
         return "left"
 
 
@@ -476,6 +493,10 @@ def _maybe_inshimtu(pid):
         return False
     except PermissionError:
         pass                                 # alive, someone else's
+    except (OverflowError, ValueError):
+        # not a pid this system has (a name Inshimtu did not make): cannot
+        # tell whose it is, so it is left alone and reported
+        return True
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             return b"inshimtu" in f.read().lower()
@@ -556,7 +577,7 @@ def _delete(item, root=None, keep=()):
         print(f"inshimtu2: not deleting {item.path}: --delete has stopped ({_deletion_stopped})",
               file=sys.stderr, flush=True)
         return False
-    if not _delete_one(item, item.path, root, keep, still=pieces_unchanged):
+    if not _delete_one(item, item.path, root, keep, still=pieces_unchanged, removed=True):
         return False
     dirs = set()
     for f in item.pieces:
@@ -589,19 +610,27 @@ def _delete(item, root=None, keep=()):
     return True
 
 
-def _delete_one(item, f, root, keep, still=None):
-    """Delete one file of a step; True if it is gone. Under ``root``, the
-    file's directory is reached from ``root`` without following links, and
-    every operation is made in it (see ``_open_dir_in``)."""
+def _delete_one(item, f, root, keep, still=None, removed=False):
+    """Delete one file of a step; True if it is gone. With ``removed`` (the
+    header), True only if this call removed it: a header that is not there
+    may have moved (its directory renamed), and its pieces must stay. Under
+    ``root``, the file's directory is reached from ``root`` without following
+    links, and every operation is made in it (see ``_open_dir_in``)."""
     if os.path.realpath(f) in keep:          # another step needs it
         return False
     d, name = os.path.split(os.path.abspath(f))
+    if root is not None and os.path.realpath(os.path.dirname(f) or ".") != os.path.realpath(d):
+        # "sub/../p.vti" through a link "sub": the file read is not the one at
+        # the plain path, which may be another step's
+        print(f"inshimtu2: not deleting {f}: its path leads elsewhere through a link",
+              file=sys.stderr, flush=True)
+        return False
     at = _HERE
     if root is not None:
         try:
             at = _At(_open_dir_in(root, d), d, root)
         except FileNotFoundError:
-            return True                      # its directory is gone, and it with it
+            return not removed               # its directory is gone, and it with it
         except OSError as e:
             print(f"inshimtu2: not deleting {f}: not under {root} without links ({e})",
                   file=sys.stderr, flush=True)
@@ -617,7 +646,7 @@ def _delete_one(item, f, root, keep, still=None):
         os.remove(name, dir_fd=at.fd)
         return True
     except FileNotFoundError:
-        return True
+        return not removed                   # gone already (not by this call)
     except OSError as e:
         print(f"inshimtu2: cannot delete {f}: {e}", file=sys.stderr, flush=True)
         return False
@@ -631,11 +660,18 @@ class _NamedByOthers:
     the headers this run has deleted: with --delete, a piece shared between
     steps stays while any of them is left."""
 
-    def __init__(self, owners, gone, header):
+    def __init__(self, owners, gone, header, waiting=()):
+        # owners: the inventory, or a function giving it (watcher.piece_owners,
+        # asked for each file: a header written during the cleanup protects too)
         self.owners, self.gone, self.header = owners, gone, header
+        # inputs found but not processed yet: a piece that is one is kept
+        self.waiting = {os.path.realpath(p) for p in waiting}
 
     def __contains__(self, path):
-        return any(h != self.header and h not in self.gone for h in self.owners.get(path, ()))
+        if path in self.waiting:
+            return True
+        owners = self.owners() if callable(self.owners) else self.owners
+        return any(h != self.header and h not in self.gone for h in owners.get(path, ()))
 
 
 def main(argv=None):
@@ -682,7 +718,7 @@ def _run(a, comm):
             # (it may be a generation the stopped run never visualized)
             _recover_claims(a.watch, restore=a.delete,
                             takes=lambda d, name: bool(watcher.rx.fullmatch(name))
-                            and (a.recursive or d == a.watch))
+                            and not RESERVED.search(name) and (a.recursive or d == a.watch))
             ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
         if a.backend == "ascent":
             from .ascent_driver import AscentDriver
@@ -806,18 +842,20 @@ def _run(a, comm):
                 # would have found them incomplete
                 expired = reason is not None and drain_until is not None and time.time() >= drain_until
                 ready = [] if finished else watcher.scan(force=a.replay)
-                if expired and ready:
-                    # everything this scan hands out passed readiness after the
-                    # deadline, a new generation of a held step too (the held
-                    # one, replaced, is not run: this counts for that path)
-                    late = [it for it in ready if it.path not in rejected]
+                if reason is not None and drain_until is not None and ready:
+                    # a hand-off that passed readiness after the deadline (the
+                    # whole scan, if it began after it; else by when each file
+                    # was found ready), a new generation of a held step too
+                    # (the held one, replaced, is not run: this counts for it)
+                    late = [it for it in ready if it.path not in rejected
+                            and (expired or it.ready_at >= drain_until)]
                     for it in late:
                         print(f"inshimtu2: {os.path.basename(it.path)} became complete after the "
                               "drain's deadline: not processed", file=sys.stderr, flush=True)
                     failed += len(late)
                     rejected.update(it.path for it in late)
                     held = [it for it in held if it.path not in rejected]
-                    ready = []
+                    ready = [it for it in ready if it.path not in rejected]
                 if ready:
                     last_arrival = time.time()
                 for it in ready:
@@ -913,7 +951,7 @@ def _run(a, comm):
                         # who names which pieces now: only headers there now,
                         # so one republished during this cleanup protects too
                         _delete(it, a.watch, _AnyOf(keep, _NamedByOthers(
-                            watcher.piece_owners(), set(), it.path)))
+                            watcher.piece_owners, set(), it.path, watcher.waiting())))
                 skipped += len(skip)
                 if finished:
                     account_lost()
@@ -1036,13 +1074,12 @@ def _run(a, comm):
                     if comm:
                         comm.Barrier()
                     if rank == 0:
-                        # who names which pieces now, not before the read and
-                        # Catalyst (headers may have come or changed meanwhile)
-                        owners = watcher.piece_owners()
-                        # (read now, it holds only headers there now: one under a
-                        # name this pass deleted is a replacement, and protects too)
-                        _delete(it, a.watch, _AnyOf(needed,
-                                                    _NamedByOthers(owners, set(), it.path)))
+                        # who names which pieces: asked again for each file
+                        # (headers may come or change during the cleanup too);
+                        # only headers there then, so one under a name this
+                        # run deleted is a replacement, and protects too
+                        _delete(it, a.watch, _AnyOf(needed, _NamedByOthers(
+                            watcher.piece_owners, set(), it.path, watcher.waiting())))
                     t3 = time.time()
                 processed += 1
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
