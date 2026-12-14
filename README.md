@@ -169,17 +169,22 @@ single-component field arrays (multi-component arrays, bit arrays and point
 coordinates are copied, one array per component): image data, rectilinear, structured and unstructured grids and poly
 data (mixed linear cell shapes; pixels and voxels as quads and hexahedra; points
 without cells, such as particles, as a point mesh, and a one-point grid as one
-vertex; multi-component, 64-bit integer and bit arrays).
+vertex; multi-component, 64-bit integer and bit arrays). A polyline of fewer than
+2 points or a triangle strip of fewer than 3 is dropped; if the data has cell
+arrays, that fails the step instead (its values would be lost unseen).
 Multiblock and partitioned data are passed as one mesh per block (Catalyst's
 `multimesh` channel type). Every rank passes every block, in the same order, with
 an empty mesh where it holds none of a block, since ParaView places the meshes by
-position; the partitions of one block that a rank holds are merged into one.
+position; the partitions of one block that a rank holds are merged into one
+(a `.vtm` block written by several ranks, as pieces, is one block too). Mesh
+names are the blocks' names in the file; an unnamed block inside a named one is
+`<that name>_<index>`, any other `block_<flat index>`.
 Partitions that differ in their arrays (one has an array the other lacks, or
 with another type or number of components) fail the step: merged, those arrays
 would be dropped.
 
 A VTK XML file that a reader reports an error for (a missing or truncated piece)
-counts as failed, on whichever rank needed that piece.
+counts as failed, on whichever rank needed that piece; the reader's message is in the error.
 
 ## Parallel
 
@@ -374,7 +379,9 @@ Catalyst 2.1 built with Python bindings.
   the rest would drop it, and its cell data, unseen.
 * A piece that is not a regular file (a FIFO, a device) keeps its step waiting: it
   is never opened.
-* A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
+* A point array and a cell array with the same name: the cell array is passed as `<name>_cell`,
+  except `vtkGhostType`: the cell array keeps that name (so ParaView knows the ghost cells)
+  and the point array is passed as `vtkGhostType_point`.
   A `/` in an array name becomes `_`; in a block name, every character other
   than letters, digits, `_`, `.` and `-` does. Arrays without a name, string
   arrays and the data set's field data (other than its time) are not passed.

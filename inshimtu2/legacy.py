@@ -271,6 +271,8 @@ def _check(r):
         raise _Unknown() if dataset else _Short()
     if REQUIRED[dataset] - seen or empty is not None:
         raise _Short()                       # cut before what it must hold
+    if dataset == "UNSTRUCTURED_GRID" and "CELLS" in seen and "CELL_TYPES" not in seen:
+        raise _Short()                       # cells are never written without their types
 
 
 def _metadata(r):

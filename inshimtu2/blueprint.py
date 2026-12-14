@@ -105,7 +105,10 @@ def blocks(data):
         return out
     if data.IsA("vtkPartitionedDataSet"):
         return [((0,), None, _merge(data))]
-    it = data.NewIterator()
+    if data.IsA("vtkMultiBlockDataSet"):
+        _walk(data, 0, None, out)
+        return out
+    it = data.NewIterator()                  # another composite (AMR, say): its leaves
     it.SkipEmptyNodesOff()
     it.InitTraversal()
     while not it.IsDoneWithTraversal():
@@ -117,6 +120,32 @@ def blocks(data):
         out.append(((it.GetCurrentFlatIndex(),), name, _non_empty(it.GetCurrentDataObject())))
         it.GoToNextItem()
     return out
+
+
+def _walk(mb, index, parent_name, out):
+    """Add the blocks of multiblock ``mb`` (flat index ``index``) to ``out``;
+    the flat index after its subtree. Flat indices count every node, as VTK's
+    iterators do. A multi-piece block (one block held by several ranks, as
+    VTK's multiblock writers write it) is one block, its pieces merged, with
+    the block's name; an unnamed block in a named one is named after it."""
+    from vtkmodules.vtkCommonDataModel import vtkCompositeDataSet
+    for i in range(mb.GetNumberOfBlocks()):
+        index += 1
+        child = mb.GetBlock(i)
+        name = None
+        if mb.HasMetaData(i) and mb.GetMetaData(i).Has(vtkCompositeDataSet.NAME()):
+            name = mb.GetMetaData(i).Get(vtkCompositeDataSet.NAME())
+        if not name and parent_name:
+            name = f"{parent_name}_{i}"
+        if child is not None and child.IsA("vtkMultiBlockDataSet"):
+            index = _walk(child, index, name, out)
+        elif child is not None and child.IsA("vtkPartitionedDataSet"):
+            # (vtkMultiPieceDataSet is one): its pieces count as nodes too
+            out.append(((index,), name, _merge(child)))
+            index += child.GetNumberOfPartitions()
+        else:
+            out.append(((index,), name, _non_empty(child)))
+    return index
 
 
 def _non_empty(ds):
@@ -376,6 +405,11 @@ def _split_cells(ug):
         m = types == t
         new_type[m], each[m], fewer[m] = nt, n, f
         count[m] = np.maximum(sizes[m] - f, 0)
+    if (count == 0).any() and ug.GetCellData().GetNumberOfArrays():
+        # it would vanish, and its cell values with it (as a polygon that
+        # cannot be triangulated, this fails the step)
+        raise UnsupportedData("a polyline of fewer than 2 points or a triangle strip of fewer "
+                              "than 3 carries cell data, which cannot be passed without it")
     split = np.isin(types, list(_SPLIT))
     src = np.repeat(np.arange(types.size), count)              # the cell each comes from
     k = np.arange(src.size) - np.repeat(np.cumsum(count) - count, count)   # its index there
@@ -558,8 +592,14 @@ def _unstructured(ug, mesh):
     return keep
 
 
+GHOSTS = "vtkGhostType"
+
+
 def _fields(ds, mesh):
     keep = []
+    # ghost cells must keep VTK's name, or ParaView takes them for real cells
+    # (counted twice); ghost points, beside them, are passed as <name>_point
+    cell_ghosts = ds.GetCellData().GetArray(GHOSTS) is not None
     for assoc, fd in (("vertex", ds.GetPointData()), ("element", ds.GetCellData())):
         for i in range(fd.GetNumberOfArrays()):
             arr = fd.GetArray(i)  # None for non-numeric arrays
@@ -568,6 +608,8 @@ def _fields(ds, mesh):
             values = vtk_to_numpy(arr)
             # "/" separates levels in a Conduit path
             name = _path_safe(arr.GetName().replace("/", "_"))
+            if assoc == "vertex" and cell_ghosts and arr.GetName() == GHOSTS:
+                name += "_point"
             if mesh.has_path(f"fields/{name}"):
                 name += "_cell"          # a point array has this name already
             while mesh.has_path(f"fields/{name}"):
