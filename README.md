@@ -274,9 +274,9 @@ workflow has been checked.
   (handed out, waiting, or not processed), and so is a piece that is itself an
   input not processed (yet, or at all: one that failed), or one no scan has
   found yet (it came after the scan listed the directory). A `.pvd` in the
-  tree names files too: they are kept while it is there. The step's own
-  headers (its header, and one among its pieces, such as a `.vtm`'s `.pvti`)
-  do not keep its pieces. Who names what is looked at again before each file
+  tree names files too: they are kept while it is there. A header among a
+  step's pieces (a `.vtm`'s `.pvti`) is removed before the pieces it names;
+  one kept (another step names it too) keeps them. Who names what is looked at again before each file
   is deleted, so a header written during a cleanup protects too; a header
   written later that names an already deleted piece cannot be protected.
   Where a name leads through a link outside the watched tree is looked up when

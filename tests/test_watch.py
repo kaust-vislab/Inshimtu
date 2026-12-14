@@ -947,3 +947,42 @@ def test_a_header_named_by_a_header_is_followed(tmp_path):
           '<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
           '<DataSet index="0" file="loop.vtm"/></vtkMultiBlockDataSet></VTKFile>\n')
     assert all_pieces(str(tmp_path / "loop.vtm")) == [str(tmp_path / "loop.vtm")]
+
+
+def test_a_nested_header_not_there_yet_keeps_the_other_pieces_in_the_generation(tmp_path):
+    """s-1.vtm names x.vti and nope.pvti (not written yet): its generation
+    still lists both (nope unknown), so the .pvti arriving is a change."""
+    from inshimtu2.watch import _generation
+    write(tmp_path / "x.vti")
+    write(tmp_path / "s-1.vtm",
+          '<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+          '<DataSet index="0" file="x.vti"/><DataSet index="1" file="nope.pvti"/>'
+          '</vtkMultiBlockDataSet></VTKFile>\n')
+    g = _generation(str(tmp_path / "s-1.vtm"))
+    assert len(g[1]) == 2 and g[2][0] is not None and g[2][1] is None
+    write(tmp_path / "nope.pvti", PVTI.format(pieces=""))
+    assert _generation(str(tmp_path / "s-1.vtm")) != g
+
+
+def test_a_nested_header_rewritten_while_it_is_read_is_not_handed_out(tmp_path, monkeypatch):
+    """block.pvti is replaced right after its piece list was read: the
+    snapshot's piece list is the old generation's, so the step waits."""
+    write(tmp_path / "step-1.vtm",
+          '<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+          '<DataSet index="0" file="block.pvti"/></vtkMultiBlockDataSet></VTKFile>\n')
+    write(tmp_path / "block.pvti", PVTI.format(pieces='<Piece Source="p.vti"/>'))
+    write(tmp_path / "p.vti")
+    w = Watcher(str(tmp_path), r"step-(\d+)\.vtm", existing=True)
+    real = watch_mod.piece_files
+    done = []
+
+    def piece_files(path, *a, **k):
+        out = real(path, *a, **k)
+        if path.endswith("block.pvti") and not done:
+            done.append(1)                       # the producer replaces it now
+            os.remove(path)
+            write(path, PVTI.format(pieces='<Piece Source="q_other.vti"/>'))
+        return out
+    monkeypatch.setattr(watch_mod, "piece_files", piece_files)
+    with pytest.raises(OSError):
+        w._snapshot(str(tmp_path / "step-1.vtm"))
