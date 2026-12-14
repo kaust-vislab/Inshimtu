@@ -23,6 +23,8 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
+from . import legacy
+
 XML_SUFFIXES = (".vti", ".vtr", ".vts", ".vtu", ".vtp", ".vtm",
                 ".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp", ".vtpd", ".vtpc")
 PARALLEL_SUFFIXES = (".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp")
@@ -37,26 +39,35 @@ class Item:
     time: float | None = None
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
+    found: int = 0                   # its discovery's number (Watcher.found; 0: not known)
+    at_start: bool = False           # there when the watch started (--existing): not an arrival
     pieces: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
 
-def piece_files(path, partial=False):
+def piece_files(path, partial=False, name=None):
     """Paths of the files a VTK XML header names, in order: the pieces of a
     parallel file, or the block files of a .vtm, .vtpd or .vtpc. A header not
-    yet complete raises ValueError, or with ``partial`` gives the names so far."""
-    if path.endswith(PARALLEL_SUFFIXES):
+    yet complete raises ValueError, or with ``partial`` gives the names so far.
+    ``name``: the name that says which kind of header it is (default: its own)."""
+    name = name or path
+    if name.endswith(PARALLEL_SUFFIXES):
         tag, attr = "Piece", "Source"
-    elif path.endswith(COLLECTION_SUFFIXES):
+    elif name.endswith(COLLECTION_SUFFIXES):
         tag, attr = "DataSet", "file"
     else:
         return []
     names = []
+    # opened without waiting, and only a regular file read: a FIFO put in the
+    # header's place would block the parse (and the run) for good
+    f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
     try:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(f"{path} is not a regular file")
         # an XML parser, not a pattern: single quotes, spaces around "=" and
         # entities (p&amp;q.vti) are all valid. Start events: a header cut off
         # after <Piece Source="a.vti"> (not yet closed) names a.vti already
-        for _event, elem in ET.iterparse(path, events=("start",)):
+        for _event, elem in ET.iterparse(f, events=("start",)):
             if elem.tag == tag and elem.get(attr):
                 names.append(elem.get(attr))
     except ET.ParseError as e:
@@ -67,6 +78,8 @@ def piece_files(path, partial=False):
         # keeps it pending, not the end of the run
         if not partial:
             raise ValueError(f"{path}: cannot read its XML ({e})") from e
+    finally:
+        f.close()
     base = os.path.dirname(path)
     return [os.path.join(base, s) for s in names]
 
@@ -75,15 +88,26 @@ def piece_files(path, partial=False):
 # of a piece), or a generation set aside unread. Never an input, whatever
 # --pattern says
 RESERVED = re.compile(r"\.inshimtu-(deleting-(piece-)?|unread-)\d+$")
+# a generation set aside unread: kept for someone to look at, with its pieces
+UNREAD = re.compile(r"\.inshimtu-unread-\d+$")
+# in piece_owners(): headers that could not be read (they may name anything)
+UNREADABLE = "<unreadable>"
 
 
 def _uses_step(template):
     """Whether a marker template has a {step} field, formatted or not
     ({step:04d})."""
     import string
+
+    def fields(text, depth=0):
+        # a format spec can hold fields too: {path:{step}}
+        for _t, f, spec, _c in string.Formatter().parse(text):
+            if f is not None:
+                yield f
+            if spec and depth < 2:
+                yield from fields(spec, depth + 1)
     try:
-        return any(f == "step" or (f or "").startswith(("step.", "step["))
-                   for _t, f, _s, _c in string.Formatter().parse(template))
+        return any(f == "step" or f.startswith(("step.", "step[")) for f in fields(template))
     except ValueError:
         return False
 
@@ -152,8 +176,9 @@ def _unchanged(path, gen):
             if _stat(f) != old:
                 return False
         except OSError:
-            if old is not None:
-                return False
+            # a piece gone (old output cleaned up, pieces first): the same
+            # step, already handed out, not a new one; a piece put back is
+            continue
     return True
 
 
@@ -186,6 +211,18 @@ def xml_complete(path):
         return False
 
 
+def _complete(f):
+    """Whether a file's own content says it is complete: VTK XML (its closing
+    tag) and legacy VTK (every section whole); other formats cannot say.
+    ``legacy.UNTERMINATED``: maybe (see there)."""
+    if f.endswith(XML_SUFFIXES):
+        return xml_complete(f)
+    if f.lower().endswith(".vtk"):
+        verdict = legacy.complete(f)
+        return verdict if verdict == legacy.UNTERMINATED else verdict is not False
+    return True
+
+
 class Watcher:
     def __init__(self, directory, pattern, *, settle=0.0, marker=None, existing=False,
                  recursive=False, clock=time.time):
@@ -197,8 +234,17 @@ class Watcher:
         self.recursive = recursive
         self.clock = clock
         self.done = {}               # path -> generation (header and pieces) when handed out
-        self.last_discovery = None   # when a new (or rewritten) matching file was last found
+        # when a matching file was last found, other than one there at the
+        # start (--existing): what --idle and --slurm-job take as an arrival
+        self.last_discovery = None
+        self._at_start = set()       # --existing: files there at the start, not yet found
+        self._found_at_start = set()  # ... and found (until it goes)
         self._first_seen = {}
+        # discoveries are numbered: what a failure counted covers the ones
+        # found up to then (Schedule), and a later one is a new input
+        self.found = 0
+        self._found_no = {}          # path -> the number of its current discovery
+        self.vanished_found = {}     # path -> that number, for what vanished() reported
         self._pending = set()        # found, not handed out yet (see vanished())
         self._last = {}              # path -> signature at the previous scan
         self._changed_at = {}        # path -> when we last saw that signature change
@@ -208,7 +254,9 @@ class Watcher:
         self._marker_seen = {}
         self._pieces_named = {}      # header -> (its generation, the piece paths it names)
         self._owners = None          # the last piece_owners() inventory (see there)
-        if not existing:
+        if existing:
+            self._at_start = {p for p, name in self._candidates() if self.rx.fullmatch(name)}
+        else:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
             for path, name in self._candidates():
@@ -318,9 +366,15 @@ class Watcher:
         try:
             pieces, sig = self._snapshot(path)
             files = [path] + pieces
+            settle = self.settle
             for f in files:
-                if f.endswith(XML_SUFFIXES) and not xml_complete(f):
+                ok = _complete(f)
+                if not ok:
                     return False, pieces, sig
+                if ok == legacy.UNTERMINATED:
+                    # its last value may still be being written: unchanged a
+                    # while by our clock first (a marker says it is finished)
+                    settle = max(settle, legacy.UNTERMINATED_SETTLE)
             if self.marker:
                 return self._marker_ok(path, step, files), pieces, sig
         except (OSError, ValueError):
@@ -328,20 +382,33 @@ class Watcher:
         if self._last.get(path) != sig:
             # Time changes by our own clock, not the file's mtime: a file
             # system whose clock runs ahead must not hold files back forever.
+            # when this signature was seen, not when the scan began: a long
+            # scan must not count as time the file was seen unchanged
             self._last[path] = sig
-            self._changed_at[path] = now
+            self._changed_at[path] = self.clock()
             return False, pieces, sig
-        return now - self._changed_at[path] >= self.settle, pieces, sig
+        return self.clock() - self._changed_at[path] >= settle, pieces, sig
 
     def scan(self, *, force=False):
         """Return newly ready items, sorted by step. ``force`` skips the
         stability wait (not the completeness checks): used for replay."""
         now = self.clock()
         ready = []
+        # a file handed out that is gone now: one put there later is new, even
+        # with the same inode, size and time (a freed inode reused within one
+        # tick of the file system's clock)
+        for path in [p for p in self.done if not os.path.isfile(p)]:
+            self.forget(path)
         for path, m in self._matches():
             if path not in self._first_seen:
                 self._first_seen[path] = now
-                self.last_discovery = now
+                if path in self._at_start:
+                    self._at_start.discard(path)
+                    self._found_at_start.add(path)
+                else:
+                    self.last_discovery = now
+                self.found += 1
+                self._found_no[path] = self.found
             self._pending.add(path)
             step = self._step(m, path)
             if force:
@@ -370,10 +437,21 @@ class Watcher:
                               # when it passed, not when the scan began: a
                               # drain's deadline is judged by this
                               first_seen=self._first_seen[path], ready_at=self.clock(),
+                              found=self._found_no.get(path, 0),
+                              at_start=path in self._found_at_start,
                               pieces=pieces,
                               stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
         return ready
+
+    def forget(self, path):
+        """``path`` was handed out and is gone (deleted by --delete, say): a
+        file put there later is a new one, whatever its stat."""
+        self.done.pop(path, None)
+        self._first_seen.pop(path, None)
+        self._found_no.pop(path, None)       # a file there later is another discovery
+        self._found_at_start.discard(path)
+        self._arrival_step.pop(path, None)
 
     def _complete_only(self, path, step=None):
         """(complete, pieces, signature checked): replay's check, no waiting for
@@ -381,7 +459,7 @@ class Watcher:
         try:
             pieces, sig = self._snapshot(path)       # OSError if a piece is missing
             for f in [path] + pieces:
-                if f.endswith(XML_SUFFIXES) and not xml_complete(f):
+                if not _complete(f):
                     return False, pieces, sig
             if self.marker:
                 return self._marker_ok(path, step, [path] + pieces), pieces, sig
@@ -429,7 +507,9 @@ class Watcher:
         so when it starts): what it passes through outside the tree can change
         unseen. (One changed outside the tree during a cleanup is not seen.)"""
         cached = self._owners
-        if cached is None or not self._owners_still(cached):
+        # (with a part unreadable, looked at again every time: a permission
+        # change does not change a directory's mtime)
+        if cached is None or UNREADABLE in cached[2] or not self._owners_still(cached):
             cached = self._walk_owners()
         elif fresh and cached[3]:
             cached = cached[:4] + (cached[4], self._merge(cached[2], cached[3]))
@@ -447,28 +527,41 @@ class Watcher:
         return owners
 
     def _walk_owners(self):
-        dirs, headers, named = {}, {}, {}
+        dirs, headers, named, unreadable = {}, {}, {}, set()
         stack = [self.directory]
         while stack:
             d = stack.pop()
             try:
                 dirs[d] = os.stat(d).st_mtime_ns
                 entries = list(os.scandir(d))
+            except FileNotFoundError:
+                continue                     # gone: nothing there names anything
             except OSError:
+                unreadable.add(d)            # its headers may name anything
                 continue
             for e in entries:
                 try:
                     if e.is_dir(follow_symlinks=False):
                         stack.append(e.path)
                         continue
-                    if (not e.name.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES)
-                            or RESERVED.search(e.name) or not e.is_file()):
+                    # a header set aside unread keeps its pieces (it is kept
+                    # for someone to look at); a claim is being deleted
+                    plain = UNREAD.sub("", e.name)
+                    if (not plain.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES)
+                            or RESERVED.search(plain) or not e.is_file()):
                         continue
                     gen = _stat(e.path)
                     hit = self._pieces_named.get(e.path)
                     if hit is None or hit[0] != gen:
-                        hit = (gen, piece_files(e.path, partial=True))
-                except (OSError, ValueError):
+                        # (parsed by its own name's type: the set-aside name
+                        # hides it)
+                        hit = (gen, piece_files(e.path, partial=True, name=plain))
+                except FileNotFoundError:
+                    continue                 # gone since it was listed
+                except ValueError:
+                    continue                 # not XML a header could be
+                except OSError:
+                    unreadable.add(e.path)
                     continue
                 named[e.path] = hit
                 headers[e.path] = gen
@@ -487,6 +580,8 @@ class Watcher:
                     volatile.append((header, f))   # (only where it leads now counts)
                 else:
                     stable.setdefault(real, set()).add(header)
+        if unreadable:
+            stable[UNREADABLE] = unreadable
         self._owners = (dirs, headers, stable, volatile, time.time_ns(),
                         self._merge(stable, volatile))
         return self._owners
@@ -510,6 +605,17 @@ class Watcher:
         """Paths that match but are not ready yet."""
         return [p for p, _m in self._matches()]
 
+    def pending(self):
+        """The inputs the last scan found and did not hand out: what --delete
+        keeps without listing the directory again for each file (an input
+        found since is found by the next scan; one put where a deleted file
+        was is another generation, which deleting never removes)."""
+        return list(self._pending)
+
+    def found_no(self, path):
+        """The number of the discovery of what is at ``path`` now (0: none)."""
+        return self._found_no.get(path, 0)
+
     def waiting_steps(self):
         """The steps of the files that match but are not ready yet."""
         return [self._step(m, p) for p, m in self._matches()]
@@ -517,9 +623,13 @@ class Watcher:
     def vanished(self):
         """Files found but never handed out that are no longer there, each
         reported once: they were never visualized."""
-        gone = sorted(p for p in self._pending if not os.path.lexists(p))
+        # (an input is a regular file, or a link to one, as found: one that
+        # is now a dangling link, a directory or a FIFO is gone too)
+        gone = sorted(p for p in self._pending if not os.path.isfile(p))
         for p in gone:
             self._pending.discard(p)
+            self.vanished_found[p] = self._found_no.pop(p, 0)
+            self._found_at_start.discard(p)
             self._first_seen.pop(p, None)
             self._arrival_step.pop(p, None)  # a later file there is a new arrival
             self._last.pop(p, None)

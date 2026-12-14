@@ -13,7 +13,7 @@ dependencies = ["numpy"]
 # ParaView and Catalyst installs, not from PyPI.
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = ["pytest", "hypothesis"]
 mpi = ["mpi4py"]
 
 [tool.setuptools]

@@ -1,0 +1,222 @@
+"""Inputs with a history: a name that vanished before, an input that failed
+and is a piece of another step, files there before the watch started. Real
+Watcher, Schedule and deletion code in-process; Catalyst and the reader are
+replaced (as in test_counted_once.py)."""
+import os
+import signal
+import stat
+import time
+
+import pytest
+
+from inshimtu2 import cli
+from inshimtu2.watch import Watcher
+
+XML = '<?xml version="1.0"?>\n<VTKFile type="ImageData"><ImageData></ImageData></VTKFile>\n'
+CUT = '<?xml version="1.0"?>\n<VTKFile type="ImageData"><ImageData>'
+
+
+@pytest.fixture(autouse=True)
+def _a_sigterm_never_ends_pytest():
+    old = signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    yield
+    signal.signal(signal.SIGTERM, old)
+
+
+class _Data:
+    def IsA(self, name):
+        return False
+
+    def GetFieldData(self):
+        return None
+
+
+def _write(path, text=XML):
+    os.makedirs(os.path.dirname(str(path)), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def _replace(path, text=XML + " "):
+    tmp = str(path) + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _header(pieces):
+    return ('<?xml version="1.0"?>\n<VTKFile type="PImageData"><PImageData>'
+            + "".join(f'<Piece Source="{p}"/>' for p in pieces)
+            + "</PImageData></VTKFile>\n")
+
+
+def _run(monkeypatch, watcher_cls, args, on_read=None):
+    """cli.main with the given Watcher class; returns (rc, schedule, executed)."""
+    box, executed = {}, []
+
+    class Driver:
+        implementation_path = None
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def execute(self, step, t, data, **kw):
+            executed.append(step)
+            return 0.0, 0.0
+
+        def release(self):
+            pass
+
+        def finalize(self):
+            pass
+
+    class Sched(cli.Schedule):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            box["s"] = self
+
+    def read(path, rank=0, size=1):
+        if on_read:
+            on_read(path)
+        return _Data()
+
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "Driver", Driver)
+    monkeypatch.setattr(cli, "Watcher", watcher_cls)
+    monkeypatch.setattr(cli, "Schedule", Sched)
+    monkeypatch.setattr(cli, "read", read)
+    rc = cli.main(args + ["--script", __file__, "--poll", "0.01", "--quiet"])
+    return rc, box["s"], executed
+
+
+# -- an earlier vanish under the name does not cover a later input -----------
+
+
+def test_a_rewritten_hand_off_that_disappears_counts_even_after_an_earlier_vanish(
+        tmp_path, monkeypatch):
+    """s_1.vti is first written incomplete and removed (gen A: found, vanished,
+    counted failed). Later a complete s_1.vti appears (gen B, a new input: the
+    name's outcome was given), is handed out, and is replaced before it is
+    read (deferred, to be found again); then it is removed before the next
+    scan. Schedule.lost() counts the deferred path with
+    ``vanished_found[path]`` -- gen A's stale number -- which the failure
+    counted for gen A covers: gen B ends with no outcome at all."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    done = tmp_path / "done"
+    s1 = w_dir / "s_1.vti"
+    state = {"scans": 0}
+
+    class W(Watcher):
+        def scan(self, force=False):
+            state["scans"] += 1
+            n = state["scans"]
+            if n == 1:
+                _write(s1, CUT)                  # gen A, never completes
+            elif n == 2:
+                os.remove(s1)                    # ... and goes (counted next pass)
+            elif n == 3:
+                _write(s1)                       # gen B: a new input
+            elif n == 5:
+                os.remove(s1)                    # its replacement goes before a scan
+            elif n == 8:
+                done.write_text("")
+            items = super().scan(force=force)
+            if any(it.path == str(s1) for it in items):
+                state["handed"] = True
+                _replace(s1)                     # replaced right after the hand-off
+            return items
+
+    rc, sched, executed = _run(monkeypatch, W, [
+        "--watch", str(w_dir), "--pattern", r"s_(\d+)\.vti", "--done", str(done),
+        "--drain-timeout", "0"])
+    assert state.get("handed") and executed == []
+    outcomes = [o for o in sched.outcomes if o[1] == str(s1)]
+    # gen A (vanished) and gen B (handed out, rewritten, gone): two inputs
+    assert len(outcomes) == 2, outcomes
+
+
+# -- --delete keeps an input that was not processed, as a piece too ---------
+
+
+def test_delete_keeps_a_piece_that_is_an_input_failed_for_the_deadline(tmp_path, monkeypatch):
+    """--pattern takes both the header h_1.pvti and its piece p_2.vti. The
+    drain has begun (done file) and p_9.vti keeps it open. In the next scan
+    h_1 passes readiness before the deadline and p_2 after it (a scan that
+    crosses the deadline). p_2 is counted failed ("became complete after the
+    drain's deadline: not processed"), yet h_1's cleanup deletes it: README
+    Deleting says a piece that is itself an input not processed yet is kept."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    done = tmp_path / "done"
+    h1, p2, p9 = w_dir / "h_1.pvti", w_dir / "p_2.vti", w_dir / "p_9.vti"
+    state = {"scans": 0}
+
+    class W(Watcher):
+        def scan(self, force=False):
+            state["scans"] += 1
+            if state["scans"] == 1:
+                _write(p2)
+                _write(h1, _header(["p_2.vti"]))
+                _write(p9, CUT)                  # never completes: the drain stays open
+                done.write_text("")
+            return super().scan(force=force)
+
+        def _is_ready(self, path, step, now):
+            if state["scans"] == 2 and path == str(p2):
+                time.sleep(0.6)                  # this scan crosses the drain's deadline
+            return super()._is_ready(path, step, now)
+
+    rc, sched, executed = _run(monkeypatch, W, [
+        "--watch", str(w_dir), "--pattern", r"[hp]_(?P<step>\d+)\.p?vti", "--done", str(done),
+        "--drain-timeout", "0.3", "--delete"])
+    assert executed == [1]                       # h_1 was visualized
+    p2_out = [o for o in sched.outcomes if o[1] == str(p2)]
+    assert [o[0] for o in p2_out] == ["failed"], p2_out    # p_2, as an input: not processed
+    assert p2.exists(), "an input counted as not processed was deleted (as h_1's piece)"
+
+
+# -- files there at the start are not arrivals --------------------------------
+
+
+@pytest.fixture
+def fake_slurm(tmp_path, monkeypatch):
+    """squeue: the job 123 is RUNNING, its step 123.4 is not listed (not
+    started yet); sacct: does not know the step yet."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "squeue").write_text(
+        "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --steps=*) exit 0;; esac; done\n"
+        "echo RUNNING\n")
+    (bin_dir / "sacct").write_text("#!/bin/sh\nexit 0\n")
+    for exe in ("squeue", "sacct"):
+        p = bin_dir / exe
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+
+def test_slurm_step_not_started_is_waited_for_with_existing_files(tmp_path, monkeypatch,
+                                                                    fake_slurm):
+    """A batch script starts Inshimtu with --existing --slurm-job JOB.STEP and
+    then the simulation (the step). Files from an earlier segment are there.
+    README: "A step not started yet is waited for". The existing files count
+    as "files arrived", so the step is taken as gone at the first check, and
+    the run stops before the simulation has started."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    _write(w_dir / "s_1.vti")                    # an earlier segment's output
+    done = tmp_path / "done"
+    state = {"scans": 0}
+
+    class W(Watcher):
+        def scan(self, force=False):
+            state["scans"] += 1
+            if state["scans"] == 5:
+                done.write_text("")              # (only so the test ends when fixed)
+            return super().scan(force=force)
+
+    rc, sched, executed = _run(monkeypatch, W, [
+        "--watch", str(w_dir), "--pattern", r"s_(\d+)\.vti", "--existing",
+        "--slurm-job", "123.4", "--done", str(done), "--drain-timeout", "5"])
+    assert sched.reason.startswith("done file"), sched.reason
+    assert executed == [1]

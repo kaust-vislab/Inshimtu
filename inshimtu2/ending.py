@@ -7,7 +7,10 @@ Any one of these ends the watch; Inshimtu then processes what is still pending
 * ``pid``: a process (the simulation, on the same node) has exited;
 * ``slurm_job``: a Slurm job or step (``123``, ``123.4``) has ended (a state in
   ``SLURM_ENDED``, or no longer listed); a stopped, suspended or held job has not;
-* ``idle``: no new matching file for this many seconds, once at least one arrived.
+  a step not started yet has not either (it ends once squeue listed it and no
+  longer does, once sacct says it ended or new files arrived, or with its job);
+* ``idle``: no new matching file for this many seconds, once at least one arrived
+  (one there at the start, with ``--existing``, is not new).
 """
 import os
 import shutil
@@ -18,6 +21,11 @@ import time
 # one Slurm adds later) keeps the watch going
 SLURM_ENDED = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
                "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT"}
+
+
+# seconds one squeue or sacct may take (an answer late is no answer): a check
+# makes up to three, and a SIGTERM waits for them (Slurm's KillWait is 30 s)
+SLURM_TIMEOUT = 8
 
 
 class Ending:
@@ -32,9 +40,35 @@ class Ending:
         self._done_id = self._identity(done) if done else None
         self._last_slurm = -1e18
         self._slurm_state = None
+        self._step_seen = False      # a step ends once it has run: before, it is still to come
         self.reason = None
         if slurm_job and not shutil.which("squeue"):
             raise RuntimeError("--slurm-job needs squeue on PATH")
+
+    def _slurm_ended(self, last_arrival):
+        """Why the Slurm job or step has ended, or None. squeue lists only
+        running steps: one not listed and never seen may not have started yet
+        (the simulation's srun after Inshimtu's), or may have run between two
+        looks. It has ended if accounting (sacct) says so, if new files arrived
+        (it ran), or when its job ends."""
+        job = str(self.slurm_job)
+        state = _slurm_state(job)
+        if "." in job and state == "" and not self._step_seen:
+            done = _sacct_state(job)
+            if done in SLURM_ENDED:
+                return f"Slurm job {job} is {done}"
+            if done in (None, "") and last_arrival is not None:
+                # (accounting may lag; it does not say the step still runs)
+                return f"Slurm job {job} is gone (files arrived: it ran)"
+            parent = _slurm_state(job.split(".", 1)[0])
+            if parent is not None and (parent == "" or parent in SLURM_ENDED):
+                return f"Slurm job {job} never ran: its job is {parent or 'gone'}"
+            return None
+        if state == "RUNNING" and "." in job:
+            self._step_seen = True
+        if state is not None and (state == "" or state in SLURM_ENDED):
+            return f"Slurm job {job} is {state or 'gone'}"
+        return None
 
     @staticmethod
     def _identity(path):
@@ -63,9 +97,7 @@ class Ending:
             now = self.clock()
             if now - self._last_slurm >= self.slurm_every:
                 self._last_slurm = now
-                state = _slurm_state(self.slurm_job)
-                if state is not None and (state == "" or state in SLURM_ENDED):
-                    self.reason = f"Slurm job {self.slurm_job} is {state or 'gone'}"
+                self.reason = self._slurm_ended(last_arrival)
         if (not self.reason and self.idle is not None and last_arrival is not None
                 and self.clock() - last_arrival >= self.idle):
             self.reason = f"no new file for {self.idle:g} s"
@@ -89,6 +121,35 @@ def _alive(pid):
         return True
 
 
+def _slurm_env():
+    # squeue's and sacct's filters from the environment (SQUEUE_USERS,
+    # SQUEUE_STATES, SACCT_...) could hide the job, which would read as gone;
+    # which cluster to ask stays
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("SQUEUE_", "SACCT_")) or k in ("SQUEUE_CLUSTERS", "SACCT_CLUSTERS")}
+
+
+def _sacct_state(step):
+    """A step's state from Slurm accounting: its first word ("CANCELLED by
+    123" is CANCELLED), "" if accounting does not know it (not started), None
+    if there is no accounting to ask."""
+    if not shutil.which("sacct"):
+        return None
+    try:
+        out = subprocess.run(["sacct", "-n", "-P", f"--jobs={step}", "--format=JobID,State"],
+                             capture_output=True, text=True, timeout=SLURM_TIMEOUT,
+                             env=_slurm_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    for line in out.stdout.splitlines():
+        jid, _, st = line.strip().partition("|")
+        if jid == str(step) and st.split():
+            return st.split()[0]
+    return ""
+
+
 def _slurm_state(job):
     """Job state from squeue: '' if squeue no longer lists it, None if squeue failed.
     An array job has a row per task: a task still active is its state, so the
@@ -101,7 +162,8 @@ def _slurm_state(job):
         # leaves out must not read as gone
         args = [f"--steps={job}"] if step else [f"--jobs={job}", "--states=all"]
         out = subprocess.run(["squeue", "-h", *args, "-o", "%i" if step else "%T"],
-                             capture_output=True, text=True, timeout=30)
+                             capture_output=True, text=True, timeout=SLURM_TIMEOUT,
+                             env=_slurm_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     if out.returncode != 0:

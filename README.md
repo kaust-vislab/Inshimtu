@@ -115,6 +115,13 @@ A matching file is read only when all of these hold:
 * for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists,
   and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names;
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
+* a legacy VTK file (`.vtk`) holds every section its data set type needs, each
+  with all its values (ASCII or binary, file versions 4 and 5). A file cut
+  exactly between two sections, after the last required one, looks complete;
+  a construct the check does not know (a string array, say) is left to the
+  settle time and the reader. A file whose last line has no newline (written
+  by hand, say) is read once it has been unchanged for 2 s (at once with
+  `--replay`): until then its last value may still be being written;
 * the file and its pieces were unchanged over one scan, and for `--settle S`
   seconds by Inshimtu's own clock (file system clock skew does not matter);
 * or, with `--marker '{path}.done'`, instead of the last check, the marker file
@@ -147,13 +154,13 @@ name per step.
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
 | `--pid P` | stop when process `P` exits (same node) |
-| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends |
-| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
+| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once new files arrived (not ones there at the start, with `--existing`) and squeue does not list it (unless `sacct` says it still runs), or when its job ends. `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
+| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first new file (files there at the start, with `--existing`, are not new): if none may ever come, add `--done`, `--pid` or `--slurm-job` |
 | `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker`, if given, is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips; only inside `--watch`. See [Deleting](#deleting) |
+| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips (once the steps picked over them were processed); only inside `--watch`. See [Deleting](#deleting) |
 | `--backend catalyst\|ascent` | `catalyst` (default) runs `--script`s; `ascent` runs `--actions` (below) |
 | `--actions F` | Ascent actions, YAML (JSON if `F` ends in `.json`), as in `ascent_actions.yaml` |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
@@ -161,9 +168,12 @@ name per step.
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
 | `--ready-file F` | create `F` once watching has started (its first line is the pid); a batch script can wait for it before starting the simulation. When a stop condition starts the drain, a line `stopping: <reason>` is added |
 | `--perf-dir D` | write timings (below) |
+| `--quiet`, `--version` | no line per processed file; print the version |
 
 The time given to Catalyst comes, in order, from the `time` group, `--dt`, a
-`TimeValue` field in the data, or the step.
+one-value `TimeValue` (or `TIME`, `time`) field in the data's field data or, in
+a multiblock file, in a block's (VTK's writers put it there), the time
+ParaView's reader gives the data (other formats), or the step.
 
 SIGTERM (a Slurm time limit or `scancel`) and SIGINT stop the watch, also during
 the drain a stop condition started: the step in hand is finished, Catalyst is
@@ -183,18 +193,30 @@ in `--perf-dir` (`processed`, `failed`, `ended_because`) has the real outcome.
 ## Reading formats
 
 VTK XML files (`.vti`, `.vtr`, `.vts`, `.vtu`, `.vtp`, `.vtm` and their parallel
-headers) are read with VTK's readers. Anything else goes through the reader ParaView
-chooses for that file name, so formats ParaView opens (legacy VTK, NetCDF, HDF5,
-Exodus, ...) can be watched too.
+headers) are read with VTK's readers, and NetCDF files (`.nc`, `.nc4`, `.ncdf`,
+`.cdf`) with VTK's CF-convention reader (ParaView 6.2 would pick its EAM reader
+for any `.nc`). That reader reads the variables on one set of dimensions at a
+time: a file with several (`u(z, y, x)` beside `v(y, x)`) arrives as one block
+per set, named after its dimensions (`z_y_x`, `y_x`). Files that do not follow
+the CF conventions may fail (raw WRF output does: its `Time` dimension has no
+coordinate variable). Anything else goes through the reader ParaView chooses for that
+file name, so formats ParaView opens (legacy VTK, HDF5, Exodus, ...) can be
+watched too. A file that holds several times (a `.pvd`, an Exodus file) is
+read at its first time, and that time is given to Catalyst.
 
-The data is described to Catalyst as Conduit Mesh Blueprint without copying the
-field arrays: image data, rectilinear, structured and unstructured grids and poly
+The data is described to Catalyst as Conduit Mesh Blueprint without copying
+single-component field arrays (multi-component arrays, bit arrays and point
+coordinates are copied, one array per component): image data, rectilinear, structured and unstructured grids and poly
 data (mixed linear cell shapes; pixels and voxels as quads and hexahedra; points
-without cells, such as particles, as a point mesh; multi-component and bit arrays).
+without cells, such as particles, as a point mesh, and a one-point grid as one
+vertex; multi-component, 64-bit integer and bit arrays).
 Multiblock and partitioned data are passed as one mesh per block (Catalyst's
 `multimesh` channel type). Every rank passes every block, in the same order, with
 an empty mesh where it holds none of a block, since ParaView places the meshes by
 position; the partitions of one block that a rank holds are merged into one.
+Partitions that differ in their arrays (one has an array the other lacks, or
+with another type or number of components) fail the step: merged, those arrays
+would be dropped.
 
 A VTK XML file that a reader reports an error for (a missing or truncated piece)
 counts as failed, on whichever rank needed that piece.
@@ -213,8 +235,12 @@ gives it), so each file is read once in total and the Catalyst script sees the
 data spread over the ranks, as from a parallel simulation. A reader that cannot
 split its data is read by rank 0 alone.
 
-A Catalyst script that fails ends the run (a fatal error), with one rank or
-several. ParaView disables a script that raised for the rest of the run (with
+A Catalyst script that cannot be loaded when Catalyst starts (missing, or
+removed while it starts) ends the run before any step. A Catalyst script that
+fails ends the run (a fatal error), with one rank or several. A script that
+raises on one rank while the others are inside a collective of its own (a
+parallel render, say) cannot be caught: those ranks wait inside ParaView, so
+give a parallel job a time limit. ParaView disables a script that raised for the rest of the run (with
 ParaView 6.2.1 the later steps fail without the script running), and with
 several ranks nothing shows that their pipelines still match, so the next step
 could hang. Data Inshimtu cannot describe (an unsupported cell type, say) fails
@@ -287,8 +313,10 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
   ends normally reports every rank's finalize and step log, not only rank 0's.
   `finalized` says that `catalyst_finalize` returned success; ParaView logs an error raised in a script's own
   `catalyst_finalize` and still returns success, so look for those in the log;
-* `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
-  `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
+* `steps/rank_NNNNN.jsonl`: one line per processed file per rank, in seconds: `read`
+  (with the ranks' checks that the file did not change), `wrap` (describing the
+  data, and waiting for every rank to agree it can be passed), `execute`
+  (Catalyst), `delete`, and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
   `lag` (first seen until done). Each line carries the `run_id` too.
 
@@ -323,20 +351,23 @@ workflow has been checked.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory, in any subdirectory
   (handed out, waiting, or not processed), and so is a piece that is itself an
-  input not processed yet. Who names what is looked at again before each file
+  input not processed (yet, or at all: one that failed). Who names what is looked at again before each file
   is deleted, so a header written during a cleanup protects too; a header
   written later that names an already deleted piece cannot be protected.
   Where a name leads through a link outside the watched tree is looked up when
-  each cleanup starts: such a link changed during a cleanup is not seen.
+  each cleanup starts: such a link changed during a cleanup is not seen. A
+  directory or header in the tree that cannot be read may name anything:
+  while there is one, nothing is deleted (and each file kept says why). A
+  header set aside as `.inshimtu-unread-N` (below) keeps its pieces too.
 * The pieces go only once the cleanup has removed the header itself: if the
   header is not there (it moved, or something else removed it), its pieces
   are kept. A piece named through a link and `..` (`sub/../p.vti`, `sub` a
   link) is kept: the file read is not the one at the plain path.
 * A subdirectory the pieces of a step leave empty is removed: the very
   directory they were deleted from, not one made again under its name since
-  (checked just before, so only one made in the instant between is not
-  seen). A simulation that writes every step into one directory it made only
-  once must keep something else in it, or make it again before each step.
+  (Inshimtu holds it open until then, so a new one cannot take its identity).
+  A simulation that writes every step into one directory it made only once
+  must keep something else in it, or make it again before each step.
 * A file is claimed by renaming it to `NAME.inshimtu-deleting-PID` (a piece:
   `NAME.inshimtu-deleting-piece-PID`), checked, then removed or put back. The header goes first and its pieces only after
   it, so a header replaced meanwhile keeps the pieces it names (one published
@@ -382,9 +413,9 @@ workflow has been checked.
 
 ## Tests
 
-ParaView's Python may have no pytest (Kitware's binaries have none). It is pure
-Python, so install it beside and put it on the path, as CI does, with a Python
-of the same version as ParaView's (pytest's dependencies differ between
+ParaView's Python may have no pytest or hypothesis (Kitware's binaries have
+none). Both are pure Python, so install them beside and put it on the path, as CI does, with a Python
+of the same version as ParaView's (their dependencies differ between
 versions); then run the tests with
 ParaView's Python:
 
@@ -392,7 +423,7 @@ ParaView's Python:
 cp tests/env.sh.example tests/env.sh   # edit the paths
 source tests/env.sh
 py=$(pvpython -c 'import sys; print("python%d.%d" % sys.version_info[:2])' | tail -1)
-$py -m pip install --target ~/pytest-site pytest         # once
+$py -m pip install --target ~/pytest-site pytest hypothesis   # once
 export PYTHONPATH=~/pytest-site:$PYTHONPATH
 pvpython -m pytest tests
 ```
@@ -407,6 +438,15 @@ for another launcher (MPICH: `INSHIMTU_MPIEXEC=mpiexec`). Without ParaView the
 tests that need it are skipped; set `INSHIMTU_TESTS_NO_SKIP=1` to make any
 skipped test fail the run.
 
+`tests/test_properties.py` runs Inshimtu with `--delete` against random
+sequences of what can happen to the watched directory while it works: files
+written, rewritten in place, replaced, removed or linked, headers naming
+shared pieces, written while they are read or deleted, and signals. It checks
+that no file a header there names is deleted, that only a generation that was
+processed (or skipped by the policy) is deleted, and that every input found
+ends exactly once (processed, skipped, or reported as failed). It runs 60 cases;
+`INSHIMTU_PROPERTY_EXAMPLES=5000` searches longer.
+
 GitHub Actions runs `ruff`, the plain-Python tests on Python 3.10 and 3.12, and
 the whole suite (no skips allowed) under Kitware's ParaView 6.2.1 binary with
 Catalyst 2.1 built with Python bindings.
@@ -414,15 +454,18 @@ Catalyst 2.1 built with Python bindings.
 ## Limitations
 
 * Files are found by scanning the directory, so very large directories make each scan slower.
-* Cell shapes beyond the linear ones (quadratic, polyhedra) are not supported: such a
-  file is reported as failed and the run goes on. Polygons mixed with other shapes are
+* Cell shapes beyond the linear ones (quadratic, polyhedra, pentagonal and
+  hexagonal prisms) and empty cells are not supported: such a file is reported
+  as failed and the run goes on, before any of its cells are rebuilt. Polygons mixed with other shapes are
   triangulated; a polygon VTK cannot triangulate (all its points on a line, say) fails
   the file, as does a partition that is not a data set (a hyper-tree grid): sending
   the rest would drop it, and its cell data, unseen.
 * A piece that is not a regular file (a FIFO, a device) keeps its step waiting: it
   is never opened.
 * A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
-  A `/` in an array or block name becomes `_`.
+  A `/` in an array name becomes `_`; in a block name, every character other
+  than letters, digits, `_`, `.` and `-` does. Arrays without a name, string
+  arrays and the data set's field data (other than its time) are not passed.
 * If one rank hits an unexpected error, all ranks stop (`MPI_Abort`) rather than wait.
 * Inshimtu holds one step in memory at a time, to leave room for the simulation:
   the previous step's data is released before the next file is read. Catalyst sees

@@ -6,6 +6,16 @@ import pytest
 from inshimtu2.perf import PerfLog
 
 
+
+@pytest.fixture
+def logs():
+    """PerfLogs a test only constructs: their step logs are closed after it
+    (no summary written)."""
+    made = []
+    yield made
+    for log in made:
+        log.close_steps()
+
 def test_logs_of_ranks_an_earlier_run_had_are_removed(tmp_path):
     steps = tmp_path / "inshimtu_timers" / "steps"
     steps.mkdir(parents=True)
@@ -24,31 +34,31 @@ def test_logs_of_ranks_an_earlier_run_had_are_removed(tmp_path):
 
 
 
-def test_an_earlier_summary_does_not_survive_a_new_start(tmp_path):
+def test_an_earlier_summary_does_not_survive_a_new_start(tmp_path, logs):
     """A run that fails before its summary must not leave the last run's one
     beside its own (truncated) step logs."""
     timers = tmp_path / "inshimtu_timers"
     timers.mkdir()
     (timers / "summary.json").write_text('{"processed": 7}')
-    PerfLog(str(tmp_path), rank=1)                           # other ranks leave it to rank 0
+    logs.append(PerfLog(str(tmp_path), rank=1))              # other ranks leave it to rank 0
     assert (timers / "summary.json").exists()
-    PerfLog(str(tmp_path), rank=0)
+    logs.append(PerfLog(str(tmp_path), rank=0))
     assert not (timers / "summary.json").exists()
 
 
 
-def test_a_new_start_leaves_nothing_of_an_earlier_larger_run(tmp_path):
+def test_a_new_start_leaves_nothing_of_an_earlier_larger_run(tmp_path, logs):
     timers = tmp_path / "inshimtu_timers"
     steps = timers / "steps"
     steps.mkdir(parents=True)
     (timers / "metadata.json").write_text('{"ranks": 2}')
     (steps / "rank_00001.jsonl").write_text('{"old": 1}\n')
-    PerfLog(str(tmp_path), rank=0, size=1)                  # before anything can fail
+    logs.append(PerfLog(str(tmp_path), rank=0, size=1))     # before anything can fail
     assert not (timers / "metadata.json").exists()
     assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
 
 
-def test_a_new_start_clears_every_rank_log_before_any_rank_opens_one(tmp_path):
+def test_a_new_start_clears_every_rank_log_before_any_rank_opens_one(tmp_path, logs):
     """Same rank count: rank 1's old log must not stand beside this run's
     summary if this run stops before rank 1 reopens it."""
     steps = tmp_path / "inshimtu_timers" / "steps"
@@ -62,7 +72,7 @@ def test_a_new_start_clears_every_rank_log_before_any_rank_opens_one(tmp_path):
 
         def bcast(self, obj, root=0):
             return obj
-    PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
+    logs.append(PerfLog(str(tmp_path), rank=0, size=2, comm=Comm()))
     assert order == [[]]                    # cleared before the barrier, nothing opened yet
     assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
 

@@ -76,7 +76,8 @@ def run(tmp_path, *args, ranks=1, background=False, timeout=180, pvpython=None):
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
+        # a timeout, or Ctrl-C (which the run's own group does not get)
         signal_group(proc, signal.SIGKILL)
         proc.communicate()
         raise
@@ -484,6 +485,8 @@ def test_signal_stops_cleanly(tmp_path, sig, behind_launcher):
     w.mkdir()
     pvpython = None
     if behind_launcher:
+        if pvbin("pvpython") is None:
+            pytest.skip("needs pvpython on PATH or under PARAVIEW_INSTALL")
         pvpython = tmp_path / "pvpython"
         # like Kitware's bin/pvpython: run the real one as a child, do not forward
         pvpython.write_text(f"#!/bin/bash\ntrap 'true' TERM INT\n{shlex.quote(pvbin('pvpython'))} \"$@\"\n")

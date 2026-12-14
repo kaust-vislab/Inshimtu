@@ -797,3 +797,115 @@ def test_a_fifo_named_as_a_piece_never_blocks(tmp_path, replay):
     t.start()
     t.join(10)
     assert done and not any(done[0])
+
+
+def test_a_file_gone_and_back_with_the_same_stat_is_new(tmp_path, monkeypatch):
+    """Found by the property test: a file handed out, deleted, and a new one
+    under its name that got the freed inode, the same size and the same mtime
+    (one tick of a coarse clock) was taken for the one already handed out."""
+    from inshimtu2 import watch
+    f = tmp_path / "s_1.vti"
+    write(f, XML)
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    assert [it.step for it in w.scan(force=True)] == [1]
+    same = watch._stat(str(f))
+    real = watch._stat
+    monkeypatch.setattr(watch, "_stat", lambda p, dir_fd=None: (
+        same if p == str(f) else real(p, dir_fd=dir_fd)))
+    f.unlink()
+    assert w.scan(force=True) == []                  # it is gone: forgotten
+    write(f, XML)                                    # back, with the same stat
+    assert [it.step for it in w.scan(force=True)] == [1]
+    # forgotten when told, too (--delete removed it): no scan between
+    assert w.scan(force=True) == []
+    f.unlink()
+    w.forget(str(f))
+    write(f, XML)
+    assert [it.step for it in w.scan(force=True)] == [1]
+
+
+def test_a_fifo_in_a_headers_place_does_not_block(tmp_path):
+    """Opening a FIFO waits for a writer: the parse would hang the run."""
+    import threading
+    os.mkfifo(tmp_path / "h-1.pvti")
+    out = []
+
+    def parse():
+        try:
+            piece_files(str(tmp_path / "h-1.pvti"))
+        except (OSError, ValueError) as e:
+            out.append(e)
+    t = threading.Thread(target=parse, daemon=True)
+    t.start()
+    t.join(5)
+    if t.is_alive():                       # unblock the thread before failing
+        fd = os.open(tmp_path / "h-1.pvti", os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+    assert not t.is_alive() and out
+
+
+def test_step_inside_a_format_spec_counts(tmp_path):
+    assert watch_mod._uses_step("{path:{step}}")
+    assert not watch_mod._uses_step("{path:>{width}}")
+
+
+def test_the_settle_time_starts_when_the_change_is_seen(tmp_path):
+    """A scan that took long must not count as time the file sat unchanged."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"g-(\d+)\.raw", settle=5, clock=clock)
+    write(tmp_path / "g-1.raw", "x", mtime=clock.t)
+    start = clock.t
+    clock.t += 10                          # the scan began at start; it is now later
+    w._is_ready(str(tmp_path / "g-1.raw"), 1, start)
+    assert not w._is_ready(str(tmp_path / "g-1.raw"), 1, clock.t)[0]
+
+
+def test_a_header_set_aside_unread_keeps_its_pieces(tmp_path):
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
+    write(tmp_path / "h-1.pvti.inshimtu-unread-7", PVTI.format(pieces='<Piece Source="shared.vti"/>'))
+    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
+def test_a_directory_that_cannot_be_read_keeps_everything(tmp_path):
+    """Its headers may name any file: the inventory says so."""
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", recursive=True, clock=clock)
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    hidden.chmod(0)
+    try:
+        owners = w.piece_owners()
+    finally:
+        hidden.chmod(0o755)
+    assert owners.get(watch_mod.UNREADABLE) == {str(hidden)}
+
+
+def test_a_legacy_file_without_its_final_newline_is_read_once_it_stays_unchanged(tmp_path):
+    """All its values are there, but the last one may still be being written
+    ("0." of "0.5"): read once unchanged for UNTERMINATED_SETTLE by our clock."""
+    from inshimtu2 import legacy
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vtk", clock=clock)
+    write(tmp_path / "s_1.vtk", "# vtk DataFile Version 4.2\nt\nASCII\nDATASET POLYDATA\n"
+          "POINTS 1 float\n0 0 0.5", mtime=clock.t)
+    assert w.scan() == []
+    clock.t += legacy.UNTERMINATED_SETTLE - 0.5
+    assert w.scan() == []
+    clock.t += 1
+    assert [i.step for i in w.scan()] == [1]
+
+
+def test_files_there_at_the_start_are_handed_out_but_are_not_arrivals(tmp_path):
+    """--existing: they are processed, but --idle and --slurm-job count only
+    files that came after the start (a later one there is new)."""
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    items = w.scan(force=True)
+    assert [i.step for i in items] == [1] and items[0].at_start
+    assert w.last_discovery is None
+    write(tmp_path / "s_2.vti")
+    items = w.scan(force=True)
+    assert [i.step for i in items] == [2] and not items[0].at_start
+    assert w.last_discovery is not None

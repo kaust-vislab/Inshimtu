@@ -5,9 +5,19 @@ import time
 from . import blueprint
 
 
-class MissingBindings(RuntimeError):
-    """Catalyst's Python bindings cannot be imported (a setup error: the run
-    writes its summary and ends with this message)."""
+class SetupError(RuntimeError):
+    """The run cannot start (it writes its summary and ends with this
+    message, no traceback)."""
+
+
+class MissingBindings(SetupError):
+    """Catalyst's Python bindings cannot be imported."""
+
+
+class ScriptNotLoaded(SetupError):
+    """A Catalyst script was not registered: ParaView skips a script it cannot
+    find with only a warning, and every step would then "succeed" without it
+    (and --delete remove what it never visualized)."""
 
 
 def _import_catalyst():
@@ -37,6 +47,40 @@ class CatalystFailed(RuntimeError):
     agreed = True
 
 
+def _identity(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _paraview_pipelines():
+    """ParaView's in-situ helper, if this process's ParaView is the one
+    Catalyst initialized (pvpython with ParaView's Catalyst); else None."""
+    try:
+        from paraview.modules.vtkPVInSitu import vtkInSituInitializationHelper as helper
+    except Exception:  # not pvpython, or a ParaView without in-situ support
+        return None
+    return helper if helper.IsInitialized() else None
+
+
+def _check_registered(scripts, before):
+    """Raise ScriptNotLoaded unless every script was registered. ParaView's
+    own list where this process can see it (its scripts are named scriptN);
+    else each script must be the same file after initialize as before it:
+    one there before and after was there when Catalyst looked."""
+    helper = _paraview_pipelines()
+    for i, (s, was) in enumerate(zip(scripts, before)):
+        if helper is not None:
+            ok = helper.GetPipeline(f"script{i}") is not None
+        else:
+            ok = was is not None and _identity(s) == was
+        if not ok:
+            raise ScriptNotLoaded(f"Catalyst did not load the script {s} (it was missing, or "
+                                  "replaced, when Catalyst started): no step would run it")
+
+
 class Driver:
     def __init__(self, scripts, *, channel="grid", implementation="paraview",
                  search_path=None, script_args=(), comm=None):
@@ -58,9 +102,19 @@ class Driver:
         # remove a file a script later fails on. This setting takes precedence
         # over the environment; Catalyst 2.0 ignores it.
         node["catalyst/async/enabled"] = 0
+        scripts = [os.path.abspath(s) for s in scripts]
+        before = [_identity(s) for s in scripts]
         self.catalyst.initialize(node)
         self._held = None
         self.implementation_path = self._about()
+        try:
+            _check_registered(scripts, before)
+        except ScriptNotLoaded:
+            try:
+                self.catalyst.finalize(self.conduit.Node())
+            except Exception:  # the run ends with the setup error either way
+                pass
+            raise
 
     def _about(self):
         about = self.conduit.Node()
@@ -157,8 +211,29 @@ class Driver:
 
 
 def data_time(data):
-    """A time value stored in the data's field data, if any: the first of the
-    names below that is a scalar (one component) with a value."""
+    """The time stored with the data, if any: in its field data (the first of
+    the names below that is a scalar with a value), else in a block's field
+    data (VTK's writers put it there in a composite file), else the time a
+    reader gave it (``DATA_TIME_STEP``: ParaView's readers of other formats)."""
+    if data is None:
+        return None
+    t = _field_time(data)
+    if t is None and data.IsA("vtkCompositeDataSet"):
+        it = data.NewIterator()
+        it.InitTraversal()
+        while t is None and not it.IsDoneWithTraversal():
+            t = _field_time(it.GetCurrentDataObject())
+            it.GoToNextItem()
+    if t is None:
+        from vtkmodules.vtkCommonDataModel import vtkDataObject
+        info = data.GetInformation() if hasattr(data, "GetInformation") else None
+        key = vtkDataObject.DATA_TIME_STEP()
+        if info is not None and info.Has(key):
+            t = float(info.Get(key))
+    return t
+
+
+def _field_time(data):
     fd = data.GetFieldData() if data is not None else None
     if fd is None:
         return None

@@ -58,6 +58,8 @@ def wavelet():
 
 def test_initialize_node(make, tmp_path):
     a, b = tmp_path / "a.py", tmp_path / "b.py"
+    a.write_text("")
+    b.write_text("")
     d, fake = make(scripts=[str(a), str(b)], script_args=["x=1", 2], search_path="/lib/cat",
                    implementation="paraview", comm=FakeComm())
     yaml = fake.calls[0][1]
@@ -70,6 +72,7 @@ def test_initialize_node(make, tmp_path):
 
 def test_relative_script_paths_become_absolute(make, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "s.py").write_text("")
     _, fake = make(scripts=["s.py"])
     assert str(tmp_path / "s.py") in fake.calls[0][1]
 
@@ -291,3 +294,47 @@ def test_a_step_paraview_cannot_hold_fails_that_step_only(make, step):
         d.execute(step, 1.0, wavelet())
     assert not [c for c in fake.calls if c[0] == "execute"]
     d.execute(2**31 - 1, 1.0, wavelet())                 # the largest it holds
+
+
+@pytest.mark.parametrize("change", ["removed", "replaced"])
+def test_a_script_gone_while_catalyst_starts_is_a_setup_error(make, tmp_path, change):
+    """ParaView skips a script it cannot find with a warning only (probed
+    with ParaView 6.2.1): every step would then succeed without running it."""
+    from inshimtu2 import catalyst_driver
+    script = tmp_path / "s.py"
+    script.write_text("")
+
+    class Changing(FakeCatalyst):
+        def initialize(self, node):
+            super().initialize(node)
+            script.unlink()
+            if change == "replaced":
+                script.write_text("another")
+    fake = Changing()
+    with pytest.raises(catalyst_driver.ScriptNotLoaded, match="s.py"):
+        make(fake, scripts=[str(script)])
+    assert fake.calls[-1][0] == "finalize"
+
+
+def test_paraview_says_which_scripts_it_registered(tmp_path):
+    """With ParaView's Catalyst in this process its own list decides: a
+    script missing when it started is not there (a real Catalyst, in a child
+    process: Catalyst is initialized once per process)."""
+    import subprocess
+    from conftest import HAVE_CATALYST, ROOT, pvbin
+    pvpython = pvbin("pvpython")
+    if not HAVE_CATALYST or pvpython is None:
+        pytest.skip("needs pvpython, Catalyst Python bindings and INSHIMTU_CATALYST_LIB")
+    there = tmp_path / "s.py"
+    there.write_text("def catalyst_execute(info):\n    pass\n")
+    code = ("import sys; sys.path.insert(0, %r)\n"
+            "from inshimtu2.catalyst_driver import Driver, ScriptNotLoaded\n"
+            "import os\n"
+            "Driver([%r], search_path=os.environ['INSHIMTU_CATALYST_LIB']).finalize()\n"
+            "try:\n"
+            "    Driver([%r, %r], search_path=os.environ['INSHIMTU_CATALYST_LIB'])\n"
+            "except ScriptNotLoaded as e:\n"
+            "    print('refused:', e)\n") % (ROOT, str(there), str(there), str(tmp_path / "no.py"))
+    out = subprocess.run([pvpython, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert "refused:" in out.stdout and "no.py" in out.stdout
