@@ -75,7 +75,8 @@ stop condition.
 A matching file is read only when all of these hold:
 
 * for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists,
-  and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names;
+  and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names (and the
+  pieces of a header it names in turn, such as a `.pvti` block);
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
 * a legacy VTK file (`.vtk`) holds every section its data set type needs, each
   with all its values (ASCII or binary, file versions 4 and 5). A file cut
@@ -271,12 +272,17 @@ workflow has been checked.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory, in any subdirectory
   (handed out, waiting, or not processed), and so is a piece that is itself an
-  input not processed (yet, or at all: one that failed). Who names what is looked at again before each file
+  input not processed (yet, or at all: one that failed), or one no scan has
+  found yet (it came after the scan listed the directory). A `.pvd` in the
+  tree names files too: they are kept while it is there. The step's own
+  headers (its header, and one among its pieces, such as a `.vtm`'s `.pvti`)
+  do not keep its pieces. Who names what is looked at again before each file
   is deleted, so a header written during a cleanup protects too; a header
   written later that names an already deleted piece cannot be protected.
   Where a name leads through a link outside the watched tree is looked up when
   each cleanup starts: such a link changed during a cleanup is not seen. A
-  directory or header in the tree that cannot be read may name anything:
+  directory or header in the tree that cannot be read (or in an encoding
+  Python does not know) may name anything:
   while there is one, nothing is deleted (and each file kept says why). A
   header set aside as `.inshimtu-unread-N` (below) keeps its pieces too.
 * The pieces go only once the cleanup has removed the header itself: if the

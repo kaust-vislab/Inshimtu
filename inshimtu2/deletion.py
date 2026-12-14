@@ -20,7 +20,9 @@ import stat
 import sys
 from dataclasses import dataclass
 
-from .watch import UNREADABLE, file_generation
+from .watch import COLLECTION_SUFFIXES, PARALLEL_SUFFIXES, UNREADABLE, file_generation
+
+HEADER_SUFFIXES = PARALLEL_SUFFIXES + COLLECTION_SUFFIXES
 
 DELETE, KEEP, GONE = "delete", "keep", "gone"
 INPUT, PIECE = "input", "piece"
@@ -256,27 +258,41 @@ class Keep:
     other headers there now that name it (``owners``: the inventory
     {real path: headers}, or a function giving it, asked for each file, so a
     header written during the cleanup counts too). ``header``: the step's own
-    header (it names its own pieces)."""
+    header (it names its own pieces). ``unseen(path)``: whether a file is an
+    input no scan has found yet (one that came after the scan listed the
+    directory): kept for the next scan, as one waiting."""
 
-    def __init__(self, needed=(), waiting=(), owners=None, header=None):
+    def __init__(self, needed=(), waiting=(), owners=None, header=None, unseen=None,
+                 own=()):
         self.needed = needed
         self.waiting = {os.path.realpath(p) for p in waiting}
-        self.owners, self.header = owners, header
+        self.owners, self.header, self.unseen = owners, header, unseen
+        # the step's own headers: its header, and headers among its pieces
+        # (a .vtm's .pvti): they name the step's own pieces
+        self._own = {os.path.realpath(h) for h in [header, *own]
+                     if h is not None and h.endswith(HEADER_SUFFIXES)}
+        self._header_real = os.path.realpath(header) if header is not None else None
         self._fresh = True                   # the first look of this cleanup
 
-    def facts(self, real):
-        """(needed, waiting, named_by, unreadable) for the file at ``real``."""
+    def facts(self, real, path=None):
+        """(needed, waiting, named_by, unreadable) for the file at ``real``
+        (``path``: its name as the step gives it)."""
         owners = self.owners
         if callable(owners):
             # where names through links lead: looked up again when a cleanup
             # starts (the tree's own changes are seen at every call)
             owners, self._fresh = owners(fresh=self._fresh), False
         owners = owners or {}
-        named = frozenset(h for h in owners.get(real, ()) if h != self.header)
+        named = frozenset(h for h in owners.get(real, ())
+                          if h != self.header and os.path.realpath(h) not in self._own)
         # a part of the tree that could not be read may hold a header naming
         # anything: nothing is deleted while it is so
-        return (real in self.needed, real in self.waiting, named,
-                frozenset(owners.get(UNREADABLE, ())))
+        # (a piece: the step's header is handed out, and one replacing it is
+        # told by its generation)
+        waiting = real in self.waiting or bool(
+            self.unseen is not None and path is not None
+            and os.path.realpath(path) != self._header_real and self.unseen(path))
+        return (real in self.needed, waiting, named, frozenset(owners.get(UNREADABLE, ())))
 
 
 # -- looking at a file ----------------------------------------------------
@@ -284,7 +300,7 @@ class Keep:
 def _seen(f, name, at, keep, real, moved=False):
     """The snapshot of a file of a step: ``name`` in ``at`` (the file, or its
     claim), whose plain path is ``f`` and real path ``real``."""
-    needed, waiting, named, unreadable = (keep.facts(real) if keep is not None else
+    needed, waiting, named, unreadable = (keep.facts(real, f) if keep is not None else
                                           (False, False, frozenset(), frozenset()))
     d = os.path.dirname(os.path.abspath(f))
     try:

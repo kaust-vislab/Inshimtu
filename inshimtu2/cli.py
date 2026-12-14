@@ -273,7 +273,9 @@ def _run(a, comm):
                                                        waiting=(watcher.pending() + list(sched.deferred)
                                                                 + list(sched.unprocessed)),
                                                        owners=watcher.piece_owners,
-                                                       header=it.path)):
+                                                       header=it.path,
+                                                       own=it.pieces,
+                                                       unseen=getattr(watcher, "unseen_input", None))):
             # removed: a file there before the next scan is new, even if it
             # looks the same (an inode reused within one mtime tick)
             watcher.forget(it.path)

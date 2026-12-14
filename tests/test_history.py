@@ -308,3 +308,32 @@ def test_complete_file_written_before_done_is_processed(tmp_path, monkeypatch):
     # s_3 was complete before done.flag appeared: it must be processed
     assert executed == [1, 2, 3], (executed, summ)
     assert rc == 0, summ
+
+
+# -- an input no scan has found yet is not deleted as a piece -----------------
+
+
+def test_a_piece_that_is_an_input_not_found_yet_is_kept(tmp_path, monkeypatch):
+    """--pattern takes the header h_1.pvti and its piece p_2.vti. The first
+    scan listed the directory before p_2 was there; h_1 then passed (p_2 was
+    complete by its check). h_1's cleanup must keep p_2: no scan has found
+    it as an input yet, and the next one does."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    h1, p2 = w_dir / "h_1.pvti", w_dir / "p_2.vti"
+    _write(p2)
+    _write(h1, _header(["p_2.vti"]))
+    state = {"lists": 0}
+
+    class W(Watcher):
+        def _candidates(self, recursive=None):
+            state["lists"] += 1
+            for path, name in super()._candidates(recursive):
+                if state["lists"] <= 2 and name == "p_2.vti":
+                    continue                     # not there yet when listed
+                yield path, name
+
+    rc, sched, executed = _run(monkeypatch, W, [
+        "--watch", str(w_dir), "--pattern", r"[hp]_(?P<step>\d+)\.p?vti", "--existing",
+        "--replay", "--delete"])
+    assert executed == [1, 2], (executed, sched.outcomes)

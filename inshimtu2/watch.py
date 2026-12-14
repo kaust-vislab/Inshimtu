@@ -29,6 +29,10 @@ XML_SUFFIXES = (".vti", ".vtr", ".vts", ".vtu", ".vtp", ".vtm",
                 ".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp", ".vtpd", ".vtpc")
 PARALLEL_SUFFIXES = (".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp")
 COLLECTION_SUFFIXES = (".vtm", ".vtpd", ".vtpc")
+# a ParaView data file (.pvd) names data sets too: only who owns a piece
+# asks it (as an input it is ParaView's to read, not a header whose files
+# are its pieces: they are other steps)
+OWNER_SUFFIXES = PARALLEL_SUFFIXES + COLLECTION_SUFFIXES + (".pvd",)
 XML_END = b"</VTKFile>"
 
 
@@ -48,15 +52,18 @@ class Item:
     stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
 
-def piece_files(path, partial=False, name=None):
+def piece_files(path, partial=False, name=None, pvd=False):
     """Paths of the files a VTK XML header names, in order: the pieces of a
-    parallel file, or the block files of a .vtm, .vtpd or .vtpc. A header not
-    yet complete raises ValueError, or with ``partial`` gives the names so far.
-    ``name``: the name that says which kind of header it is (default: its own)."""
+    parallel file, or the block files of a .vtm, .vtpd or .vtpc (and with
+    ``pvd`` the data sets of a .pvd). A header not yet complete raises
+    ValueError, or with ``partial`` gives the names so far; one whose
+    encoding cannot be read raises ValueError, or with ``partial`` OSError
+    (it may name anything). ``name``: the name that says which kind of header
+    it is (default: its own)."""
     name = name or path
     if name.endswith(PARALLEL_SUFFIXES):
         tag, attr = "Piece", "Source"
-    elif name.endswith(COLLECTION_SUFFIXES):
+    elif name.endswith(COLLECTION_SUFFIXES) or (pvd and name.endswith(".pvd")):
         tag, attr = "DataSet", "file"
     else:
         return []
@@ -78,9 +85,11 @@ def piece_files(path, partial=False, name=None):
             raise ValueError(f"{path}: not complete XML ({e})") from e
     except (LookupError, UnicodeError) as e:
         # an encoding Python does not know: this header is unreadable, which
-        # keeps it pending, not the end of the run
+        # keeps it pending, not the end of the run; and asked who owns a
+        # piece, it may name any (not "names nothing")
         if not partial:
             raise ValueError(f"{path}: cannot read its XML ({e})") from e
+        raise OSError(f"{path}: cannot read its XML ({e})") from e
     finally:
         f.close()
     base = os.path.dirname(path)
@@ -149,6 +158,25 @@ def stats(files):
     return {f: _stat(f) for f in files}
 
 
+def all_pieces(path):
+    """``piece_files(path)``, as it lists them, followed by the pieces of
+    those that are headers in turn (a .vtm naming a .pvti). Each header is
+    followed once: one naming itself, or one that names it, does not loop."""
+    out, followed = [], {os.path.realpath(path)}
+
+    def walk(header):
+        pieces = piece_files(header)
+        out.extend(pieces)
+        for f in pieces:
+            if f.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES):
+                real = os.path.realpath(f)
+                if real not in followed:
+                    followed.add(real)
+                    walk(f)
+    walk(path)
+    return out
+
+
 def _generation(path):
     """The header's stat and its pieces', to tell a rewrite even when only the
     pieces change. Pieces that cannot be listed or are missing count as unknown.
@@ -156,7 +184,7 @@ def _generation(path):
     later)."""
     before = _stat(path)
     try:
-        pieces = piece_files(path)
+        pieces = all_pieces(path)
     except (OSError, ValueError):
         pieces = []
     sig = []
@@ -342,7 +370,7 @@ class Watcher:
         """(pieces, signature of the file and its pieces), with the piece list
         read from the generation the signature describes."""
         before = _stat(path)
-        pieces = piece_files(path)
+        pieces = all_pieces(path)            # a header's headers' too
         for f in pieces:
             # a FIFO (or a device) named as a piece: opening it to check or
             # read it could wait for a writer forever
@@ -562,7 +590,7 @@ class Watcher:
                     # a header set aside unread keeps its pieces (it is kept
                     # for someone to look at); a claim is being deleted
                     plain = UNREAD.sub("", e.name)
-                    if (not plain.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES)
+                    if (not plain.endswith(OWNER_SUFFIXES)
                             or RESERVED.search(plain) or not e.is_file()):
                         continue
                     gen = _stat(e.path)
@@ -570,7 +598,7 @@ class Watcher:
                     if hit is None or hit[0] != gen:
                         # (parsed by its own name's type: the set-aside name
                         # hides it)
-                        hit = (gen, piece_files(e.path, partial=True, name=plain))
+                        hit = (gen, piece_files(e.path, partial=True, name=plain, pvd=True))
                 except FileNotFoundError:
                     continue                 # gone since it was listed
                 except ValueError:
@@ -626,6 +654,23 @@ class Watcher:
         found since is found by the next scan; one put where a deleted file
         was is another generation, which deleting never removes)."""
         return list(self._pending)
+
+    def unseen_input(self, path):
+        """Whether ``path`` is an input (it matches, where a scan looks) that
+        no scan has found: one that came after the last scan listed the
+        directory. Not a file there before the watch (without --existing):
+        that is not an input."""
+        name = os.path.basename(path)
+        if not self.rx.fullmatch(name) or RESERVED.search(name):
+            return False
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(self.directory))
+        parts = rel.split(os.sep)
+        if rel.startswith(os.pardir) or (len(parts) > 1 and not self.recursive):
+            return False
+        key = self.directory
+        for part in parts:                   # as the scan names it (scandir's join)
+            key = os.path.join(key, part)
+        return key not in self._first_seen and key not in self.done
 
     def found_no(self, path):
         """The number of the discovery of what is at ``path`` now (0: none)."""

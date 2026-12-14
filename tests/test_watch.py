@@ -668,7 +668,8 @@ def test_a_header_in_an_encoding_python_lacks_stays_pending(tmp_path):
           '<VTKFile><PImageData><Piece Source="p.vti"/></PImageData></VTKFile>\n')
     w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
     assert w.scan(force=True) == []
-    assert w.piece_owners() == {}
+    # asked who owns a piece, it may name any: unreadable, not "names nothing"
+    assert w.piece_owners() == {watch_mod.UNREADABLE: {str(tmp_path / "a-1.pvti")}}
 
 
 def test_much_trailing_white_space_after_the_tag_is_complete(tmp_path):
@@ -925,3 +926,24 @@ def test_files_there_at_the_start_are_handed_out_but_are_not_arrivals(tmp_path):
     items = w.scan(force=True)
     assert [i.step for i in items] == [2] and not items[0].at_start
     assert w.last_discovery is not None
+
+
+def test_a_header_named_by_a_header_is_followed(tmp_path):
+    """step-1.vtm names block.pvti, which names p.vti: the step is not ready
+    while p.vti is missing, and is once it is there (its pieces are the
+    .pvti and p.vti)."""
+    from inshimtu2.watch import all_pieces
+    write(tmp_path / "step-1.vtm",
+          '<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+          '<DataSet index="0" file="block.pvti"/></vtkMultiBlockDataSet></VTKFile>\n')
+    write(tmp_path / "block.pvti", PVTI.format(pieces='<Piece Source="p.vti"/>'))
+    w = Watcher(str(tmp_path), r"step-(\d+)\.vtm", existing=True)
+    assert w.scan(force=True) == []                       # p.vti missing
+    write(tmp_path / "p.vti")
+    items = w.scan(force=True)
+    assert [os.path.basename(p) for p in items[0].pieces] == ["block.pvti", "p.vti"]
+    # a header naming itself (or one that names it) does not loop
+    write(tmp_path / "loop.vtm",
+          '<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+          '<DataSet index="0" file="loop.vtm"/></vtkMultiBlockDataSet></VTKFile>\n')
+    assert all_pieces(str(tmp_path / "loop.vtm")) == [str(tmp_path / "loop.vtm")]
