@@ -62,18 +62,45 @@ def _read_xml(path, rank, size):
 
 
 # NetCDF: ParaView 6.2 picks its EAM reader for any .nc file, which fails on
-# others; VTK's CF reader reads CF-convention files (WRF's included)
+# others; VTK's CF reader reads CF-convention files
 NETCDF_SUFFIXES = (".nc", ".nc4", ".ncdf", ".cdf")
+
+
+def _read_netcdf(path, rank, size):
+    """A NetCDF file with VTK's CF reader. It reads the variables on one set
+    of dimensions at a time: with several sets (``u(z, y, x)`` beside
+    ``v(y, x)``), each is a block named after its dimensions (``z_y_x``)."""
+    from vtkmodules.vtkCommonDataModel import vtkCompositeDataSet, vtkMultiBlockDataSet
+    from vtkmodules.vtkIONetCDF import vtkNetCDFCFReader
+
+    def reader(dims=None):
+        r = vtkNetCDFCFReader()
+        r.SetFileName(path)
+        r.UpdateInformation()
+        if dims is not None:
+            r.SetDimensions(dims)
+        return r
+
+    r = reader()
+    sets = r.GetAllDimensions()
+    sets = [sets.GetValue(i) for i in range(sets.GetNumberOfValues())] if sets is not None else []
+    if len(sets) <= 1:
+        return _update(r, path, rank, size)
+    mb, any_data = vtkMultiBlockDataSet(), False
+    for i, dims in enumerate(sets):
+        data = _update(reader(dims), path, rank, size)
+        mb.SetBlock(i, data)
+        name = "_".join(d.strip() for d in dims.strip("()").split(","))
+        mb.GetMetaData(i).Set(vtkCompositeDataSet.NAME(), name)
+        any_data = any_data or data is not None
+    return mb if any_data else None
 
 
 def _read_any(path, rank, size):
     """Read with the reader ParaView would choose for this file name (VTK's
     CF reader for NetCDF)."""
     if path.lower().endswith(NETCDF_SUFFIXES):
-        from vtkmodules.vtkIONetCDF import vtkNetCDFCFReader
-        r = vtkNetCDFCFReader()
-        r.SetFileName(path)
-        return _update(r, path, rank, size)
+        return _read_netcdf(path, rank, size)
     _paraview_catalyst_workaround()
     from paraview import simple  # imported lazily: needs a ParaView session
     try:

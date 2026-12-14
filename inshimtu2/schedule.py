@@ -62,7 +62,7 @@ class Schedule:
         self.report = report or (lambda m: print(f"inshimtu2: {m}", file=sys.stderr, flush=True))
         self.held = []           # replay: ready steps waiting for an earlier one
         self.chosen = set()      # paths the policy picked, not yet consumed: picked once
-        self.deferred = {}       # rewritten paths, until handed out again
+        self.deferred = {}       # rewritten paths, until handed out again -> discovery number
         # counted as failed (rewritten after the deadline, never complete,
         # stopped): not read again, and not counted again
         self.rejected = set()
@@ -72,21 +72,31 @@ class Schedule:
         self.last_arrival = None
         self.outcomes = []       # (kind, path, why): one per input
         self.late = False        # the drain's deadline has passed (as of the last pass)
-        # one input, one outcome. A failure counted for a path covers every
-        # generation of it found up to then (a held step and its newer
-        # generation are one input), a failed hand-off its own generation;
-        # a later failure there counts only for one found later. Needs the
-        # watcher's discovery numbers (``discoveries``: found, found_no(),
-        # vanished_found); without them every failure counts.
+        # one input, one outcome. The watcher numbers each discovery (a
+        # rewrite is found anew). A failure counted for a path covers the
+        # generation it is for and those of it found since, up to the one
+        # there now (a held step and its newer generation are one input); a
+        # failed hand-off covers its own generation only; a failure for a
+        # generation covered already is not counted again. Needs the
+        # watcher's numbers (``discoveries``: found_no(), vanished_found);
+        # without them, or for a discovery not numbered (0), every failure counts.
         self.discoveries = None
-        self.counted_upto = {}   # path -> Watcher.found when a failure was counted for it
+        self.counted_upto = {}   # path -> the discovery number a failure covers up to
         self.counted_handoffs = {}   # path -> discovery numbers of failed hand-offs
+        # paths whose input was counted failed, and not processed or skipped
+        # since: --delete keeps them, as a piece of another step too
+        self.unprocessed = set()
         self.processed = self.skipped = self.failed = 0
 
     # -- outcomes ---------------------------------------------------------
 
     def _outcome(self, kind, path, why=""):
         self.outcomes.append((kind, path, why))
+        if path is not None:
+            if kind in ("processed", "skipped"):
+                self.unprocessed.discard(path)
+            elif kind == "failed":
+                self.unprocessed.add(path)
         if kind == "processed":
             self.processed += 1
         elif kind == "skipped":
@@ -97,13 +107,17 @@ class Schedule:
                 self.report(why)
 
     def _fail(self, path, why, found=None):
-        """Count a failure for ``path``, covering the generations found so far,
-        unless one counted already covers ``found`` (its discovery number).
-        Returns whether it counted."""
-        if self.discoveries is not None and found and found <= self.counted_upto.get(path, 0):
-            return False
+        """Count a failure for the generation ``found`` (its discovery number;
+        None: the one at ``path`` now) and those of the path found since,
+        unless one counted already covers it. Returns whether it counted."""
         if self.discoveries is not None:
-            self.counted_upto[path] = self.discoveries.found
+            now_there = self._found(path)
+            if found is None:
+                found = now_there
+            if found and found <= self.counted_upto.get(path, 0):
+                return False
+            if found or now_there:
+                self.counted_upto[path] = max(found, now_there, self.counted_upto.get(path, 0))
         self._outcome("failed", path, why)
         return True
 
@@ -142,10 +156,11 @@ class Schedule:
         self.held = [h for h in self.held if h.path not in lost]
         known = self.discoveries.vanished_found if self.discoveries is not None else {}
         for p in sorted(lost):
-            self.deferred.pop(p, None)
+            # the discovery that went: the hand-off's, if it was deferred
+            found = self.deferred.pop(p, None) or known.get(p, 0)
+            known.pop(p, None)
             self.chosen.discard(p)           # a later file under the name is a new pick
-            self._fail(p, f"{_name(p)} disappeared before it was read: not processed",
-                       known.get(p))
+            self._fail(p, f"{_name(p)} disappeared before it was read: not processed", found)
 
     def plan(self, *, now, signal, scan, waiting, waiting_steps, last_discovery, ending,
              generation, exists, vanished):
@@ -170,7 +185,7 @@ class Schedule:
                     if q not in self.rejected]
             self.rejected.update(left)
             for q in left:
-                self._fail(q, f"{_name(q)} not processed: stopped by a signal", self._found(q))
+                self._fail(q, f"{_name(q)} not processed: stopped by a signal")
             self.held = []
             p.finished = True
         # the drain's deadline passed before this scan (a long step): files
@@ -191,7 +206,8 @@ class Schedule:
                            "not processed", it.found)
             self.held = [it for it in self.held if it.path not in self.rejected]
         ready = [it for it in ready if it.path not in self.rejected]
-        if ready:
+        if any(not getattr(it, "at_start", False) for it in ready):
+            # (a file there when the watch started, --existing, did not arrive)
             self.last_arrival = now()
         for it in ready:
             self.deferred.pop(it.path, None)
@@ -230,17 +246,17 @@ class Schedule:
             elif t >= self.drain_until:
                 self.rejected.update(left)
                 for q in left:
-                    self._fail(q, f"{_name(q)} never became complete", self._found(q))
+                    self._fail(q, f"{_name(q)} never became complete")
                 p.finished = True
         if p.finished:
             self.lost(vanished(), exists)
             # still there but not found again in time (the waiting files
             # above are counted already)
             counted = set(waiting()) | self.rejected
-            for q in list(self.deferred):
+            for q, found in list(self.deferred.items()):
                 if q not in counted:
                     self._fail(q, f"{_name(q)} was rewritten and not read again: not processed",
-                               self._found(q))
+                               found or 0)
             self.deferred.clear()
         self.late = self.drain_until is not None and t >= self.drain_until
         return p
@@ -254,7 +270,7 @@ class Schedule:
             if state == "same":
                 out.append(it)
             elif state == "changed":
-                self.deferred[it.path] = it.step
+                self.deferred[it.path] = it.found
             else:
                 self._fail(it.path, f"{it.path} (or a piece) is gone: not processed", it.found)
         return out
@@ -283,7 +299,7 @@ class Schedule:
             elif state == "changed":
                 # rewritten: the watcher finds the new generation, and that
                 # wait (or the deadline) decides it, once
-                self.deferred[it.path] = it.step
+                self.deferred[it.path] = it.found
                 if self.drain_until is None or t < self.drain_until:
                     # step order: the later steps wait for it again (they keep
                     # their policy picks, by path)
@@ -319,7 +335,7 @@ class Schedule:
                        "deadline: not processed", it.found)
             return False
         self.chosen.add(it.path)             # its new generation keeps the policy's pick
-        self.deferred[it.path] = it.step
+        self.deferred[it.path] = it.found
         if self.replay:
             self.held = sorted(list(rest[1:]) + self.held, key=lambda x: (x.step, x.path))
             return True

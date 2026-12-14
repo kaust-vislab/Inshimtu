@@ -116,8 +116,8 @@ name per step.
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
 | `--pid P` | stop when process `P` exits (same node) |
-| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once files arrived and squeue does not list it (unless `sacct` says it still runs), or when its job ends. `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
-| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
+| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once new files arrived (not ones there at the start, with `--existing`) and squeue does not list it (unless `sacct` says it still runs), or when its job ends. `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
+| `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first new file (files there at the start, with `--existing`, are not new): if none may ever come, add `--done`, `--pid` or `--slurm-job` |
 | `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker`, if given, is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
@@ -155,7 +155,11 @@ in `--perf-dir` (`processed`, `failed`, `ended_because`) has the real outcome.
 VTK XML files (`.vti`, `.vtr`, `.vts`, `.vtu`, `.vtp`, `.vtm` and their parallel
 headers) are read with VTK's readers, and NetCDF files (`.nc`, `.nc4`, `.ncdf`,
 `.cdf`) with VTK's CF-convention reader (ParaView 6.2 would pick its EAM reader
-for any `.nc`). Anything else goes through the reader ParaView chooses for that
+for any `.nc`). That reader reads the variables on one set of dimensions at a
+time: a file with several (`u(z, y, x)` beside `v(y, x)`) arrives as one block
+per set, named after its dimensions (`z_y_x`, `y_x`). Files that do not follow
+the CF conventions may fail (raw WRF output does: its `Time` dimension has no
+coordinate variable). Anything else goes through the reader ParaView chooses for that
 file name, so formats ParaView opens (legacy VTK, HDF5, Exodus, ...) can be
 watched too. A file that holds several times (a `.pvd`, an Exodus file) is
 read at its first time, and that time is given to Catalyst.
@@ -218,8 +222,10 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
   ends normally reports every rank's finalize and step log, not only rank 0's.
   `finalized` says that `catalyst_finalize` returned success; ParaView logs an error raised in a script's own
   `catalyst_finalize` and still returns success, so look for those in the log;
-* `steps/rank_NNNNN.jsonl`: one line per processed file per rank, in seconds: `read`,
-  `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
+* `steps/rank_NNNNN.jsonl`: one line per processed file per rank, in seconds: `read`
+  (with the ranks' checks that the file did not change), `wrap` (describing the
+  data, and waiting for every rank to agree it can be passed), `execute`
+  (Catalyst), `delete`, and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
   `lag` (first seen until done). Each line carries the `run_id` too.
 
@@ -254,7 +260,7 @@ workflow has been checked.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory, in any subdirectory
   (handed out, waiting, or not processed), and so is a piece that is itself an
-  input not processed yet. Who names what is looked at again before each file
+  input not processed (yet, or at all: one that failed). Who names what is looked at again before each file
   is deleted, so a header written during a cleanup protects too; a header
   written later that names an already deleted piece cannot be protected.
   Where a name leads through a link outside the watched tree is looked up when

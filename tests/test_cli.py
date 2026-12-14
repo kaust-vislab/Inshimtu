@@ -1334,6 +1334,13 @@ def test_a_time_that_is_not_finite_fails_the_step(tmp_path, monkeypatch):
     assert executed == [1] and rc == 1        # step 2: 2e308 is infinite
 
 
+def test_a_step_number_too_big_for_a_float_fails_that_step_only(tmp_path, monkeypatch):
+    big = 10 ** 400                              # a name with 401 digits
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, big], []), ([], [])], "--replay",
+                                 time_of=lambda s: None)
+    assert executed == [1] and rc == 1
+
+
 def _with_stats(monkeypatch):
     """Items handed out carry their files' stats, as the real watcher's do."""
     from inshimtu2 import watch

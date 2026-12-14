@@ -25,6 +25,15 @@ from .schedule import Policy, Schedule
 from .watch import RESERVED, Watcher, file_generation
 
 
+def _times(step, dt):
+    """``step * dt`` as a float; inf when it does not fit one (a step number
+    of hundreds of digits in a name), which fails that step only."""
+    try:
+        return float(step) * dt
+    except OverflowError:
+        return math.inf
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(prog="inshimtu2", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version=f"inshimtu2 {__version__}")
@@ -256,9 +265,11 @@ def _run(a, comm):
         there then, so one under a name this run deleted is a replacement,
         and protects too."""
         if deletion.delete(it, a.watch, deletion.Keep(needed=needed,
-                                                       # found and not handed out, or
-                                                       # rewritten since: not processed
-                                                       waiting=watcher.pending() + list(sched.deferred),
+                                                       # found and not handed out,
+                                                       # rewritten since, or failed:
+                                                       # not processed
+                                                       waiting=(watcher.pending() + list(sched.deferred)
+                                                                + list(sched.unprocessed)),
                                                        owners=watcher.piece_owners,
                                                        header=it.path)):
             # removed: a file there before the next scan is new, even if it
@@ -398,13 +409,13 @@ def _run(a, comm):
                 t1 = time.time()
                 t = it.time
                 if t is None and a.dt is not None:
-                    t = it.step * a.dt
+                    t = _times(it.step, a.dt)
                 if t is None:
                     t = data_time(data) if data is not None else None
                     if comm:                         # the first rank holding a time wins
                         t = next((x for x in comm.allgather(t) if x is not None), None)
                 if t is None:
-                    t = float(it.step)
+                    t = _times(it.step, 1.0)
                 if not math.isfinite(t):
                     # e.g. a huge --dt: JSON and Catalyst need a number
                     if rank == 0:

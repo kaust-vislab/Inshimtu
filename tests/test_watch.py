@@ -895,3 +895,17 @@ def test_a_legacy_file_without_its_final_newline_is_read_once_it_stays_unchanged
     assert w.scan() == []
     clock.t += 1
     assert [i.step for i in w.scan()] == [1]
+
+
+def test_files_there_at_the_start_are_handed_out_but_are_not_arrivals(tmp_path):
+    """--existing: they are processed, but --idle and --slurm-job count only
+    files that came after the start (a later one there is new)."""
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    items = w.scan(force=True)
+    assert [i.step for i in items] == [1] and items[0].at_start
+    assert w.last_discovery is None
+    write(tmp_path / "s_2.vti")
+    items = w.scan(force=True)
+    assert [i.step for i in items] == [2] and not items[0].at_start
+    assert w.last_discovery is not None

@@ -16,7 +16,9 @@ does not know): such a file is read as before, with only ``--settle`` or
 all its values there, is ``UNTERMINATED``: VTK reads it, but a writer may be
 in the middle of its last value. ``long`` values, whose size is the
 writer's platform's, are taken at the size after which the next section, or
-the next array of a FIELD block, starts.
+the next array of a FIELD block, starts. One cut cannot be told from such a file
+without its final newline: a ``long`` array cut at exactly half its length
+(UNTERMINATED, so the watcher still waits for it to stay unchanged).
 
 One case cannot be seen: a file cut exactly between two sections looks like a
 complete file with fewer arrays. Writing the file under another name and
@@ -31,6 +33,8 @@ SIZES = {"bit": None, "char": 1, "signed_char": 1, "unsigned_char": 1, "short": 
          # vtkDataWriter writes vtkIdType as 4 bytes; long's size is the
          # writer's platform's: the one after which the next section starts
          "vtkidtype": (4, 8), "long": (4, 8), "unsigned_long": (4, 8)}
+# every type name vtkDataWriter gives an array
+ARRAY_TYPES = set(SIZES) | {"string", "utf8_string", "variant"}
 KEYWORDS = {"DATASET", "DIMENSIONS", "ORIGIN", "SPACING", "ASPECT_RATIO", "POINTS",
             "X_COORDINATES", "Y_COORDINATES", "Z_COORDINATES", "VERTICES", "LINES", "POLYGONS",
             "TRIANGLE_STRIPS", "CELLS", "CELL_TYPES", "POINT_DATA", "CELL_DATA", "FIELD",
@@ -146,9 +150,10 @@ class _File:
         words = rest.split(b"\n", 1)[0].decode("latin-1").split()
         if words[0].upper() in KEYWORDS or words[0] == "NULL_ARRAY":
             return True
-        # a FIELD array: name, components, tuples, type
+        # a FIELD array: name, components, tuples, type (any VTK writes,
+        # strings too: this one need not be one the check follows)
         return (len(words) == 4 and words[1].isdecimal() and words[2].isdecimal()
-                and words[3].lower() in SIZES)
+                and words[3].lower() in ARRAY_TYPES)
 
 
 def _int(token):

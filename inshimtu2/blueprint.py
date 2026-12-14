@@ -334,7 +334,7 @@ def _polydata_to_unstructured(pd, polygons=False):
     """Poly data as an unstructured grid. Strips, and polygons mixed with other
     shapes (which Blueprint's mixed topology cannot hold) or all polygons with
     ``polygons``, are triangulated; poly-vertices and polylines are split."""
-    from vtkmodules.vtkFiltersCore import vtkAppendFilter, vtkTriangleFilter
+    from vtkmodules.vtkFiltersCore import vtkAppendFilter
 
     def append(src):
         af = vtkAppendFilter()
@@ -344,39 +344,18 @@ def _polydata_to_unstructured(pd, polygons=False):
 
     ug = append(pd)
     types = set(np.unique(vtk_to_numpy(_cell_types(ug)))) if ug.GetNumberOfCells() else set()
-    # VTK_POLY_VERTEX (2), VTK_POLY_LINE (4), VTK_TRIANGLE_STRIP (6), and VTK_POLYGON
-    # (7) mixed with other shapes: split into vertices, lines and triangles
-    if 7 in types and (len(types) > 1 or polygons):
-        # polygons beside other shapes: vtkTriangleFilter splits everything
-        # (with polygons present it never takes its fast path, below)
-        from vtkmodules.util.numpy_support import numpy_to_vtk
-        tagged = type(pd)()
-        tagged.ShallowCopy(pd)
-        # which input cell each output cell comes from: vtkTriangleFilter
-        # drops a polygon it cannot triangulate, with its cell data, silently
-        src = numpy_to_vtk(np.arange(pd.GetNumberOfCells(), dtype=np.int64), deep=1)
-        src.SetName(_SOURCE_CELL)
-        tagged.GetCellData().AddArray(src)
-        tf = vtkTriangleFilter()
-        tf.SetInputData(tagged)
-        tf.Update()
-        out = tf.GetOutput()
-        got = out.GetCellData().GetArray(_SOURCE_CELL)
-        made = np.unique(vtk_to_numpy(got)) if got is not None and got.GetNumberOfTuples() else []
-        if len(made) != pd.GetNumberOfCells():
-            lost = sorted(set(range(pd.GetNumberOfCells())) - set(int(c) for c in made))
-            raise UnsupportedData(f"cells {lost[:5]} cannot be triangulated")
-        out.GetCellData().RemoveArray(_SOURCE_CELL)
-        ug = append(out)
-    elif types & {2, 4, 6}:
-        # not vtkTriangleFilter: when every polygon is a triangle it splits a
-        # polyline's cell data but hands the polyline back whole (VTK 9.7), so
-        # the cell data after it no longer lines up
+    # VTK_POLY_VERTEX (2), VTK_POLY_LINE (4) and VTK_TRIANGLE_STRIP (6) are
+    # split into vertices, lines and triangles, and VTK_POLYGON (7) mixed with
+    # other shapes triangulated, each piece carrying its cell's data. Not
+    # vtkTriangleFilter: beside polygons it gives vertices and lines wrong or
+    # uninitialised cell data (ParaView 6.2.1), and when every polygon is a
+    # triangle it hands a polyline back whole with its cell data split (VTK 9.7)
+    if types & {2, 4, 6}:
         ug = _split_cells(ug)
+    if 7 in types and (len(set(np.unique(vtk_to_numpy(_cell_types(ug))))) > 1 or polygons):
+        ug = _triangulate_polygons(ug)
     return ug
 
-
-_SOURCE_CELL = "__inshimtu_source_cell"   # (a name a simulation's array will not have)
 
 # what each multi-cell becomes: VTK_POLY_VERTEX -> vertices, VTK_POLY_LINE ->
 # segments, VTK_TRIANGLE_STRIP -> triangles: (new type, points each, fewer cells)

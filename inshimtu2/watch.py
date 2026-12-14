@@ -40,6 +40,7 @@ class Item:
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
     found: int = 0                   # its discovery's number (Watcher.found; 0: not known)
+    at_start: bool = False           # there when the watch started (--existing): not an arrival
     pieces: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
@@ -216,7 +217,7 @@ def _complete(f):
     ``legacy.UNTERMINATED``: maybe (see there)."""
     if f.endswith(XML_SUFFIXES):
         return xml_complete(f)
-    if f.endswith(".vtk"):
+    if f.lower().endswith(".vtk"):
         verdict = legacy.complete(f)
         return verdict if verdict == legacy.UNTERMINATED else verdict is not False
     return True
@@ -233,7 +234,11 @@ class Watcher:
         self.recursive = recursive
         self.clock = clock
         self.done = {}               # path -> generation (header and pieces) when handed out
-        self.last_discovery = None   # when a new (or rewritten) matching file was last found
+        # when a matching file was last found, other than one there at the
+        # start (--existing): what --idle and --slurm-job take as an arrival
+        self.last_discovery = None
+        self._at_start = set()       # --existing: files there at the start, not yet found
+        self._found_at_start = set()  # ... and found (until it goes)
         self._first_seen = {}
         # discoveries are numbered: what a failure counted covers the ones
         # found up to then (Schedule), and a later one is a new input
@@ -249,7 +254,9 @@ class Watcher:
         self._marker_seen = {}
         self._pieces_named = {}      # header -> (its generation, the piece paths it names)
         self._owners = None          # the last piece_owners() inventory (see there)
-        if not existing:
+        if existing:
+            self._at_start = {p for p, name in self._candidates() if self.rx.fullmatch(name)}
+        else:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
             for path, name in self._candidates():
@@ -395,7 +402,11 @@ class Watcher:
         for path, m in self._matches():
             if path not in self._first_seen:
                 self._first_seen[path] = now
-                self.last_discovery = now
+                if path in self._at_start:
+                    self._at_start.discard(path)
+                    self._found_at_start.add(path)
+                else:
+                    self.last_discovery = now
                 self.found += 1
                 self._found_no[path] = self.found
             self._pending.add(path)
@@ -427,6 +438,7 @@ class Watcher:
                               # drain's deadline is judged by this
                               first_seen=self._first_seen[path], ready_at=self.clock(),
                               found=self._found_no.get(path, 0),
+                              at_start=path in self._found_at_start,
                               pieces=pieces,
                               stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
@@ -437,6 +449,8 @@ class Watcher:
         file put there later is a new one, whatever its stat."""
         self.done.pop(path, None)
         self._first_seen.pop(path, None)
+        self._found_no.pop(path, None)       # a file there later is another discovery
+        self._found_at_start.discard(path)
         self._arrival_step.pop(path, None)
 
     def _complete_only(self, path, step=None):
@@ -615,6 +629,7 @@ class Watcher:
         for p in gone:
             self._pending.discard(p)
             self.vanished_found[p] = self._found_no.pop(p, 0)
+            self._found_at_start.discard(p)
             self._first_seen.pop(p, None)
             self._arrival_step.pop(p, None)  # a later file there is a new arrival
             self._last.pop(p, None)
