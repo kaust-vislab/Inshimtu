@@ -41,23 +41,39 @@ XML_READERS = {
 }
 
 
+def _watch_errors(algo):
+    """``(messages, tag)``: the text of each error event ``algo`` raises from
+    now on (an observer keeps VTK from printing it: it goes in our error)."""
+    from vtkmodules.util.misc import calldata_type
+    from vtkmodules.util.vtkConstants import VTK_STRING
+    from vtkmodules.vtkCommonCore import vtkCommand
+    messages = []
+
+    @calldata_type(VTK_STRING)
+    def on_error(obj, event, text):
+        messages.append(" ".join(str(text or "").split()) or "an error")
+    return messages, algo.AddObserver(vtkCommand.ErrorEvent, on_error)
+
+
+def _why(messages):
+    return ("; ".join(dict.fromkeys(messages)))[:2000]
+
+
 def _read_xml(path, rank, size):
     """Read with the reader for this suffix. Its errors (a missing or truncated
     piece, say) come as error events; VTK would otherwise only print them and
     return less data, so they are raised here."""
     import vtkmodules.vtkIOXML as io
-    from vtkmodules.vtkCommonCore import vtkCommand
     suffix = path[path.rfind("."):]
     r = getattr(io, XML_READERS[suffix])()
-    errors = []
-    r.AddObserver(vtkCommand.ErrorEvent, lambda *_: errors.append(True))
+    errors, _ = _watch_errors(r)
     r.SetFileName(path)
     if size > 1:
         r.UpdatePiece(rank, size, 0)   # all VTK XML readers honour piece requests
     else:
         r.Update()
     if errors or r.GetErrorCode() or r.GetOutputDataObject(0) is None:
-        raise OSError(f"VTK could not read {path} (see the VTK error above)")
+        raise OSError(f"VTK could not read {path}" + (f": {_why(errors)}" if errors else ""))
     return _result(r)
 
 
@@ -86,13 +102,19 @@ def _read_netcdf(path, rank, size):
     sets = [sets.GetValue(i) for i in range(sets.GetNumberOfValues())] if sets is not None else []
     if len(sets) <= 1:
         return _update(r, path, rank, size)
+    from vtkmodules.vtkCommonDataModel import vtkDataObject
     mb, any_data = vtkMultiBlockDataSet(), False
+    key = vtkDataObject.DATA_TIME_STEP()
     for i, dims in enumerate(sets):
         data = _update(reader(dims), path, rank, size)
         mb.SetBlock(i, data)
         name = "_".join(d.strip() for d in dims.strip("()").split(","))
         mb.GetMetaData(i).Set(vtkCompositeDataSet.NAME(), name)
         any_data = any_data or data is not None
+        info = data.GetInformation() if data is not None else None
+        if info is not None and info.Has(key) and not mb.GetInformation().Has(key):
+            # the file's time, as one set alone carries it
+            mb.GetInformation().Set(key, info.Get(key))
     return mb if any_data else None
 
 
@@ -119,10 +141,8 @@ def _update(algo, path, rank, size):
     """This rank's part of what ``algo`` reads, at the first time it offers
     (so the data carries that time: DATA_TIME_STEP). A reader's error events
     fail the read, as for VTK XML files."""
-    from vtkmodules.vtkCommonCore import vtkCommand
     from vtkmodules.vtkCommonExecutionModel import vtkAlgorithm, vtkStreamingDemandDrivenPipeline
-    errors = []
-    tag = algo.AddObserver(vtkCommand.ErrorEvent, lambda *_: errors.append(True))
+    errors, tag = _watch_errors(algo)
     try:
         algo.UpdateInformation()
         info = algo.GetOutputInformation(0)
@@ -142,7 +162,7 @@ def _update(algo, path, rank, size):
         else:
             algo.Update()
         if errors:
-            raise OSError(f"the reader could not read {path} (see the error above)")
+            raise OSError(f"the reader could not read {path}: {_why(errors)}")
         return _result(algo)
     finally:
         algo.RemoveObserver(tag)

@@ -38,6 +38,15 @@ def pvbin(name):
     return exe if exe and os.path.exists(exe) else None
 
 
+def pvpython_or_skip():
+    """pvpython to start, or a skip (bindings importable, but no launcher;
+    with INSHIMTU_TESTS_NO_SKIP that skip fails the run)."""
+    exe = pvbin("pvpython")
+    if exe is None:
+        pytest.skip("needs pvpython on PATH or under PARAVIEW_INSTALL")
+    return exe
+
+
 def pytest_sessionfinish(session, exitstatus):
     """With INSHIMTU_TESTS_NO_SKIP set (the ParaView CI job), a skipped test is
     a failure: that job exists to run every test."""

@@ -111,9 +111,10 @@ def parse_args(argv=None):
         re.compile(a.pattern)
     except re.error as e:
         p.error(f"--pattern: {e}")
-    if a.pid is not None and a.pid <= 0:
-        # 0 and negative numbers name process groups (ours included), not a process
-        p.error("--pid must be a process id (> 0)")
+    if a.pid is not None and not 0 < a.pid < 2 ** 31:
+        # 0 and negative numbers name process groups (ours included), not a
+        # process; kill() takes a C int, so a larger number is no process id
+        p.error("--pid must be a process id (1 to 2147483647)")
     if a.slurm_job and not shutil.which("squeue"):
         p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):
@@ -156,8 +157,9 @@ def parse_args(argv=None):
 
 
 def _launcher_ranks():
-    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS",
-                "SLURM_NTASKS"):
+    # set for each process an MPI launcher (srun too) started; not the
+    # job's SLURM_NTASKS: one process run from the batch script is one rank
+    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS"):
         v = os.environ.get(var)
         if v and v.isdigit():
             return int(v)
@@ -295,7 +297,9 @@ def _run(a, comm):
                                                        waiting=(watcher.pending() + list(sched.deferred)
                                                                 + list(sched.unprocessed)),
                                                        owners=watcher.piece_owners,
-                                                       header=it.path)):
+                                                       header=it.path,
+                                                       own=it.pieces,
+                                                       unseen=getattr(watcher, "unseen_input", None))):
             # removed: a file there before the next scan is new, even if it
             # looks the same (an inode reused within one mtime tick)
             watcher.forget(it.path)

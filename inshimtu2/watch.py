@@ -29,6 +29,10 @@ XML_SUFFIXES = (".vti", ".vtr", ".vts", ".vtu", ".vtp", ".vtm",
                 ".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp", ".vtpd", ".vtpc")
 PARALLEL_SUFFIXES = (".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp")
 COLLECTION_SUFFIXES = (".vtm", ".vtpd", ".vtpc")
+# a ParaView data file (.pvd) names data sets too: only who owns a piece
+# asks it (as an input it is ParaView's to read, not a header whose files
+# are its pieces: they are other steps)
+OWNER_SUFFIXES = PARALLEL_SUFFIXES + COLLECTION_SUFFIXES + (".pvd",)
 XML_END = b"</VTKFile>"
 
 
@@ -39,21 +43,27 @@ class Item:
     time: float | None = None
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
+    # wall time this generation was first seen complete (then settled
+    # unchanged until ready_at); 0: not known (ready_at stands for it)
+    complete_at: float = 0.0
     found: int = 0                   # its discovery's number (Watcher.found; 0: not known)
     at_start: bool = False           # there when the watch started (--existing): not an arrival
     pieces: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
 
-def piece_files(path, partial=False, name=None):
+def piece_files(path, partial=False, name=None, pvd=False):
     """Paths of the files a VTK XML header names, in order: the pieces of a
-    parallel file, or the block files of a .vtm, .vtpd or .vtpc. A header not
-    yet complete raises ValueError, or with ``partial`` gives the names so far.
-    ``name``: the name that says which kind of header it is (default: its own)."""
+    parallel file, or the block files of a .vtm, .vtpd or .vtpc (and with
+    ``pvd`` the data sets of a .pvd). A header not yet complete raises
+    ValueError, or with ``partial`` gives the names so far; one whose
+    encoding cannot be read raises ValueError, or with ``partial`` OSError
+    (it may name anything). ``name``: the name that says which kind of header
+    it is (default: its own)."""
     name = name or path
     if name.endswith(PARALLEL_SUFFIXES):
         tag, attr = "Piece", "Source"
-    elif name.endswith(COLLECTION_SUFFIXES):
+    elif name.endswith(COLLECTION_SUFFIXES) or (pvd and name.endswith(".pvd")):
         tag, attr = "DataSet", "file"
     else:
         return []
@@ -75,9 +85,11 @@ def piece_files(path, partial=False, name=None):
             raise ValueError(f"{path}: not complete XML ({e})") from e
     except (LookupError, UnicodeError) as e:
         # an encoding Python does not know: this header is unreadable, which
-        # keeps it pending, not the end of the run
+        # keeps it pending, not the end of the run; and asked who owns a
+        # piece, it may name any (not "names nothing")
         if not partial:
             raise ValueError(f"{path}: cannot read its XML ({e})") from e
+        raise OSError(f"{path}: cannot read its XML ({e})") from e
     finally:
         f.close()
     base = os.path.dirname(path)
@@ -146,6 +158,25 @@ def stats(files):
     return {f: _stat(f) for f in files}
 
 
+def all_pieces(path):
+    """``piece_files(path)``, as it lists them, followed by the pieces of
+    those that are headers in turn (a .vtm naming a .pvti). Each header is
+    followed once: one naming itself, or one that names it, does not loop."""
+    out, followed = [], {os.path.realpath(path)}
+
+    def walk(header):
+        pieces = piece_files(header)
+        out.extend(pieces)
+        for f in pieces:
+            if f.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES):
+                real = os.path.realpath(f)
+                if real not in followed:
+                    followed.add(real)
+                    walk(f)
+    walk(path)
+    return out
+
+
 def _generation(path):
     """The header's stat and its pieces', to tell a rewrite even when only the
     pieces change. Pieces that cannot be listed or are missing count as unknown.
@@ -153,7 +184,7 @@ def _generation(path):
     later)."""
     before = _stat(path)
     try:
-        pieces = piece_files(path)
+        pieces = all_pieces(path)
     except (OSError, ValueError):
         pieces = []
     sig = []
@@ -237,7 +268,7 @@ class Watcher:
         # when a matching file was last found, other than one there at the
         # start (--existing): what --idle and --slurm-job take as an arrival
         self.last_discovery = None
-        self._at_start = set()       # --existing: files there at the start, not yet found
+        self._at_start = {}          # --existing: path -> generation there at the start, not yet found
         self._found_at_start = set()  # ... and found (until it goes)
         self._first_seen = {}
         # discoveries are numbered: what a failure counted covers the ones
@@ -255,7 +286,13 @@ class Watcher:
         self._pieces_named = {}      # header -> (its generation, the piece paths it names)
         self._owners = None          # the last piece_owners() inventory (see there)
         if existing:
-            self._at_start = {p for p, name in self._candidates() if self.rx.fullmatch(name)}
+            for path, name in self._candidates():
+                if self.rx.fullmatch(name):
+                    try:
+                        self._at_start[path] = _generation(path)
+                    except OSError:
+                        continue             # gone already: one there later is new
+
         else:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
@@ -333,7 +370,7 @@ class Watcher:
         """(pieces, signature of the file and its pieces), with the piece list
         read from the generation the signature describes."""
         before = _stat(path)
-        pieces = piece_files(path)
+        pieces = all_pieces(path)            # a header's headers' too
         for f in pieces:
             # a FIFO (or a device) named as a piece: opening it to check or
             # read it could wait for a writer forever
@@ -402,8 +439,12 @@ class Watcher:
         for path, m in self._matches():
             if path not in self._first_seen:
                 self._first_seen[path] = now
-                if path in self._at_start:
-                    self._at_start.discard(path)
+                start = self._at_start.pop(path, None)
+                try:
+                    unchanged = start is not None and _generation(path) == start
+                except OSError:
+                    unchanged = False
+                if unchanged:
                     self._found_at_start.add(path)
                 else:
                     self.last_discovery = now
@@ -430,13 +471,15 @@ class Watcher:
             self.done[path] = (handed[path], pieces, tuple(handed[f] for f in pieces))
             self._pending.discard(path)
             self._last.pop(path, None)
-            self._changed_at.pop(path, None)
+            ready_at = self.clock()
+            complete_at = self._changed_at.pop(path, ready_at)
             if path in self._marker_seen:
                 self._marker_used[path] = self._marker_seen.pop(path)
             ready.append(Item(path=path, step=step, time=_number(m.groupdict().get("time")),
                               # when it passed, not when the scan began: a
                               # drain's deadline is judged by this
-                              first_seen=self._first_seen[path], ready_at=self.clock(),
+                              first_seen=self._first_seen[path], ready_at=ready_at,
+                              complete_at=complete_at,
                               found=self._found_no.get(path, 0),
                               at_start=path in self._found_at_start,
                               pieces=pieces,
@@ -547,7 +590,7 @@ class Watcher:
                     # a header set aside unread keeps its pieces (it is kept
                     # for someone to look at); a claim is being deleted
                     plain = UNREAD.sub("", e.name)
-                    if (not plain.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES)
+                    if (not plain.endswith(OWNER_SUFFIXES)
                             or RESERVED.search(plain) or not e.is_file()):
                         continue
                     gen = _stat(e.path)
@@ -555,7 +598,7 @@ class Watcher:
                     if hit is None or hit[0] != gen:
                         # (parsed by its own name's type: the set-aside name
                         # hides it)
-                        hit = (gen, piece_files(e.path, partial=True, name=plain))
+                        hit = (gen, piece_files(e.path, partial=True, name=plain, pvd=True))
                 except FileNotFoundError:
                     continue                 # gone since it was listed
                 except ValueError:
@@ -611,6 +654,23 @@ class Watcher:
         found since is found by the next scan; one put where a deleted file
         was is another generation, which deleting never removes)."""
         return list(self._pending)
+
+    def unseen_input(self, path):
+        """Whether ``path`` is an input (it matches, where a scan looks) that
+        no scan has found: one that came after the last scan listed the
+        directory. Not a file there before the watch (without --existing):
+        that is not an input."""
+        name = os.path.basename(path)
+        if not self.rx.fullmatch(name) or RESERVED.search(name):
+            return False
+        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(self.directory))
+        parts = rel.split(os.sep)
+        if rel.startswith(os.pardir) or (len(parts) > 1 and not self.recursive):
+            return False
+        key = self.directory
+        for part in parts:                   # as the scan names it (scandir's join)
+            key = os.path.join(key, part)
+        return key not in self._first_seen and key not in self.done
 
     def found_no(self, path):
         """The number of the discovery of what is at ``path`` now (0: none)."""

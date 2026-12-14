@@ -21,7 +21,7 @@ import time
 import pytest
 
 hypothesis = pytest.importorskip("hypothesis")
-from hypothesis import HealthCheck, event, given, settings  # noqa: E402
+from hypothesis import HealthCheck, event, example, given, settings  # noqa: E402
 from hypothesis import strategies as st  # noqa: E402
 
 from inshimtu2 import cli, deletion  # noqa: E402
@@ -412,6 +412,17 @@ def run_world(script, mode, policy, settle=0.0):
             pass
 
 
+# a header replaced just before its claim, with --replay: the claim's
+# check took the step's own header for an input no scan had found
+@example(script=[[("write", "p_a.vti", True), ("write", "p_a.vti", True)], [],
+                 [("link", "p_a.vti", "p_b.vti"), ("replace", "s_3.vti", True)],
+                 [("write", "s_1.vti", True), ("write", "p_a.vti", True)],
+                 [("replace", "sub/p_c.vti", True), ("header", "h_5.pvti", ["p_b.vti"], True, True)],
+                 [],
+                 [("replace", "sub/p_c.vti", True), ("header", "h_5.pvti", ["p_b.vti"], True, True)],
+                 [], [],
+                 [("write", "s_1.vti", True), ("header", "h_5.pvti", ["p_b.vti"], True, True)]],
+         mode="replay", policy="all", settle=0.0)
 @settings(max_examples=EXAMPLES, deadline=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 @given(script=st.lists(st.lists(actions, max_size=2), min_size=1, max_size=25),

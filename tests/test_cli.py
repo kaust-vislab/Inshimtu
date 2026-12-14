@@ -180,7 +180,7 @@ def test_policy_every_with_nothing_ready():
     assert [i.step for i in keep] == [0, 2]
 
 
-@pytest.mark.parametrize("var", ["OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "SLURM_NTASKS"])
+@pytest.mark.parametrize("var", ["OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE"])
 def test_launcher_ranks(monkeypatch, var):
     for v in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS", "SLURM_NTASKS"):
         monkeypatch.delenv(v, raising=False)
@@ -188,6 +188,15 @@ def test_launcher_ranks(monkeypatch, var):
     monkeypatch.setenv(var, "4")
     assert cli._launcher_ranks() == 4
     monkeypatch.setenv(var, "junk")
+    assert cli._launcher_ranks() == 1
+
+
+def test_the_jobs_task_count_alone_is_not_several_ranks(monkeypatch):
+    """One process run straight from a batch script of a 128-task job sees
+    SLURM_NTASKS=128; it is still one rank, and needs no mpi4py."""
+    for v in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_SIZE", "MPI_LOCALNRANKS"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("SLURM_NTASKS", "128")
     assert cli._launcher_ranks() == 1
 
 
@@ -1017,6 +1026,35 @@ def test_a_header_deleted_this_pass_no_longer_holds_its_pieces(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_pvd_outside_the_pattern_keeps_the_pieces_it_names(tmp_path):
+    """archive.pvd (not an input) names shared.vti, which step a-1.pvti also
+    names: deleting a-1's pieces would leave the archive unreadable."""
+    from inshimtu2.watch import Watcher, piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "shared.vti")
+    (tmp_path / "archive.pvd").write_text(
+        '<?xml version="1.0"?>\n<VTKFile type="Collection"><Collection>'
+        '<DataSet timestep="0" file="shared.vti"/></Collection></VTKFile>\n')
+    owners = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True).piece_owners
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    deletion.delete(it, str(tmp_path), deletion.Keep(owners=owners, header=a))
+    assert (tmp_path / "shared.vti").exists() and (tmp_path / "archive.pvd").exists()
+
+
+def test_a_header_in_an_unknown_encoding_keeps_every_piece(tmp_path):
+    """Another header that Python cannot decode may name the piece: it is
+    unreadable, not "names nothing"."""
+    from inshimtu2.watch import UNREADABLE, Watcher, piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "shared.vti")
+    (tmp_path / "b-1.pvti").write_bytes(
+        b'<?xml version="1.0" encoding="x-no-such"?>\n<VTKFile type="PImageData">'
+        b'<PImageData><Piece Source="shared.vti"/></PImageData></VTKFile>\n')
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
+    assert str(tmp_path / "b-1.pvti") in w.piece_owners().get(UNREADABLE, ())
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=a))
+    assert (tmp_path / "shared.vti").exists()
+
+
 def test_a_header_replaced_before_cleanup_keeps_its_pieces(tmp_path):
     """The simulation closed and replaced the header after the last check; the
     new one names the same (unchanged) pieces."""
@@ -1281,7 +1319,7 @@ def test_replay_without_a_marker_is_allowed():
     assert a.replay and a.marker is None
 
 
-@pytest.mark.parametrize("pid", ["0", "-1"])
+@pytest.mark.parametrize("pid", ["0", "-1", "2147483648", str(10 ** 30)])
 def test_pid_must_name_a_process(pid):
     with pytest.raises(SystemExit):
         parse_args(BASE + ["--pid", pid])
@@ -2037,6 +2075,26 @@ def test_a_link_replaced_by_a_new_link_to_the_same_target_is_kept(tmp_path):
     assert link.is_symlink() and os.readlink(link) == "data.vti"
 
 
+def test_an_input_replaced_by_a_dangling_link_before_the_claim_is_put_back(tmp_path, monkeypatch):
+    """The producer replaces the input by a link to a file not there yet,
+    after the first check and before the claim's rename: the link is the
+    producer's, so it is put back under its name, not left as the claim."""
+    from inshimtu2.watch import stats
+    f = tmp_path / "s_1.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+    real_take = deletion._take
+
+    def take(src, claim, at=deletion.HERE):
+        os.remove(f)
+        os.symlink("not_yet.vti", f)                 # replaced in between
+        return real_take(src, claim, at)
+    monkeypatch.setattr(deletion, "_take", take)
+    assert deletion.delete(it, str(tmp_path)) is False
+    assert f.is_symlink() and os.readlink(f) == "not_yet.vti"
+    assert [p.name for p in tmp_path.iterdir()] == ["s_1.vti"]      # no claim left
+
+
 def test_an_unchanged_link_is_still_deleted(tmp_path):
     from inshimtu2.watch import stats
     (tmp_path / "data.vti").write_text("A")
@@ -2583,3 +2641,31 @@ def test_an_input_rewritten_since_its_hand_off_is_not_deleted_as_a_piece(tmp_pat
                                  "--idle", "0.2", "--drain-timeout", "0.1", "--delete")
     assert executed == [2]
     assert (tmp_path / "s_1.vti").exists()
+
+
+def test_a_step_deletes_the_pieces_of_a_header_among_its_pieces(tmp_path):
+    """step-1.vtm names block.pvti, which names p.vti: --delete removes all
+    three (the .pvti, the step's own, does not protect p.vti)."""
+    from inshimtu2.watch import Watcher, all_pieces, stats
+    vtm = tmp_path / "step-1.vtm"
+    vtm.write_text('<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet">'
+                   '<vtkMultiBlockDataSet><DataSet index="0" file="block.pvti"/>'
+                   '</vtkMultiBlockDataSet></VTKFile>\n')
+    _pvti(tmp_path, "block.pvti", "p.vti")
+    a = str(vtm)
+    w = Watcher(str(tmp_path), r"step-(\d+)\.vtm", existing=True)
+    pieces = all_pieces(a)
+    it = Item(path=a, step=1, pieces=pieces, stats=stats([a] + pieces))
+    assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=a,
+                                                            own=pieces))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_only_pieces_are_asked_whether_no_scan_found_them(tmp_path):
+    """The step's header is handed out (and one put in its place is told by
+    its generation): never kept as an input not found yet. Found by the
+    property test: it was, and the replaced header was counted twice."""
+    h, p = str(tmp_path / "h_1.pvti"), str(tmp_path / "p_1.vti")
+    keep = deletion.Keep(header=h, unseen=lambda path: True)
+    assert keep.facts(os.path.realpath(h), h)[1] is False
+    assert keep.facts(os.path.realpath(p), p)[1] is True

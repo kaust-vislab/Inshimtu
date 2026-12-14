@@ -113,7 +113,8 @@ shared file system.
 A matching file is read only when all of these hold:
 
 * for a parallel VTK header (`.pvti`, `.pvtu`, ...), every piece it names exists,
-  and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names;
+  and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names (and the
+  pieces of a header it names in turn, such as a `.pvti` block);
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
 * a legacy VTK file (`.vtk`) holds every section its data set type needs, each
   with all its values (ASCII or binary, file versions 4 and 5). A file cut
@@ -154,7 +155,7 @@ name per step.
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
 | `--pid P` | stop when process `P` exits (same node) |
-| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once new files arrived (not ones there at the start, with `--existing`) and squeue does not list it (unless `sacct` says it still runs), or when its job ends. `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
+| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once new files arrived (not ones there at the start, with `--existing`) and squeue does not list it (unless `sacct` says it still runs), or when its job ends. A new matching file is taken as proof that the step ran, so `--pattern` must match only that step's output (a file can not tell which step wrote it). `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
 | `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first new file (files there at the start, with `--existing`, are not new): if none may ever come, add `--done`, `--pid` or `--slurm-job` |
 | `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker`, if given, is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
@@ -209,17 +210,22 @@ single-component field arrays (multi-component arrays, bit arrays and point
 coordinates are copied, one array per component): image data, rectilinear, structured and unstructured grids and poly
 data (mixed linear cell shapes; pixels and voxels as quads and hexahedra; points
 without cells, such as particles, as a point mesh, and a one-point grid as one
-vertex; multi-component, 64-bit integer and bit arrays).
+vertex; multi-component, 64-bit integer and bit arrays). A polyline of fewer than
+2 points or a triangle strip of fewer than 3 is dropped; if the data has cell
+arrays, that fails the step instead (its values would be lost unseen).
 Multiblock and partitioned data are passed as one mesh per block (Catalyst's
 `multimesh` channel type). Every rank passes every block, in the same order, with
 an empty mesh where it holds none of a block, since ParaView places the meshes by
-position; the partitions of one block that a rank holds are merged into one.
+position; the partitions of one block that a rank holds are merged into one
+(a `.vtm` block written by several ranks, as pieces, is one block too). Mesh
+names are the blocks' names in the file; an unnamed block inside a named one is
+`<that name>_<index>`, any other `block_<flat index>`.
 Partitions that differ in their arrays (one has an array the other lacks, or
 with another type or number of components) fail the step: merged, those arrays
 would be dropped.
 
 A VTK XML file that a reader reports an error for (a missing or truncated piece)
-counts as failed, on whichever rank needed that piece.
+counts as failed, on whichever rank needed that piece; the reader's message is in the error.
 
 ## Parallel
 
@@ -357,12 +363,17 @@ workflow has been checked.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory, in any subdirectory
   (handed out, waiting, or not processed), and so is a piece that is itself an
-  input not processed (yet, or at all: one that failed). Who names what is looked at again before each file
+  input not processed (yet, or at all: one that failed), or one no scan has
+  found yet (it came after the scan listed the directory). A `.pvd` in the
+  tree names files too: they are kept while it is there. The step's own
+  headers (its header, and one among its pieces, such as a `.vtm`'s `.pvti`)
+  do not keep its pieces. Who names what is looked at again before each file
   is deleted, so a header written during a cleanup protects too; a header
   written later that names an already deleted piece cannot be protected.
   Where a name leads through a link outside the watched tree is looked up when
   each cleanup starts: such a link changed during a cleanup is not seen. A
-  directory or header in the tree that cannot be read may name anything:
+  directory or header in the tree that cannot be read (or in an encoding
+  Python does not know) may name anything:
   while there is one, nothing is deleted (and each file kept says why). A
   header set aside as `.inshimtu-unread-N` (below) keeps its pieces too.
 * The pieces go only once the cleanup has removed the header itself: if the
@@ -468,7 +479,9 @@ Catalyst 2.1 built with Python bindings.
   the rest would drop it, and its cell data, unseen.
 * A piece that is not a regular file (a FIFO, a device) keeps its step waiting: it
   is never opened.
-* A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
+* A point array and a cell array with the same name: the cell array is passed as `<name>_cell`,
+  except `vtkGhostType`: the cell array keeps that name (so ParaView knows the ghost cells)
+  and the point array is passed as `vtkGhostType_point`.
   A `/` in an array name becomes `_`; in a block name, every character other
   than letters, digits, `_`, `.` and `-` does. Arrays without a name, string
   arrays and the data set's field data (other than its time) are not passed.
