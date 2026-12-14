@@ -157,12 +157,14 @@ class Driver:
 
 
 def data_time(data):
-    """A time value stored in the data's field data, if any."""
+    """A time value stored in the data's field data, if any: the first of the
+    names below that is a scalar (one component) with a value."""
     fd = data.GetFieldData() if data is not None else None
     if fd is None:
         return None
     for name in ("TimeValue", "TIME", "time"):
         arr = fd.GetArray(name)
-        if arr is not None and arr.GetNumberOfTuples() > 0:
+        # one component: GetTuple1 of a 2-tuple warns and returns its first
+        if arr is not None and arr.GetNumberOfComponents() == 1 and arr.GetNumberOfTuples() > 0:
             return float(arr.GetTuple1(0))
     return None

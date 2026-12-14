@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -101,9 +102,15 @@ def _number(text):
 
 def _stat(path, dir_fd=None):
     """Which generation of a file this is: (device, inode, size, mtime). The
-    inode tells an atomic replacement that kept the size and the time."""
+    inode tells an atomic replacement that kept the size and the time. For a
+    symbolic link, the link's own inode too: a new link to the same target is
+    a new file (deleting removes the link, not the target)."""
     st = os.stat(path, dir_fd=dir_fd)
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+    gen = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    link = os.lstat(path, dir_fd=dir_fd)
+    if stat.S_ISLNK(link.st_mode):
+        gen += (link.st_ino,)
+    return gen
 
 
 file_generation = _stat
