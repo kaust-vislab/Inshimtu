@@ -55,8 +55,12 @@ until [ -e ready.flag ]; do
   sleep 1
 done
 mpirun -np 4 ./gray-scott settings.json
-touch done.flag
-wait "$pid"                           # Inshimtu's exit code
+sim=$?
+touch done.flag                       # also after a failed run: Inshimtu finishes what it found
+wait "$pid"; insitu=$?
+# Inshimtu's exit code says only that what it found was processed: a failed
+# simulation (or one that wrote nothing) is the simulation's exit code
+[ "$sim" -eq 0 ] && [ "$insitu" -eq 0 ]
 ```
 
 Each step's images appear while the simulation runs. The Catalyst script is the
@@ -213,6 +217,9 @@ workflow has been checked.
 
 * Only files under the watched directory are deleted, reached from it without
   following links to directories: a piece in a linked directory is kept.
+  Just before each change Inshimtu checks that the directory is still the one
+  at that path, so nothing is changed in a directory moved out of the tree
+  meanwhile (a move in the instant between check and change is not caught).
   Whoever can write in the watched directory is trusted as the simulation is:
   Inshimtu does not check who wrote a file, or a claim it finds there.
 * Names ending in `.inshimtu-deleting-N` or `.inshimtu-unread-N` are
@@ -242,7 +249,8 @@ workflow has been checked.
   `--delete` changes nothing there and reports it. It looks in every
   subdirectory, with or without `--recursive`, since pieces are often in one
   (a claimed piece is reported, not put back: its header was deleted first).
-  A claimed symbolic link is put back as the link. A claim whose process
+  A claimed symbolic link is put back as the link. A link replaced by a new
+  link, even to the same file, is a new file, and is kept. A claim whose process
   may still be running is left alone and reported; a process with that pid
   whose command line does not mention Inshimtu is not that run. (One Inshimtu
   per watched directory: the check that a claim's run has ended looks at this
@@ -251,7 +259,8 @@ workflow has been checked.
   for one already there: replay it, or run with `--existing`, as the message
   that put it back says.
 * If Inshimtu cannot rename or remove one of its own claim names (a read-only
-  directory, say), `--delete` stops for the rest of the run, with a message:
+  directory, say), or leaves a claim at startup unresolved (its process may be
+  running), `--delete` stops for the rest of the run, with a message:
   deleting the file under its own name would let a later run find the name
   free and put an older generation back.
 * A file the simulation rewrote under the same name meanwhile is kept, if the
@@ -262,13 +271,16 @@ workflow has been checked.
 ## Tests
 
 ParaView's Python may have no pytest (Kitware's binaries have none). It is pure
-Python, so install it beside and put it on the path, as CI does; then run the
-tests with ParaView's Python:
+Python, so install it beside and put it on the path, as CI does, with a Python
+of the same version as ParaView's (pytest's dependencies differ between
+versions); then run the tests with
+ParaView's Python:
 
 ```
 cp tests/env.sh.example tests/env.sh   # edit the paths
 source tests/env.sh
-python3 -m pip install --target ~/pytest-site pytest     # once
+py=$(pvpython -c 'import sys; print("python%d.%d" % sys.version_info[:2])' | tail -1)
+$py -m pip install --target ~/pytest-site pytest         # once
 export PYTHONPATH=~/pytest-site:$PYTHONPATH
 pvpython -m pytest tests
 ```

@@ -178,6 +178,22 @@ def test_data_time(name):
     assert data_time(img) == 3.5
 
 
+def test_data_time_skips_a_field_that_is_not_scalar():
+    from vtkmodules.vtkCommonCore import vtkDoubleArray
+    from inshimtu2.catalyst_driver import data_time
+    img = wavelet()
+    pair = vtkDoubleArray()
+    pair.SetName("TimeValue")
+    pair.SetNumberOfComponents(2)
+    pair.InsertNextTuple2(99, 100)
+    t = vtkDoubleArray()
+    t.SetName("TIME")
+    t.InsertNextValue(3.5)
+    img.GetFieldData().AddArray(pair)
+    img.GetFieldData().AddArray(t)
+    assert data_time(img) == 3.5
+
+
 def test_data_time_none_and_empty():
     from vtkmodules.vtkCommonCore import vtkDoubleArray
     from inshimtu2.catalyst_driver import data_time

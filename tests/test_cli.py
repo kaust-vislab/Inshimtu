@@ -944,7 +944,10 @@ def test_a_header_replaced_before_cleanup_keeps_its_pieces(tmp_path):
     from inshimtu2.watch import piece_files, stats
     a = _pvti(tmp_path, "a-1.pvti", "p1.vti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
-    os.replace(_pvti(tmp_path, "new.pvti", "p1.vti"), a)
+    # a copy of the header put in its place; p1.vti itself is not touched
+    new = tmp_path / "new.tmp"
+    new.write_text(open(a).read())
+    os.replace(new, a)
     assert cli._delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
 
@@ -1029,15 +1032,19 @@ def test_a_set_aside_generation_is_not_restored_once_the_newer_one_is_gone(tmp_p
     assert not (tmp_path / "s_1.vti").exists()
 
 
-def test_a_claim_of_a_live_run_is_left_alone(tmp_path):
+def test_a_claim_of_a_live_run_is_left_alone(tmp_path, monkeypatch):
     import subprocess
     import sys
+    monkeypatch.setattr(cli, "_deletion_stopped", None)
     run = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "run_inshimtu2.py"])
     try:
         claim = tmp_path / f"s_1.vti.inshimtu-deleting-{run.pid}"
         claim.write_text("data")
         cli._recover_claims(str(tmp_path))
         assert claim.exists() and not (tmp_path / "s_1.vti").exists()
+        # unresolved: a newer s_1.vti must not be deleted this run, or a later
+        # run could put this older generation back as new
+        assert cli._deletion_stopped
     finally:
         run.kill()
         run.wait()
@@ -1824,7 +1831,7 @@ def test_a_blank_mpi_launcher_still_lets_the_end_to_end_tests_load(tmp_path):
 def test_a_claim_that_cannot_be_set_aside_stops_deleting(tmp_path, monkeypatch):
     """An unread generation still under its claim name: a later run would put
     it back once the newer file was deleted, so nothing more is deleted."""
-    from inshimtu2.watch import file_generation, stats
+    from inshimtu2.watch import stats
     monkeypatch.setattr(cli, "_deletion_stopped", None)
     f = tmp_path / "last.vti"
     f.write_text("A")
@@ -1833,9 +1840,8 @@ def test_a_claim_that_cannot_be_set_aside_stops_deleting(tmp_path, monkeypatch):
     real_lstat = os.lstat
 
     def check_then_write(path, dir_fd=None):
-        gen = file_generation(path, dir_fd=dir_fd)
         f.write_text("CCC")                             # newer still: the name is taken
-        return gen
+        return None                                     # (not what was handed out)
 
     def lstat(path, *a, **kw):
         if ".inshimtu-deleting-" in str(path):
@@ -1858,3 +1864,116 @@ def test_each_run_starts_deleting_afresh(tmp_path, monkeypatch):
     (tmp_path / "s_1.vti").write_text("x")
     _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay", "--delete")
     assert not (tmp_path / "s_1.vti").exists()
+
+
+def test_piece_cleanup_stops_when_deleting_stops_midway(tmp_path, monkeypatch):
+    """The first piece is put back but its claim name stays: --delete stops,
+    and the second piece is not deleted."""
+    from inshimtu2.watch import piece_files, stats
+    monkeypatch.setattr(cli, "_deletion_stopped", None)
+    a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    real = cli._remove_if_unchanged
+
+    def p1_stops(f, expected, still=None, at=cli._HERE):
+        if at.show(f).endswith("p1.vti"):
+            cli._stop_deleting("p1.vti put back, its claim name stays")
+            return False
+        return real(f, expected, still, at)
+    monkeypatch.setattr(cli, "_remove_if_unchanged", p1_stops)
+    cli._delete(it, str(tmp_path))
+    assert (tmp_path / "p2.vti").exists()
+
+
+def test_a_step_log_error_does_not_replace_a_catalyst_failure(tmp_path, monkeypatch):
+    """The CatalystFailed in flight is what main() must see (with several
+    ranks it is the agreed one: every rank waits for rank 0's summary)."""
+    from inshimtu2.catalyst_driver import CatalystFailed
+    from inshimtu2.perf import PerfLog
+
+    def fail(step, kw):
+        raise CatalystFailed(f"step {step}: catalyst_execute failed")
+    errors = [OSError(28, "disk full")]                 # once: then it is closed
+    monkeypatch.setattr(PerfLog, "close_steps", lambda self: errors.pop() if errors else None)
+    with pytest.raises(CatalystFailed):
+        _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                      "--perf-dir", str(tmp_path / "perf"), on_execute=fail)
+    s = _summary(tmp_path)
+    assert s["complete"] is False and "disk full" in s["step_log_error"]["0"]
+
+
+def test_a_link_replaced_by_a_new_link_to_the_same_target_is_kept(tmp_path):
+    """The simulation publishes each step as a new symbolic link to the same
+    file: the new link has not been visualized, and deleting removes links."""
+    from inshimtu2.watch import stats
+    (tmp_path / "data.vti").write_text("A")
+    link = tmp_path / "last.vti"
+    os.symlink("data.vti", link)
+    it = Item(path=str(link), step=1, stats=stats([str(link)]))
+    os.symlink("data.vti", tmp_path / "new.lnk")
+    os.replace(tmp_path / "new.lnk", link)
+    assert cli._delete(it, str(tmp_path)) is False
+    assert link.is_symlink() and os.readlink(link) == "data.vti"
+
+
+def test_an_unchanged_link_is_still_deleted(tmp_path):
+    from inshimtu2.watch import stats
+    (tmp_path / "data.vti").write_text("A")
+    link = tmp_path / "last.vti"
+    os.symlink("data.vti", link)
+    it = Item(path=str(link), step=1, stats=stats([str(link)]))
+    assert cli._delete(it, str(tmp_path)) is True
+    assert not os.path.lexists(link) and (tmp_path / "data.vti").exists()
+
+
+def test_replay_keeps_order_when_a_released_step_must_be_found_again(tmp_path, monkeypatch):
+    """Steps 2 and 3 wait for step 1; when they are released, step 2 has been
+    rewritten: step 3 must wait for its new generation, not run first."""
+    real = cli._generation
+    seen = []
+
+    def step2_rewritten_once(it):
+        if it.step == 2 and not seen:
+            seen.append(1)
+            return "changed"
+        return real(it)
+    monkeypatch.setattr(cli, "_generation", step2_rewritten_once)
+    for st in (1, 2, 3):
+        (tmp_path / f"s_{st}.vti").write_text("x")       # a deferred file must be there
+    rc, executed = _scripted_run(tmp_path, monkeypatch,
+                                 [([2, 3], [1]), ([1], []), ([2], []), ([], [])], "--replay")
+    assert executed == [1, 2, 3] and rc == 0
+
+
+def test_a_new_generation_of_a_held_step_after_the_deadline_is_late(tmp_path, monkeypatch):
+    """Step 3 waits behind step 2; step 1 runs past the deadline; a new step 3
+    then becomes ready: it passed readiness too late, so it does not run."""
+    rc, executed = _scripted_run(
+        tmp_path, monkeypatch, [([1, 3], [2]), ([3], [2]), ([], [2])], "--replay",
+        "--drain-timeout", "0.2", "--perf-dir", str(tmp_path / "perf"),
+        on_execute=lambda s, kw: time.sleep(0.4))
+    assert executed == [1] and _summary(tmp_path)["failed"] == 2
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_nothing_is_changed_in_a_directory_moved_out_of_the_watch(tmp_path, replaced):
+    """The pinned directory was moved out of the watched tree (and, perhaps,
+    a new one made at its path) after it was opened: its file stays."""
+    from inshimtu2.watch import file_generation
+    watched, sub = tmp_path / "watched", tmp_path / "watched" / "sub"
+    sub.mkdir(parents=True)
+    (sub / "p.vti").write_text("piece")
+    gen = file_generation(str(sub / "p.vti"))
+    at = cli._At(cli._open_dir_in(str(watched), str(sub)), str(sub), str(watched))
+    try:
+        os.rename(sub, tmp_path / "moved")
+        if replaced:
+            sub.mkdir()
+        try:
+            removed = cli._remove_if_unchanged("p.vti", gen, at=at)
+        except OSError:
+            removed = False
+    finally:
+        os.close(at.fd)
+    assert removed is False and (tmp_path / "moved" / "p.vti").read_text() == "piece"
+    assert [p.name for p in (tmp_path / "moved").iterdir()] == ["p.vti"]     # no claim left
