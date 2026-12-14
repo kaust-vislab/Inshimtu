@@ -258,3 +258,20 @@ def test_with_one_rank_a_script_failure_ends_the_run_too(make):
     d, _ = make(FakeCatalyst(fail_execute=True), scripts=[])
     with pytest.raises(CatalystFailed, match="returned 3"):
         d.execute(1, 1.0, wavelet())
+
+
+def test_catalyst_runs_each_step_before_execute_returns(make):
+    """Catalyst 2.1's background execution would let --delete remove a file
+    before its script ran: it is turned off at initialize."""
+    _, fake = make(FakeCatalyst(), scripts=[])
+    import re
+    assert re.search(r"catalyst: *\n +async: *\n +enabled: 0\n", fake.calls[0][1]), fake.calls[0][1]
+
+
+@pytest.mark.parametrize("step", [2**31, -2**31 - 1])
+def test_a_step_paraview_cannot_hold_fails_that_step_only(make, step):
+    d, fake = make(FakeCatalyst(), scripts=[])
+    with pytest.raises(ExecuteError, match="outside the range"):
+        d.execute(step, 1.0, wavelet())
+    assert not [c for c in fake.calls if c[0] == "execute"]
+    d.execute(2**31 - 1, 1.0, wavelet())                 # the largest it holds

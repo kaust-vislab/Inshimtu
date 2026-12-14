@@ -174,7 +174,11 @@ several. ParaView disables a script that raised for the rest of the run (with
 ParaView 6.2.1 the later steps fail without the script running), and with
 several ranks nothing shows that their pipelines still match, so the next step
 could hang. Data Inshimtu cannot describe (an unsupported cell type, say) fails
-that step only: it never reaches Catalyst.
+that step only: it never reaches Catalyst. So does a step number outside
+-2147483648..2147483647, which ParaView would receive wrapped around. Catalyst
+runs each step before `catalyst_execute` returns: Inshimtu turns off Catalyst
+2.1's background execution (`CATALYST_ASYNC_ENABLED`), so a file is never
+deleted or counted before its scripts ran.
 
 ## Timings
 
@@ -242,7 +246,14 @@ workflow has been checked.
   may still be running is left alone and reported; a process with that pid
   whose command line does not mention Inshimtu is not that run. (One Inshimtu
   per watched directory: the check that a claim's run has ended looks at this
-  node's processes.)
+  node's processes.) A file put back is processed by that run; if that run
+  stops before it gets there, the next run (without `--existing`) takes it
+  for one already there: replay it, or run with `--existing`, as the message
+  that put it back says.
+* If Inshimtu cannot rename or remove one of its own claim names (a read-only
+  directory, say), `--delete` stops for the rest of the run, with a message:
+  deleting the file under its own name would let a later run find the name
+  free and put an older generation back.
 * A file the simulation rewrote under the same name meanwhile is kept, if the
   simulation replaces it (a new file, or writing it again after closing it). A
   writer that still has the old file open and writes more into it after

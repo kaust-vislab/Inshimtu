@@ -201,6 +201,20 @@ class _At:
 
 _HERE = _At()
 
+# why --delete has stopped for the rest of this run, if it has: a claim name
+# that could not be retired. While that name exists, the file it holds must
+# not be deleted under its own name, or a later run would find the name free
+# and put an older (or already processed) generation back as new
+_deletion_stopped = None
+
+
+def _stop_deleting(why):
+    global _deletion_stopped
+    if _deletion_stopped is None:
+        _deletion_stopped = why
+        print(f"inshimtu2: --delete stops for the rest of this run: {why}", file=sys.stderr,
+              flush=True)
+
 
 def _take(f, claim, at=_HERE):
     """Rename ``f`` to ``claim``, never over a file already named ``claim``
@@ -280,8 +294,7 @@ def _set_aside(claim, f, at=_HERE):
             os.remove(claim, dir_fd=at.fd)
         return aside
     except OSError as e:
-        print(f"inshimtu2: cannot rename {at.show(claim)} to show it was not read ({e})",
-              file=sys.stderr, flush=True)
+        _stop_deleting(f"cannot rename {at.show(claim)} to show it was not read ({e})")
         return claim
 
 
@@ -307,9 +320,8 @@ def _restore(claim, f, at=_HERE):
         except FileNotFoundError:
             pass
         except OSError as e:
-            # the file is back under its name; only the extra name remains
-            print(f"inshimtu2: put {at.show(f)} back, but cannot remove {at.show(claim)} ({e})",
-                  file=sys.stderr, flush=True)
+            # the file is back under its name, and still under the claim name
+            _stop_deleting(f"put {at.show(f)} back, but cannot remove {at.show(claim)} ({e})")
         return "restored"
     try:
         _rename_noreplace(claim, f, at.fd)
@@ -387,8 +399,9 @@ def _recover_claims(root, restore=True, takes=None):
             try:
                 outcome = _restore(name, m.group(1), at)
                 if outcome == "restored":
-                    print(f"inshimtu2: put back {f}, left claimed by a run that was stopped",
-                          file=sys.stderr, flush=True)
+                    print(f"inshimtu2: put back {f}, left claimed by a run that was stopped "
+                          "(if this run stops before processing it, replay it or use "
+                          "--existing)", file=sys.stderr, flush=True)
                 elif outcome == "taken":
                     # kept, under a name no later run restores (once the newer
                     # file is processed and deleted, this older one must not
@@ -486,6 +499,10 @@ def _delete(item, root=None, keep=()):
                     pass                     # gone: nothing to find under the header
         return True
 
+    if _deletion_stopped is not None:
+        print(f"inshimtu2: not deleting {item.path}: --delete has stopped ({_deletion_stopped})",
+              file=sys.stderr, flush=True)
+        return False
     if not _delete_one(item, item.path, root, keep, still=pieces_unchanged):
         return False
     dirs = set()
@@ -581,6 +598,8 @@ def main(argv=None):
 
 
 def _run(a, comm):
+    global _deletion_stopped
+    _deletion_stopped = None
     rank = comm.Get_rank() if comm else 0
     size = comm.Get_size() if comm else 1
 
@@ -708,14 +727,31 @@ def _run(a, comm):
                     signalled = True
                     reason = f"signal {stop['signal']}" + (f" (after {reason})" if reason else "")
                     say(f"stopping: {reason}")
-                    left = [p for p in watcher.waiting() if p not in rejected] + [it.path for it in held]
+                    # a path both held and waiting (a newer generation of a held
+                    # step) is one input: counted once
+                    left = [p for p in dict.fromkeys(watcher.waiting() + [it.path for it in held])
+                            if p not in rejected]
+                    rejected.update(left)
                     for p in left:
                         print(f"inshimtu2: {os.path.basename(p)} not processed: stopped by a signal",
                               file=sys.stderr, flush=True)
                     failed += len(left)              # not visualized: not a success
                     held = []
                     finished = True
+                # the drain's deadline passed before this scan (a long step):
+                # files that become ready now are too late, as the deadline
+                # would have found them incomplete
+                expired = reason is not None and drain_until is not None and time.time() >= drain_until
                 ready = [] if finished else watcher.scan(force=a.replay)
+                if expired and ready:
+                    was_held = {it.path for it in held}
+                    late = [it for it in ready if it.path not in was_held and it.path not in rejected]
+                    for it in late:
+                        print(f"inshimtu2: {os.path.basename(it.path)} became complete after the "
+                              "drain's deadline: not processed", file=sys.stderr, flush=True)
+                    failed += len(late)
+                    rejected.update(it.path for it in late)
+                    ready = [it for it in ready if it.path in was_held]
                 if ready:
                     last_arrival = time.time()
                 for it in ready:
@@ -764,8 +800,13 @@ def _run(a, comm):
                         state = "same" if it.path in fresh else _generation(it)
                         if state == "same":
                             released.append(it)
-                        elif state == "changed":
-                            deferred[it.path] = it.step  # found again when complete
+                        elif state == "changed" or os.path.lexists(it.path):
+                            # rewritten, or a piece gone while the header is
+                            # there: the watcher waits for it again, and that
+                            # wait (or the deadline) decides it, once
+                            deferred[it.path] = it.step
+                            if state != "changed":
+                                chosen.discard(it.path)   # incomplete: it takes no pick
                         else:
                             failed += 1
                             chosen.discard(it.path)
@@ -985,7 +1026,8 @@ def _run(a, comm):
             wall = time.time() - t_start
             log_error = perf.close_steps()
             mine = f"{type(log_error).__name__}: {log_error}" if log_error else None
-            if comm and size > 1 and not crashed:
+            together = comm is not None and size > 1 and not crashed
+            if together:
                 # a shutdown every rank reaches: rank 0's summary speaks for
                 # all of them (finalize and step log on each). Not after a
                 # crash: main() aborts, and a collective could hang
@@ -998,9 +1040,15 @@ def _run(a, comm):
                           for r, (_, e) in enumerate(results) if e}
             else:
                 every, errors = finalized, ({str(rank): mine} if mine else {})
-            perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
-                         ended_because=reason, ranks=size, complete=not crashed and every,
-                         finalized=every, step_log_error=errors)
+            try:
+                perf.summary(processed=processed, skipped=skipped, failed=failed, wall_s=wall,
+                             ended_because=reason, ranks=size, complete=not crashed and every,
+                             finalized=every, step_log_error=errors)
+            finally:
+                if together:
+                    # no rank raises its own error (finalize, step log), which
+                    # aborts the job, before rank 0 has written the summary
+                    comm.Barrier()
             if log_error is not None:
                 raise log_error
     say(f"processed {processed}, skipped {skipped}, failed {failed} in {wall:.1f} s")

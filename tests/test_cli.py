@@ -1209,8 +1209,12 @@ def test_a_restored_file_is_reported_restored_when_the_claim_cannot_be_removed(t
             raise PermissionError(1, "read-only")
         return real_remove(p, *a, **kw)
     monkeypatch.setattr(os, "remove", remove)
+    monkeypatch.setattr(cli, "_deletion_stopped", None)
     assert cli._restore(str(claim), str(tmp_path / "s_1.vti")) == "restored"
     assert (tmp_path / "s_1.vti").read_text() == "data"
+    # the claim name still holds it: deleting it under its own name would let a
+    # later run find the name free and put this processed generation back
+    assert cli._deletion_stopped and "cannot remove" in cli._deletion_stopped
 
 
 def test_a_setup_failure_still_writes_a_summary(tmp_path):
@@ -1741,3 +1745,116 @@ def test_recovery_never_follows_a_directory_swapped_for_a_link(tmp_path, monkeyp
                         lambda root: iter([(str(watched / "sub"), [], [name])]))
     cli._recover_claims(str(watched))
     assert (outside / name).exists() and not (outside / "s_1.vti").exists()
+
+
+def _summary(tmp_path):
+    import json
+    return json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+
+
+def test_a_signal_counts_a_held_step_waiting_again_once(tmp_path, monkeypatch):
+    """Replay holds step 2 behind step 1; a newer, incomplete step 2 is then
+    waiting too when SIGTERM comes: two inputs, two failures."""
+    import signal
+    calls = []
+
+    def scan():
+        calls.append(1)
+        if len(calls) == 1:
+            return [2], [1]
+        if len(calls) == 2:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return [], [1, 2]
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [scan], "--replay",
+                                 "--perf-dir", str(tmp_path / "perf"))
+    assert executed == [] and _summary(tmp_path)["failed"] == 2
+
+
+def test_a_file_complete_only_after_the_deadline_is_not_admitted(tmp_path, monkeypatch):
+    """Step 2 runs past the drain's deadline; step 1 becomes ready after it:
+    too late, as the deadline would have found it incomplete."""
+    class Now:
+        def __init__(self, **kw):
+            pass
+
+        def check(self, last_arrival):
+            return "done file"
+    rc, executed = _scripted_run(
+        tmp_path, monkeypatch, [([2], [1]), ([1], []), ([], [])],
+        "--done", str(tmp_path / "done"), "--drain-timeout", "0.2", "--perf-dir",
+        str(tmp_path / "perf"), ending=Now, on_execute=lambda s, kw: time.sleep(0.4))
+    assert executed == [2] and rc == 1 and _summary(tmp_path)["failed"] == 1
+
+
+def test_a_held_header_whose_piece_went_is_counted_once_at_the_deadline(tmp_path, monkeypatch):
+    """Replay holds step 2; a piece of it goes, so the watcher waits for its
+    header again. At the deadline it is one failure, not two."""
+    (tmp_path / "s_2.vti").write_text("header")
+    monkeypatch.setattr(cli, "_generation", lambda it: "gone")
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([2], [1]), ([], [1, 2])], "--replay",
+                                 "--drain-timeout", "0.2", "--perf-dir", str(tmp_path / "perf"))
+    assert executed == [] and _summary(tmp_path)["failed"] == 2
+
+
+def test_no_rank_can_abort_before_the_summary_is_written(tmp_path, monkeypatch):
+    """Rank 1 failed to finalize: it raises (and the job aborts) only after
+    the barrier that follows rank 0's summary."""
+    seen = []
+
+    class Watching(RankZeroOfTwo):
+        def Barrier(self):
+            seen.append((tmp_path / "perf" / "inshimtu_timers" / "summary.json").exists())
+    monkeypatch.setattr(cli, "_mpi_op", lambda name: name)
+    _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay",
+                  "--perf-dir", str(tmp_path / "perf"), comm=Watching((False, None)))
+    assert seen and seen[-1] is True
+
+
+def test_a_blank_mpi_launcher_still_lets_the_end_to_end_tests_load(tmp_path):
+    import subprocess
+    import sys
+    from conftest import ROOT
+    env = dict(os.environ, INSHIMTU_MPIEXEC="  ")
+    p = subprocess.run([sys.executable, "-m", "pytest", "--collect-only", "-q", "-p",
+                        "no:cacheprovider", os.path.join("tests", "test_end_to_end.py")],
+                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
+
+
+def test_a_claim_that_cannot_be_set_aside_stops_deleting(tmp_path, monkeypatch):
+    """An unread generation still under its claim name: a later run would put
+    it back once the newer file was deleted, so nothing more is deleted."""
+    from inshimtu2.watch import file_generation, stats
+    monkeypatch.setattr(cli, "_deletion_stopped", None)
+    f = tmp_path / "last.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+    f.write_text("BB")                                  # newer than handed out
+    real_lstat = os.lstat
+
+    def check_then_write(path, dir_fd=None):
+        gen = file_generation(path, dir_fd=dir_fd)
+        f.write_text("CCC")                             # newer still: the name is taken
+        return gen
+
+    def lstat(path, *a, **kw):
+        if ".inshimtu-deleting-" in str(path):
+            raise PermissionError(1, "no")
+        return real_lstat(path, *a, **kw)
+    monkeypatch.setattr(cli, "file_generation", check_then_write)
+    monkeypatch.setattr(os, "lstat", lstat)
+    cli._delete(it, str(tmp_path))
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert cli._deletion_stopped
+    other = tmp_path / "other.vti"
+    other.write_text("x")
+    assert cli._delete(Item(path=str(other), step=2, stats=stats([str(other)])),
+                       str(tmp_path)) is False
+    assert other.exists()
+
+
+def test_each_run_starts_deleting_afresh(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_deletion_stopped", "an earlier run's")
+    (tmp_path / "s_1.vti").write_text("x")
+    _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay", "--delete")
+    assert not (tmp_path / "s_1.vti").exists()

@@ -17,7 +17,8 @@ GS = os.path.join(DATA, "gray-scott", "pvti")
 STEPS = list(range(10, 101, 10))
 PATTERN = r"grayScott_step-(\d+)\.pvti"
 # MPICH (as in the ParaView binaries) has no --oversubscribe and needs none.
-MPIEXEC = shlex.split(os.environ.get("INSHIMTU_MPIEXEC", "mpirun --oversubscribe"))
+# (blank counts as unset: an empty launcher would stop the module from loading)
+MPIEXEC = shlex.split(os.environ.get("INSHIMTU_MPIEXEC", "").strip() or "mpirun --oversubscribe")
 
 
 def copy_step(dst, step):
