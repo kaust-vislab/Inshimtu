@@ -16,13 +16,13 @@ import sys
 import time
 import traceback
 
-from . import __version__, blueprint, deletion
+from . import __version__, blueprint
 from .catalyst_driver import Driver, ExecuteError, SetupError, data_time
 from .ending import Ending
 from .perf import PerfLog
 from .reader import read
 from .schedule import Policy, Schedule
-from .watch import RESERVED, Watcher, file_generation
+from .watch import Watcher, file_generation
 
 
 def _times(step, dt):
@@ -70,9 +70,6 @@ def parse_args(argv=None):
     g.add_argument("--dt", type=float,
                    help="time = step * dt, when the name carries no time (it overrides a time "
                         "stored in the data)")
-    g.add_argument("--delete", action="store_true",
-                   help="delete each file (and its pieces) once Catalyst is done with it, and "
-                        "each file the policy skips (see README, Deleting)")
     g = p.add_argument_group("Catalyst")
     g.add_argument("--script", action="append", required=True, help="Catalyst script (repeatable)")
     g.add_argument("--script-arg", action="append", default=[],
@@ -198,7 +195,6 @@ def main(argv=None):
 
 
 def _run(a, comm):
-    deletion.reset()
     rank = comm.Get_rank() if comm else 0
     size = comm.Get_size() if comm else 1
 
@@ -218,11 +214,6 @@ def _run(a, comm):
                 os.makedirs(a.watch, exist_ok=True)
             watcher = Watcher(a.watch, a.pattern, settle=a.settle, marker=a.marker,
                               existing=a.existing, recursive=a.recursive)
-            # after the watcher's snapshot: a file put back is processed again
-            # (it may be a generation the stopped run never visualized)
-            deletion.recover_claims(a.watch, restore=a.delete,
-                                    takes=lambda d, name: bool(watcher.rx.fullmatch(name))
-                                    and not RESERVED.search(name) and (a.recursive or d == a.watch))
             ending = Ending(done=a.done, pid=a.pid, slurm_job=a.slurm_job, idle=a.idle)
         driver = Driver(a.script, channel=a.channel, implementation=a.implementation,
                         search_path=a.catalyst_lib, script_args=a.script_arg, comm=comm)
@@ -262,24 +253,6 @@ def _run(a, comm):
     if sched is not None and hasattr(watcher, "found"):
         sched.discoveries = watcher          # which generations a failure covers
 
-    def cleanup(it, needed):
-        """--delete, rank 0: who else needs which file is asked for each one
-        (headers may come or change during the cleanup too); only headers
-        there then, so one under a name this run deleted is a replacement,
-        and protects too."""
-        if deletion.delete(it, a.watch, deletion.Keep(needed=needed,
-                                                       # found and not handed out,
-                                                       # rewritten since, or failed:
-                                                       # not processed
-                                                       waiting=(watcher.pending() + list(sched.deferred)
-                                                                + list(sched.unprocessed)),
-                                                       owners=watcher.piece_owners,
-                                                       header=it.path,
-                                                       unseen=getattr(watcher, "unseen_input", None))):
-            # removed: a file there before the next scan is new, even if it
-            # looks the same (an inode reused within one mtime tick)
-            watcher.forget(it.path)
-
     def rewritten(items, i, when):
         """Whether the batch stops at ``items[i]``, changed since it
         passed the readiness check (see Schedule.rewritten)."""
@@ -318,7 +291,6 @@ def _run(a, comm):
         while True:
             items, finished = [], False
             again = False                # a step to find again: do not stop this pass
-            policy_skipped, ran = [], set()   # rank 0: skipped by the policy; processed this pass
             signalled()                  # a signal any rank had: every rank stops
             if rank == 0:
                 plan = sched.plan(
@@ -343,20 +315,13 @@ def _run(a, comm):
                                   file=sys.stderr, flush=True)
                 for it in plan.skip:
                     say(f"skipped step {it.step} ({os.path.basename(it.path)}): policy {a.policy}")
-                policy_skipped = plan.skip
                 items, finished = plan.items, plan.finished
             items, finished, late = bcast((items, finished, rank == 0 and sched.late))
-            # (the skipped steps too: one may be a picked header's piece, and
-            # goes only in the skip cleanup, once the steps picked over it ran)
-            needed = (deletion.Needed(items + sched.held + list(policy_skipped))
-                      if a.delete and rank == 0 else None)
 
             halted = False
             for i, it in enumerate(items):
                 if rank == 0:
                     sched.consumed(it)
-                    if needed is not None:
-                        needed.drop(it)          # now: what items[i + 1:] and held read
                 if signalled():
                     # a signal before this step: it and the rest are not run
                     if rank == 0:
@@ -447,39 +412,15 @@ def _run(a, comm):
                 t2 = time.time()
                 del data, blocks
                 if rank == 0:
-                    sched.done(it)               # visualized: what --delete may now remove
-                    ran.add(it.path)
-                t3 = t2
-                if a.delete:
-                    if comm:
-                        comm.Barrier()
-                    if rank == 0:
-                        cleanup(it, needed)
-                    t3 = time.time()
+                    sched.done(it)               # visualized
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
-                           wrap=wrap, execute=execute, delete=t3 - t2)
+                           wrap=wrap, execute=execute)
                 if rank == 0:   # first_seen is rank 0's clock: lag means nothing on other nodes
-                    rec.update(wait_ready=it.ready_at - it.first_seen, lag=t3 - it.first_seen)
+                    rec.update(wait_ready=it.ready_at - it.first_seen, lag=t2 - it.first_seen)
                 perf.step(**rec)
                 say(f"step {it.step} <- {os.path.basename(it.path)} "
-                    f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t3 - it.first_seen:.2f} s)")
+                    f"(read {t1 - t0:.2f} s, catalyst {execute:.2f} s, lag {t2 - it.first_seen:.2f} s)")
 
-            if rank == 0 and a.delete and policy_skipped:
-                # the skipped files go only once the steps picked over them
-                # ran: "latest" skipped step 1 for step 2, which may have
-                # failed (and a signal stops all deleting)
-                unrun = [it for it in items if it.path not in ran]
-                keep = deletion.Needed(sched.held)     # (every step of this pass ran)
-                for it in policy_skipped:
-                    if "signal" in stop:
-                        why = "stopped by a signal"
-                    elif unrun:
-                        why = (f"step {unrun[0].step} ({os.path.basename(unrun[0].path)}), "
-                               "picked over it, was not processed")
-                    else:
-                        cleanup(it, keep)
-                        continue
-                    print(f"inshimtu2: not deleting {it.path}: {why}", file=sys.stderr, flush=True)
             if finished and not halted and not again:
                 break
             if not items:

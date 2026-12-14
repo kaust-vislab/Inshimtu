@@ -42,7 +42,7 @@ class Policy:
 class Plan:
     """One pass's decisions."""
     items: list = field(default_factory=list)     # to run now, in order
-    skip: list = field(default_factory=list)      # skipped by the policy (deleted with --delete)
+    skip: list = field(default_factory=list)      # skipped by the policy
     finished: bool = False                         # nothing more will be run after these
     drain_started: str = None                      # why the run is stopping, if that began now
 
@@ -83,20 +83,12 @@ class Schedule:
         self.discoveries = None
         self.counted_upto = {}   # path -> the discovery number a failure covers up to
         self.counted_handoffs = {}   # path -> discovery numbers of failed hand-offs
-        # paths whose input was counted failed, and not processed or skipped
-        # since: --delete keeps them, as a piece of another step too
-        self.unprocessed = set()
         self.processed = self.skipped = self.failed = 0
 
     # -- outcomes ---------------------------------------------------------
 
     def _outcome(self, kind, path, why=""):
         self.outcomes.append((kind, path, why))
-        if path is not None:
-            if kind in ("processed", "skipped"):
-                self.unprocessed.discard(path)
-            elif kind == "failed":
-                self.unprocessed.add(path)
         if kind == "processed":
             self.processed += 1
         elif kind == "skipped":

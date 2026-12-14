@@ -464,20 +464,6 @@ def test_discovery_is_recorded_before_a_file_is_ready(tmp_path):
     assert w.last_discovery == clock.t
 
 
-def test_a_pending_header_owns_its_pieces(tmp_path):
-    clock = Clock()
-    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
-    write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>'))
-    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
-
-
-def test_a_header_still_being_written_protects_its_pieces_so_far(tmp_path):
-    clock = Clock()
-    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
-    write(tmp_path / "h-1.pvti", PVTI.format(pieces='<Piece Source="shared.vti"/>').split("</PImageData>")[0])
-    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
-
-
 def test_atomic_replacement_with_the_same_size_and_time_is_new(tmp_path):
     clock = Clock()
     w = Watcher(str(tmp_path), r"a-(\d+)\.vti", clock=clock)
@@ -594,8 +580,8 @@ def test_a_header_rewritten_while_its_pieces_are_listed_is_not_ready(tmp_path, m
     write(tmp_path / "a-1.vti", mtime=1000)
     real = watch.piece_files
 
-    def rewrite_after_listing(path, partial=False):
-        out = real(path, partial)
+    def rewrite_after_listing(path):
+        out = real(path)
         write(tmp_path / "a-1.vti", XML + "  ", mtime=2000)
         return out
     monkeypatch.setattr(watch, "piece_files", rewrite_after_listing)
@@ -613,17 +599,6 @@ def test_replay_requires_a_configured_marker(tmp_path):
 
 PVTI_OF = ('<?xml version="1.0"?>\n<VTKFile type="PImageData"><PImageData>'
            '{}</PImageData></VTKFile>\n')
-
-
-def test_piece_owners_names_every_header_there(tmp_path):
-    write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="shared.vti"/><Piece Source="p1.vti"/>'))
-    write(tmp_path / "a-2.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'))
-    write(tmp_path / "other.txt", "x")
-    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti")
-    owners = w.piece_owners()
-    shared = os.path.realpath(tmp_path / "shared.vti")
-    assert owners[shared] == {str(tmp_path / "a-1.pvti"), str(tmp_path / "a-2.pvti")}
-    assert owners[os.path.realpath(tmp_path / "p1.vti")] == {str(tmp_path / "a-1.pvti")}
 
 
 def test_a_name_with_a_superscript_digit_does_not_stop_discovery(tmp_path):
@@ -650,8 +625,8 @@ def test_a_header_replaced_while_the_start_snapshot_lists_its_pieces_stays_pendi
     write(tmp_path / "old.vti")
     real = watch.piece_files
 
-    def replaced_meanwhile(path, partial=False):
-        out = real(path, partial)
+    def replaced_meanwhile(path):
+        out = real(path)
         write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="new.vti"/>'), mtime=2000)
         return out
     monkeypatch.setattr(watch, "piece_files", replaced_meanwhile)
@@ -660,16 +635,6 @@ def test_a_header_replaced_while_the_start_snapshot_lists_its_pieces_stays_pendi
     assert str(tmp_path / "a-1.pvti") not in w.done
     write(tmp_path / "new.vti")
     assert [it.step for it in w.scan(force=True)] == [1]
-
-
-def test_a_header_in_an_encoding_python_lacks_stays_pending(tmp_path):
-    """LookupError from the parser must not escape: one header, not the run."""
-    write(tmp_path / "a-1.pvti", '<?xml version="1.0" encoding="x-no-such"?>\n'
-          '<VTKFile><PImageData><Piece Source="p.vti"/></PImageData></VTKFile>\n')
-    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
-    assert w.scan(force=True) == []
-    # asked who owns a piece, it may name any: unreadable, not "names nothing"
-    assert w.piece_owners() == {watch_mod.UNREADABLE: {str(tmp_path / "a-1.pvti")}}
 
 
 def test_much_trailing_white_space_after_the_tag_is_complete(tmp_path):
@@ -689,29 +654,6 @@ def test_a_formatted_step_marker_with_arrival_numbering_starts(tmp_path):
     assert w.scan() == []
 
 
-def test_piece_owners_include_headers_the_pattern_does_not_match(tmp_path):
-    write(tmp_path / "step-1.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'))
-    write(tmp_path / "archive.pvti", PVTI_OF.format('<Piece Source="shared.vti"/>'))
-    w = Watcher(str(tmp_path), r"step-(\d+)\.pvti")
-    owners = w.piece_owners()[os.path.realpath(tmp_path / "shared.vti")]
-    assert str(tmp_path / "archive.pvti") in owners
-
-
-def test_piece_owners_follow_a_link_that_is_pointed_elsewhere(tmp_path):
-    """The header is unchanged; the link it names now leads to another file."""
-    write(tmp_path / "x.vti")
-    write(tmp_path / "y.vti")
-    os.symlink("x.vti", tmp_path / "link.vti")
-    write(tmp_path / "archive.pvti", PVTI_OF.format('<Piece Source="link.vti"/>'))
-    w = Watcher(str(tmp_path), r"step-(\d+)\.pvti")
-    assert os.path.realpath(tmp_path / "x.vti") in w.piece_owners()
-    os.remove(tmp_path / "link.vti")
-    os.symlink("y.vti", tmp_path / "link.vti")
-    owners = w.piece_owners()
-    assert os.path.realpath(tmp_path / "y.vti") in owners
-    assert os.path.realpath(tmp_path / "x.vti") not in owners
-
-
 def test_a_found_file_that_disappears_is_reported_once(tmp_path):
     write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="missing.vti"/>'))
     w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
@@ -729,16 +671,6 @@ def test_a_handed_out_file_that_disappears_is_not_reported(tmp_path):
     assert w.vanished() == []
 
 
-def test_a_header_cut_off_inside_an_open_piece_tag_names_it_already(tmp_path):
-    """<Piece Source="a.vti"> not yet closed: the start tag is complete."""
-    from inshimtu2.watch import piece_files
-    write(tmp_path / "h.pvti", '<?xml version="1.0"?>\n<VTKFile type="PImageData"><PImageData>'
-          '<Piece Source="shared.vti">')
-    assert piece_files(str(tmp_path / "h.pvti"), partial=True) == [str(tmp_path / "shared.vti")]
-    with pytest.raises(ValueError):
-        piece_files(str(tmp_path / "h.pvti"))                    # still not complete
-
-
 def test_a_file_that_comes_back_after_it_vanished_is_a_new_arrival(tmp_path):
     clock = Clock()
     w = Watcher(str(tmp_path), r"m\.raw", settle=5, clock=clock)
@@ -750,38 +682,6 @@ def test_a_file_that_comes_back_after_it_vanished_is_a_new_arrival(tmp_path):
     assert w.scan() == []
     clock.t += 10
     assert [it.step for it in w.scan()] == [1]                  # not the lost one's 0
-
-
-@pytest.mark.parametrize("recursive", [False, True])
-def test_inshimtu_s_own_names_are_never_inputs(tmp_path, recursive):
-    """--pattern '.*' must not take a claim or a set-aside file: --policy
-    latest --delete would delete a real input for it."""
-    clock = Clock()
-    w = Watcher(str(tmp_path), r".*", settle=0, existing=True, recursive=recursive, clock=clock)
-    write(tmp_path / "a.raw", "x")
-    write(tmp_path / "a.raw.inshimtu-deleting-123", "x")
-    write(tmp_path / "b.raw.inshimtu-unread-456", "x")
-    w.scan()
-    clock.t += 10
-    found = {os.path.basename(it.path) for it in w.scan()} | {os.path.basename(p) for p in w.waiting()}
-    assert found == {"a.raw"}
-
-
-@pytest.mark.parametrize("recursive", [False, True])
-def test_a_fifo_never_blocks_the_scan(tmp_path, recursive):
-    """A FIFO with no writer that matches the pattern: opening it would wait
-    for a writer forever."""
-    import threading
-    (tmp_path / "sub").mkdir()
-    os.mkfifo(tmp_path / "sub" / "input.vti")
-    os.mkfifo(tmp_path / "top.vti")
-    w = Watcher(str(tmp_path), r".*\.vti", existing=True, recursive=recursive, settle=0)
-    done = []
-    t = threading.Thread(target=lambda: done.append((w.scan(), w.scan(), w.piece_owners())),
-                         daemon=True)
-    t.start()
-    t.join(10)
-    assert done and done[0][0] == [] and done[0][1] == []
 
 
 @pytest.mark.parametrize("replay", [False, True])
@@ -801,7 +701,7 @@ def test_a_fifo_named_as_a_piece_never_blocks(tmp_path, replay):
 
 
 def test_a_file_gone_and_back_with_the_same_stat_is_new(tmp_path, monkeypatch):
-    """Found by the property test: a file handed out, deleted, and a new one
+    """Found by the property test: a file handed out, removed, and a new one
     under its name that got the freed inode, the same size and the same mtime
     (one tick of a coarse clock) was taken for the one already handed out."""
     from inshimtu2 import watch
@@ -816,12 +716,6 @@ def test_a_file_gone_and_back_with_the_same_stat_is_new(tmp_path, monkeypatch):
     f.unlink()
     assert w.scan(force=True) == []                  # it is gone: forgotten
     write(f, XML)                                    # back, with the same stat
-    assert [it.step for it in w.scan(force=True)] == [1]
-    # forgotten when told, too (--delete removed it): no scan between
-    assert w.scan(force=True) == []
-    f.unlink()
-    w.forget(str(f))
-    write(f, XML)
     assert [it.step for it in w.scan(force=True)] == [1]
 
 
@@ -859,31 +753,6 @@ def test_the_settle_time_starts_when_the_change_is_seen(tmp_path):
     clock.t += 10                          # the scan began at start; it is now later
     w._is_ready(str(tmp_path / "g-1.raw"), 1, start)
     assert not w._is_ready(str(tmp_path / "g-1.raw"), 1, clock.t)[0]
-
-
-def test_a_header_set_aside_unread_keeps_its_pieces(tmp_path):
-    clock = Clock()
-    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", clock=clock)
-    write(tmp_path / "h-1.pvti.inshimtu-unread-7", PVTI.format(pieces='<Piece Source="shared.vti"/>'))
-    assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
-
-
-def test_a_directory_that_cannot_be_read_keeps_everything(tmp_path, monkeypatch):
-    """Its headers may name any file: the inventory says so. (Listing it
-    is refused by a stand-in, as root could read it.)"""
-    clock = Clock()
-    w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", recursive=True, clock=clock)
-    hidden = tmp_path / "hidden"
-    hidden.mkdir()
-    real = os.scandir
-
-    def scandir(d="."):
-        if os.fspath(d) == str(hidden):
-            raise PermissionError(13, "Permission denied", str(hidden))
-        return real(d)
-    monkeypatch.setattr(watch_mod.os, "scandir", scandir)
-    owners = w.piece_owners()
-    assert owners.get(watch_mod.UNREADABLE) == {str(hidden)}
 
 
 def test_a_legacy_file_without_its_final_newline_is_read_once_it_stays_unchanged(tmp_path):
@@ -988,19 +857,26 @@ def test_a_nested_header_rewritten_while_it_is_read_is_not_handed_out(tmp_path, 
         w._snapshot(str(tmp_path / "step-1.vtm"))
 
 
-def test_a_directory_whose_name_starts_with_two_dots_is_inside(tmp_path):
-    w = Watcher(str(tmp_path), r"p_(\d+)\.vti", recursive=True)
-    assert w.unseen_input(str(tmp_path / "..cache" / "p_2.vti"))
-    assert not w.unseen_input(str(tmp_path / ".." / "p_2.vti"))
+def test_a_header_in_an_encoding_python_lacks_stays_pending(tmp_path):
+    """LookupError from the parser must not escape: one header, not the run."""
+    write(tmp_path / "a-1.pvti", '<?xml version="1.0" encoding="x-no-such"?>\n'
+          '<VTKFile><PImageData><Piece Source="p.vti"/></PImageData></VTKFile>\n')
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
+    assert w.scan(force=True) == []
+    assert w.waiting() == [str(tmp_path / "a-1.pvti")]
 
 
-def test_another_generation_where_one_was_handed_out_is_unseen(tmp_path):
-    """s_1.vti was handed out; a new s_1.vti published over it (no scan has
-    seen it yet) is an input to keep."""
-    write(tmp_path / "s_1.vti")
-    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
-    assert [i.step for i in w.scan(force=True)] == [1]
-    assert not w.unseen_input(str(tmp_path / "s_1.vti"))
-    os.remove(tmp_path / "s_1.vti")
-    write(tmp_path / "s_1.vti", XML + "  ")
-    assert w.unseen_input(str(tmp_path / "s_1.vti"))
+@pytest.mark.parametrize("recursive", [False, True])
+def test_a_fifo_never_blocks_the_scan(tmp_path, recursive):
+    """A FIFO with no writer that matches the pattern: opening it would wait
+    for a writer forever."""
+    import threading
+    (tmp_path / "sub").mkdir()
+    os.mkfifo(tmp_path / "sub" / "input.vti")
+    os.mkfifo(tmp_path / "top.vti")
+    w = Watcher(str(tmp_path), r".*\.vti", existing=True, recursive=recursive, settle=0)
+    done = []
+    t = threading.Thread(target=lambda: done.append((w.scan(), w.scan())), daemon=True)
+    t.start()
+    t.join(10)
+    assert done and done[0] == ([], [])

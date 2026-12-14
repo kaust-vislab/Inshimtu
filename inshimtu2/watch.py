@@ -29,10 +29,6 @@ XML_SUFFIXES = (".vti", ".vtr", ".vts", ".vtu", ".vtp", ".vtm",
                 ".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp", ".vtpd", ".vtpc")
 PARALLEL_SUFFIXES = (".pvti", ".pvtr", ".pvts", ".pvtu", ".pvtp")
 COLLECTION_SUFFIXES = (".vtm", ".vtpd", ".vtpc")
-# a ParaView data file (.pvd) names data sets too: only who owns a piece
-# asks it (as an input it is ParaView's to read, not a header whose files
-# are its pieces: they are other steps)
-OWNER_SUFFIXES = PARALLEL_SUFFIXES + COLLECTION_SUFFIXES + (".pvd",)
 XML_END = b"</VTKFile>"
 
 
@@ -52,18 +48,13 @@ class Item:
     stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
 
-def piece_files(path, partial=False, name=None, pvd=False):
+def piece_files(path):
     """Paths of the files a VTK XML header names, in order: the pieces of a
-    parallel file, or the block files of a .vtm, .vtpd or .vtpc (and with
-    ``pvd`` the data sets of a .pvd). A header not yet complete raises
-    ValueError, or with ``partial`` gives the names so far; one whose
-    encoding cannot be read raises ValueError, or with ``partial`` OSError
-    (it may name anything). ``name``: the name that says which kind of header
-    it is (default: its own)."""
-    name = name or path
-    if name.endswith(PARALLEL_SUFFIXES):
+    parallel file, or the block files of a .vtm, .vtpd or .vtpc. A header not
+    yet complete, or whose encoding cannot be read, raises ValueError."""
+    if path.endswith(PARALLEL_SUFFIXES):
         tag, attr = "Piece", "Source"
-    elif name.endswith(COLLECTION_SUFFIXES) or (pvd and name.endswith(".pvd")):
+    elif path.endswith(COLLECTION_SUFFIXES):
         tag, attr = "DataSet", "file"
     else:
         return []
@@ -75,35 +66,20 @@ def piece_files(path, partial=False, name=None, pvd=False):
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise OSError(f"{path} is not a regular file")
         # an XML parser, not a pattern: single quotes, spaces around "=" and
-        # entities (p&amp;q.vti) are all valid. Start events: a header cut off
-        # after <Piece Source="a.vti"> (not yet closed) names a.vti already
+        # entities (p&amp;q.vti) are all valid
         for _event, elem in ET.iterparse(f, events=("start",)):
             if elem.tag == tag and elem.get(attr):
                 names.append(elem.get(attr))
     except ET.ParseError as e:
-        if not partial:
-            raise ValueError(f"{path}: not complete XML ({e})") from e
+        raise ValueError(f"{path}: not complete XML ({e})") from e
     except (LookupError, UnicodeError) as e:
         # an encoding Python does not know: this header is unreadable, which
-        # keeps it pending, not the end of the run; and asked who owns a
-        # piece, it may name any (not "names nothing")
-        if not partial:
-            raise ValueError(f"{path}: cannot read its XML ({e})") from e
-        raise OSError(f"{path}: cannot read its XML ({e})") from e
+        # keeps it pending, not the end of the run
+        raise ValueError(f"{path}: cannot read its XML ({e})") from e
     finally:
         f.close()
     base = os.path.dirname(path)
     return [os.path.join(base, s) for s in names]
-
-
-# names Inshimtu gives files while deleting (cli): a claim (of an input, or
-# of a piece), or a generation set aside unread. Never an input, whatever
-# --pattern says
-RESERVED = re.compile(r"\.inshimtu-(deleting-(piece-)?|unread-)\d+$")
-# a generation set aside unread: kept for someone to look at, with its pieces
-UNREAD = re.compile(r"\.inshimtu-unread-\d+$")
-# in piece_owners(): headers that could not be read (they may name anything)
-UNREADABLE = "<unreadable>"
 
 
 def _uses_step(template):
@@ -141,7 +117,7 @@ def _stat(path, dir_fd=None):
     """Which generation of a file this is: (device, inode, size, mtime). The
     inode tells an atomic replacement that kept the size and the time. For a
     symbolic link, the link's own inode too: a new link to the same target is
-    a new file (deleting removes the link, not the target)."""
+    a new file (replacing a link changes the link, not the target)."""
     st = os.stat(path, dir_fd=dir_fd)
     gen = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
     link = os.lstat(path, dir_fd=dir_fd)
@@ -296,8 +272,6 @@ class Watcher:
         self._arrivals = 0
         self._marker_used = {}       # path -> marker signature that released it last
         self._marker_seen = {}
-        self._pieces_named = {}      # header -> (its generation, the piece paths it names)
-        self._owners = None          # the last piece_owners() inventory (see there)
         if existing:
             for path, name in self._candidates():
                 if self.rx.fullmatch(name):
@@ -344,7 +318,7 @@ class Watcher:
                 try:
                     if recursive and e.is_dir(follow_symlinks=False):
                         dirs.append(e.path)
-                    elif e.is_file() and not RESERVED.search(e.name):
+                    elif e.is_file():
                         yield e.path, e.name
                 except OSError:
                     continue
@@ -503,8 +477,8 @@ class Watcher:
         return ready
 
     def forget(self, path):
-        """``path`` was handed out and is gone (deleted by --delete, say): a
-        file put there later is a new one, whatever its stat."""
+        """``path`` was handed out and is gone (removed by the simulation,
+        say): a file put there later is a new one, whatever its stat."""
         self.done.pop(path, None)
         self._first_seen.pop(path, None)
         self._found_no.pop(path, None)       # a file there later is another discovery
@@ -548,154 +522,9 @@ class Watcher:
             self._arrivals += 1
         return self._arrival_step[path]
 
-    def piece_owners(self, fresh=False):
-        """{real path of a piece: headers there now that name it}, for every
-        VTK header in the directory, whether ``--pattern`` matches it or not.
-        With --delete, a piece another header names is not deleted. Every
-        subdirectory, with or without --recursive: cleanup follows a step's
-        pieces into them, and a header there may name the same piece.
-
-        Cheap to call before every file a cleanup deletes. The names a header
-        gives are parsed once per generation of it. The tree is walked again
-        (and every name looked up again) only if a directory in it or one of
-        its headers changed since the last walk (or a directory changed in the
-        last seconds, where a coarse mtime could hide it): a link in the tree
-        changed is a directory changed. A name that leads through a link or
-        out of the tree is looked up again with ``fresh`` too (a cleanup asks
-        so when it starts): what it passes through outside the tree can change
-        unseen. (One changed outside the tree during a cleanup is not seen.)"""
-        cached = self._owners
-        # (with a part unreadable, looked at again every time: a permission
-        # change does not change a directory's mtime)
-        if cached is None or UNREADABLE in cached[2] or not self._owners_still(cached):
-            cached = self._walk_owners()
-        elif fresh and cached[3]:
-            cached = cached[:4] + (cached[4], self._merge(cached[2], cached[3]))
-            self._owners = cached
-        return cached[5]
-
-    @staticmethod
-    def _merge(stable, volatile):
-        """``stable`` plus where each (header, name) of ``volatile`` leads now."""
-        if not volatile:
-            return stable
-        owners = {k: set(v) for k, v in stable.items()}
-        for header, f in volatile:
-            owners.setdefault(os.path.realpath(f), set()).add(header)
-        return owners
-
-    def _walk_owners(self):
-        dirs, headers, named, unreadable = {}, {}, {}, set()
-        stack = [self.directory]
-        while stack:
-            d = stack.pop()
-            try:
-                dirs[d] = os.stat(d).st_mtime_ns
-                entries = list(os.scandir(d))
-            except FileNotFoundError:
-                continue                     # gone: nothing there names anything
-            except OSError:
-                unreadable.add(d)            # its headers may name anything
-                continue
-            for e in entries:
-                try:
-                    if e.is_dir(follow_symlinks=False):
-                        stack.append(e.path)
-                        continue
-                    # a header set aside unread keeps its pieces (it is kept
-                    # for someone to look at); a claim is being deleted
-                    plain = UNREAD.sub("", e.name)
-                    if (not plain.endswith(OWNER_SUFFIXES)
-                            or RESERVED.search(plain) or not e.is_file()):
-                        continue
-                    gen = _stat(e.path)
-                    hit = self._pieces_named.get(e.path)
-                    if hit is None or hit[0] != gen:
-                        # (parsed by its own name's type: the set-aside name
-                        # hides it)
-                        hit = (gen, piece_files(e.path, partial=True, name=plain, pvd=True))
-                except FileNotFoundError:
-                    continue                 # gone since it was listed
-                except ValueError:
-                    continue                 # not XML a header could be
-                except OSError:
-                    unreadable.add(e.path)
-                    continue
-                named[e.path] = hit
-                headers[e.path] = gen
-        self._pieces_named = named           # headers gone since are dropped
-        # a name in the tree reached without links: its real path is the
-        # tree's real path plus the same rest, and stays so while no directory
-        # in the tree changes; any other is looked up at every call
-        top = os.path.abspath(self.directory)
-        top_real = os.path.realpath(self.directory)
-        stable, volatile = {}, []
-        for header, (_gen, pieces) in named.items():
-            for f in pieces:
-                real, plain = os.path.realpath(f), os.path.abspath(f)
-                rel = os.path.relpath(plain, top)
-                outside = rel == os.pardir or rel.startswith(os.pardir + os.sep)
-                if outside or real != os.path.join(top_real, rel):
-                    volatile.append((header, f))   # (only where it leads now counts)
-                else:
-                    stable.setdefault(real, set()).add(header)
-        if unreadable:
-            stable[UNREADABLE] = unreadable
-        self._owners = (dirs, headers, stable, volatile, time.time_ns(),
-                        self._merge(stable, volatile))
-        return self._owners
-
-    def _owners_still(self, cached):
-        """Whether nothing an inventory saw has changed since."""
-        dirs, headers, _stable, _volatile, taken, _owners = cached
-        try:
-            for d, mtime in dirs.items():
-                now = os.stat(d).st_mtime_ns
-                if now != mtime or now >= taken - 2_000_000_000:
-                    return False
-            for h, gen in headers.items():
-                if _stat(h) != gen:
-                    return False
-        except OSError:
-            return False
-        return True
-
     def waiting(self):
         """Paths that match but are not ready yet."""
         return [p for p, _m in self._matches()]
-
-    def pending(self):
-        """The inputs the last scan found and did not hand out: what --delete
-        keeps without listing the directory again for each file (an input
-        found since is found by the next scan; one put where a deleted file
-        was is another generation, which deleting never removes)."""
-        return list(self._pending)
-
-    def unseen_input(self, path):
-        """Whether ``path`` is an input (it matches, where a scan looks) that
-        no scan has found: one that came after the last scan listed the
-        directory, or another generation where one was handed out. Not a file
-        there unchanged since before the watch (without --existing): that is
-        not an input."""
-        name = os.path.basename(path)
-        if not self.rx.fullmatch(name) or RESERVED.search(name):
-            return False
-        rel = os.path.relpath(os.path.abspath(path), os.path.abspath(self.directory))
-        parts = rel.split(os.sep)
-        outside = rel == os.pardir or rel.startswith(os.pardir + os.sep)   # (not "..cache")
-        if outside or (len(parts) > 1 and not self.recursive):
-            return False
-        key = self.directory
-        for part in parts:                   # as the scan names it (scandir's join)
-            key = os.path.join(key, part)
-        if key in self.done:
-            # handed out (or there unchanged since the start, without
-            # --existing): another generation there now is new
-            try:
-                return not _unchanged(key, self.done[key])
-            except OSError:
-                return False                 # gone (or claimed) meanwhile
-        return key not in self._first_seen   # (found: pending)
 
     def found_no(self, path):
         """The number of the discovery of what is at ``path`` now (0: none)."""

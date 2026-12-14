@@ -1,6 +1,6 @@
 """Every input ends exactly once, also when a file is replaced or removed
 between the scan and the schedule's decisions (at the drain's deadline, or
-while replay releases held steps). Real Watcher, Schedule and deletion code
+while replay releases held steps). Real Watcher and Schedule code
 in-process; Catalyst and the reader are replaced."""
 import os
 import signal

@@ -78,7 +78,7 @@ A matching file is read only when all of these hold:
   and for a `.vtm`, `.vtpd` or `.vtpc`, every block file it names (and the
   pieces of a header it names in turn, such as a `.pvti` block: ParaView
   6.2.1's VTK cannot read a `.pvti` inside a `.vtm`, so such a step fails to
-  read, and `--delete` keeps its files);
+  read);
 * VTK XML files (header and pieces) end with their closing `</VTKFile>` tag;
 * a legacy VTK file (`.vtk`) holds every section its data set type needs, each
   with all its values (ASCII or binary, file versions 4 and 5). A file cut
@@ -125,7 +125,6 @@ name per step.
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
 | `--policy` | `all` (default); `latest`: when several files are ready at once, only the newest; `every:N`: every Nth file |
 | `--dt DT` | time = step × DT, when the name carries no time |
-| `--delete` | delete each file and its pieces once Catalyst is done with it, and files the policy skips (once the steps picked over them were processed); only inside `--watch`. See [Deleting](#deleting) |
 | `--script F` | Catalyst script (repeatable); `--script-arg A` passes `A` to every script |
 | `--channel`, `--implementation`, `--catalyst-lib` | Catalyst channel name (default `grid`), implementation (default `paraview`) and the directory holding its library |
 | `--mpi auto\|on\|off` | use mpi4py; `auto` when the launcher or ParaView reports several ranks |
@@ -220,7 +219,7 @@ that step only: it never reaches Catalyst. So does a step number outside
 -2147483648..2147483647, which ParaView would receive wrapped around. Catalyst
 runs each step before `catalyst_execute` returns: Inshimtu turns off Catalyst
 2.1's background execution (`CATALYST_ASYNC_ENABLED`), so a file is never
-deleted or counted before its scripts ran.
+counted before its scripts ran.
 
 ## Timings
 
@@ -238,7 +237,7 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 * `steps/rank_NNNNN.jsonl`: one line per processed file per rank, in seconds: `read`
   (with the ranks' checks that the file did not change), `wrap` (describing the
   data, and waiting for every rank to agree it can be passed), `execute`
-  (Catalyst), `delete`, and on rank 0
+  (Catalyst), and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
   `lag` (first seen until done). Each line carries the `run_id` too.
 
@@ -262,89 +261,9 @@ give each launch a fresh `--perf-dir`.
 
 ## Deleting
 
-`--delete` removes a file and its pieces once Catalyst is done with them. It
-is for output that is not needed afterwards: keep the source files until a new
-workflow has been checked.
-
-* Only files under the watched directory are deleted, reached from it without
-  following links to directories: a piece in a linked directory is kept.
-  Just before each change Inshimtu checks that the directory is still the one
-  at that path, so nothing is changed in a directory moved out of the tree
-  meanwhile (a move in the instant between check and change is not caught).
-  Whoever can write in the watched directory is trusted as the simulation is:
-  Inshimtu does not check who wrote a file, or a claim it finds there.
-* Names ending in `.inshimtu-deleting-N`, `.inshimtu-deleting-piece-N` or
-  `.inshimtu-unread-N` are Inshimtu's own (below), and never inputs, whatever
-  `--pattern` says.
-* Each step must own its pieces. A piece that another step's header names is
-  kept while that header is in the watched directory, in any subdirectory
-  (handed out, waiting, or not processed), and so is a piece that is itself an
-  input not processed (yet, or at all: one that failed), or one no scan has
-  found yet (it came after the scan listed the directory). A `.pvd` in the
-  tree names files too: they are kept while it is there. A header among a
-  step's pieces (a `.vtm`'s `.pvti`) is removed before the pieces it names;
-  one kept (another step names it too) keeps them. Who names what is looked at again before each file
-  is deleted, so a header written during a cleanup protects too; a header
-  written later that names an already deleted piece cannot be protected.
-  Where a name leads through a link outside the watched tree is looked up when
-  each cleanup starts: such a link changed during a cleanup is not seen. A
-  directory or header in the tree that cannot be read (or in an encoding
-  Python does not know) may name anything:
-  while there is one, nothing is deleted (and each file kept says why). A
-  header set aside as `.inshimtu-unread-N` (below) keeps its pieces too.
-* The pieces go only once the cleanup has removed the header itself: if the
-  header is not there (it moved, or something else removed it), its pieces
-  are kept. A piece named through a link and `..` (`sub/../p.vti`, `sub` a
-  link) is kept: the file read is not the one at the plain path.
-* A subdirectory the pieces of a step leave empty is removed: the very
-  directory they were deleted from, not one made again under its name since
-  (Inshimtu holds it open until then, so a new one cannot take its identity).
-  A simulation that writes every step into one directory it made only once
-  must keep something else in it, or make it again before each step.
-* A file is claimed by renaming it to `NAME.inshimtu-deleting-PID` (a piece:
-  `NAME.inshimtu-deleting-piece-PID`), checked, then removed or put back. A
-  name too long for that (about 225 bytes or more, where names may have 255)
-  cannot be claimed: the file is kept, and the cleanup says so. The header goes first and its pieces only after
-  it, so a header replaced meanwhile keeps the pieces it names (one published
-  again under the name stops the cleanup of the pieces; only one that appears
-  in the instant between that check and a piece's removal is not seen), and an
-  interrupted cleanup leaves pieces without a header, never a header without
-  its pieces. A header stays if one of its pieces was rewritten since the step
-  was read (the watcher counts that as a new step, found through the header);
-  a piece rewritten in the instant after the header went is kept, but no
-  header names it. A claim never replaces an earlier claim of the same name,
-  and a claimed file that turns out to be newer than what was read, when an
-  even newer one has its name, is kept as `NAME.inshimtu-unread-INODE` and
-  reported. No run puts such a file back: look at it, and delete it or rename
-  it yourself. A run that is stopped while a file is claimed leaves that
-  name; the next run with `--delete` in the directory puts it back (and
-  processes it again) if `--pattern` takes the name and it is free. If a
-  newer file has the name, the claim is set aside as `.inshimtu-unread-INODE`;
-  either way, and for any other claim, it reports it. A run without
-  `--delete` changes nothing there and reports it. It looks in every
-  subdirectory, with or without `--recursive`, since pieces are often in one
-  (a claimed piece, named so, is reported, not put back: its header was
-  deleted first, and a later `--pattern` that takes its name must not make it
-  an input).
-  A claimed symbolic link is put back as the link. A link replaced by a new
-  link, even to the same file, is a new file, and is kept. A claim whose process
-  may still be running is left alone and reported; a process with that pid
-  whose command line does not mention Inshimtu is not that run. (One Inshimtu
-  per watched directory: the check that a claim's run has ended looks at this
-  node's processes.) A file put back is processed by that run; if that run
-  stops before it gets there, the next run (without `--existing`) takes it
-  for one already there: replay it, or run with `--existing`, as the message
-  that put it back says.
-* If Inshimtu cannot rename or remove one of its own claim names (a read-only
-  directory, say), or leaves a claim of an input at startup unresolved (its
-  process may be running, or `--pattern` does not take its name), `--delete`
-  stops for the rest of the run, with a message: deleting the file under its
-  own name would let a later run find the name free and put an older
-  generation back. Look at the claim, then delete it or rename it yourself.
-* A file the simulation rewrote under the same name meanwhile is kept, if the
-  simulation replaces it (a new file, or writing it again after closing it). A
-  writer that still has the old file open and writes more into it after
-  Inshimtu read it can lose that write.
+Inshimtu never deletes or renames the files it watches: they stay where the
+simulation wrote them. Cleaning up processed files (`--delete`) is coming in a
+follow-up change.
 
 ## Tests
 
@@ -370,13 +289,11 @@ for another launcher (MPICH: `INSHIMTU_MPIEXEC=mpiexec`). Without ParaView the
 tests that need it are skipped; set `INSHIMTU_TESTS_NO_SKIP=1` to make any
 skipped test fail the run.
 
-`tests/test_properties.py` runs Inshimtu with `--delete` against random
-sequences of what can happen to the watched directory while it works: files
-written, rewritten in place, replaced, removed or linked, headers naming
-shared pieces, written while they are read or deleted, and signals. It checks
-that no file a header there names is deleted, that only a generation that was
-processed (or skipped by the policy) is deleted, and that every input found
-ends exactly once (processed, skipped, or reported as failed). It runs 60 cases;
+`tests/test_properties.py` runs Inshimtu against random sequences of what
+can happen to the watched directory while it works: files written, rewritten
+in place, replaced, removed or linked, headers naming shared pieces, written
+while they are read, and signals. It checks that every input found ends
+exactly once (processed, skipped, or reported as failed). It runs 60 cases;
 `INSHIMTU_PROPERTY_EXAMPLES=5000` searches longer.
 
 GitHub Actions runs `ruff`, the plain-Python tests on Python 3.10 and 3.12, and
