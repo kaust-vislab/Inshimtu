@@ -13,8 +13,15 @@ step and restart count, when set): a summary whose
 from an earlier launch (one stopped before it could clear them).
 * ``steps/rank_NNNNN.jsonl``: one JSON object per processed file per rank, in seconds:
   ``read``, ``wrap`` (Blueprint), ``execute`` (Catalyst), ``delete``, and on rank 0
-  only ``wait_ready`` (first seen to ready) and ``lag`` (first seen to done).
+  only ``wait_ready`` (first seen to ready) and ``lag`` (first seen to done). Each
+  carries the ``run_id`` too.
+
+One launch per directory: rank 0 holds a lock on ``inshimtu_timers/lock`` for
+the run, and a second launch given the same directory stops before it clears
+anything (where the file system has no locks, it warns and goes on).
 """
+import errno
+import fcntl
 import json
 import os
 import platform
@@ -36,8 +43,18 @@ class PerfLog:
                        ("SLURM_JOB_ID", "SLURM_STEP_ID", "SLURM_RESTART_COUNT") if k in os.environ}
         self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
         self._steps = None
+        self._lock = None
+        refused = None
         if self.dir:
             os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
+            if rank == 0:
+                refused = self._take_lock()
+        if comm is not None and self.dir:
+            # every rank stops, or none (rank 0's run id for every rank's log)
+            refused, self.run_id = comm.bcast((refused, self.run_id), root=0)
+        if refused:
+            raise RuntimeError(refused)
+        if self.dir:
             if rank == 0:
                 # nothing of an earlier run may stand beside this run's logs,
                 # even if this one fails before writing its own: its summary
@@ -54,6 +71,28 @@ class PerfLog:
             comm.Barrier()                   # rank 0 has cleared, before any rank opens
         if self.dir:
             self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
+
+    def _take_lock(self):
+        """Hold ``lock`` for this launch; why not, if another launch holds it."""
+        path = os.path.join(self.dir, "lock")
+        try:
+            self._lock = open(path, "a")
+        except OSError as e:
+            # (returned, not raised: every rank must stop, not rank 0 alone)
+            return f"cannot open {path} ({e})"
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._lock.close()
+            self._lock = None
+            return (f"another launch is writing timings to {self.dir}: give each launch its "
+                    "own --perf-dir")
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
+                raise
+            print(f"inshimtu2: cannot lock {path} ({e}): a second launch with this "
+                  "--perf-dir would not be noticed", file=sys.stderr, flush=True)
+        return None
 
     def metadata(self, **fields):
         if not self.dir or self.rank != 0:
@@ -78,6 +117,7 @@ class PerfLog:
     def step(self, **fields):
         if self._steps:
             fields["rank"] = self.rank
+            fields["run_id"] = self.run_id
             self._steps.write(json.dumps(fields) + "\n")
             self._steps.flush()
 
@@ -109,6 +149,9 @@ class PerfLog:
             _write_json(os.path.join(self.dir, "summary.json"),
                         {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
                          "started_utc": self.started_utc, "launch": self.launch, **fields})
+        if self._lock is not None:
+            self._lock.close()               # (the run's files are all written)
+            self._lock = None
         if error is not None:
             raise error
 

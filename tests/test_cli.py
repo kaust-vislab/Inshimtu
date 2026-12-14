@@ -508,7 +508,7 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
         def waiting_pieces(self):
             return set()
 
-        def piece_owners(self):
+        def piece_owners(self, fresh=False):
             return {}
 
         def vanished(self):
@@ -971,10 +971,10 @@ def test_pieces_go_only_after_the_header(tmp_path, monkeypatch):
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
     real = cli._remove_if_unchanged
 
-    def header_fails(f, expected, still=None, at=cli._HERE):
+    def header_fails(f, expected, still=None, at=cli._HERE, **kw):
         if at.show(f) == a:
             raise PermissionError("read-only")
-        return real(f, expected, still, at)
+        return real(f, expected, still, at, **kw)
     monkeypatch.setattr(cli, "_remove_if_unchanged", header_fails)
     assert cli._delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
@@ -1178,8 +1178,8 @@ def test_a_header_published_again_during_cleanup_keeps_the_pieces(tmp_path, monk
     header = open(a).read()
     real = cli._remove_if_unchanged
 
-    def then_publish(f, expected, still=None, at=cli._HERE):
-        out = real(f, expected, still, at)
+    def then_publish(f, expected, still=None, at=cli._HERE, **kw):
+        out = real(f, expected, still, at, **kw)
         if at.show(f) == a:
             with open(a, "w") as h:                    # the header only: the pieces
                 h.write(header)                        # keep their generation
@@ -1569,6 +1569,7 @@ def test_a_header_republished_in_the_same_batch_protects_its_pieces(tmp_path, mo
 
         def execute(self, step, *a, **kw):
             if step == 2:                       # incomplete: it stays pending, naming the piece
+                assert not (tmp_path / "a-1.pvti").exists()   # step 1's cleanup removed it
                 write(tmp_path / "a-1.pvti",
                       PVTI_OF.format('<Piece Source="shared.vti"/><Piece Source="later.vti"/>'))
             return 0.0, 0.0
@@ -1584,7 +1585,9 @@ def test_a_header_republished_in_the_same_batch_protects_its_pieces(tmp_path, mo
     cli.main(["--watch", str(tmp_path), "--pattern", r"a-(\d+)\.pvti", "--script", __file__,
               "--existing", "--replay", "--delete", "--drain-timeout", "0.3", "--poll", "0.01",
               "--quiet"])
-    assert (tmp_path / "shared.vti").exists()
+    # step 2's cleanup ran (its header went) and kept the piece the new a-1 names
+    assert not (tmp_path / "a-2.pvti").exists()
+    assert (tmp_path / "a-1.pvti").exists() and (tmp_path / "shared.vti").exists()
 
 
 def test_a_claim_whose_pid_is_now_another_program_is_put_back(tmp_path):
@@ -1628,6 +1631,7 @@ def test_a_header_republished_during_skip_cleanup_protects_its_pieces(tmp_path, 
     def then_republish(item, root=None, keep=()):
         out = real(item, root, keep)
         if item.path.endswith("a-1.pvti"):       # incomplete: it stays pending
+            assert out and not (tmp_path / "a-1.pvti").exists()   # the cleanup removed it
             write(tmp_path / "a-1.pvti",
                   PVTI_OF.format('<Piece Source="shared.vti"/><Piece Source="later.vti"/>'))
         return out
@@ -1653,7 +1657,8 @@ def test_a_header_republished_during_skip_cleanup_protects_its_pieces(tmp_path, 
     cli.main(["--watch", str(tmp_path), "--pattern", r"a-(\d+)\.pvti", "--script", __file__,
               "--existing", "--replay", "--policy", "latest", "--delete", "--drain-timeout", "0.3",
               "--poll", "0.01", "--quiet"])
-    assert (tmp_path / "shared.vti").exists()
+    # a-2's cleanup ran (its header went) and kept the piece the new a-1 names
+    assert not (tmp_path / "a-2.pvti").exists() and (tmp_path / "shared.vti").exists()
 
 
 def test_a_piece_in_a_linked_directory_is_not_deleted(tmp_path):
@@ -1889,11 +1894,11 @@ def test_piece_cleanup_stops_when_deleting_stops_midway(tmp_path, monkeypatch):
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
     real = cli._remove_if_unchanged
 
-    def p1_stops(f, expected, still=None, at=cli._HERE):
+    def p1_stops(f, expected, still=None, at=cli._HERE, **kw):
         if at.show(f).endswith("p1.vti"):
             cli._stop_deleting("p1.vti put back, its claim name stays")
             return False
-        return real(f, expected, still, at)
+        return real(f, expected, still, at, **kw)
     monkeypatch.setattr(cli, "_remove_if_unchanged", p1_stops)
     cli._delete(it, str(tmp_path))
     assert (tmp_path / "p2.vti").exists()
@@ -2181,3 +2186,174 @@ def test_the_owner_inventory_forgets_headers_that_went(tmp_path):
     assert w.piece_owners()
     os.remove(tmp_path / "a.pvti")
     assert w.piece_owners() == {} and w._pieces_named == {}
+
+
+def test_replay_counts_a_held_step_whose_replacement_vanished_once(tmp_path, monkeypatch):
+    """Step 2 is held for step 1; an incomplete replacement of its file
+    appears, then disappears: one failure, not a second one when the held
+    hand-off is released."""
+    rc, executed = _scripted_run(
+        tmp_path, monkeypatch, [([2], [1]), ([], [1, 2]), ([], [1], [2]), ([1], [])],
+        "--replay", "--perf-dir", str(tmp_path / "perf"))
+    assert executed == [1] and rc == 1 and _summary(tmp_path)["failed"] == 1
+
+
+def test_a_claim_that_cannot_be_removed_stops_deleting(tmp_path, monkeypatch):
+    """Claimed and unchanged, but the unlink fails: the claim stays under its
+    name, so deleting stops."""
+    from inshimtu2.watch import file_generation
+    f = tmp_path / "s_1.vti"
+    f.write_text("x")
+    gen = file_generation(str(f))
+    real = os.remove
+
+    def no_claim_removal(path, *a, **kw):
+        if ".inshimtu-deleting-" in str(path):
+            raise PermissionError(1, "not permitted")
+        return real(path, *a, **kw)
+    monkeypatch.setattr(os, "remove", no_claim_removal)
+    assert cli._remove_if_unchanged(str(f), gen) is False
+    assert cli._deletion_stopped and "cannot remove" in cli._deletion_stopped
+
+
+def test_an_unresolved_claim_the_pattern_does_not_take_stops_deleting(tmp_path):
+    claim = tmp_path / f"p.vti.inshimtu-deleting-{_dead_pid()}"
+    claim.write_text("old")
+    cli._recover_claims(str(tmp_path), takes=lambda d, name: name.endswith(".pvti"))
+    assert claim.exists() and not (tmp_path / "p.vti").exists()
+    assert cli._deletion_stopped
+
+
+def test_a_piece_claim_is_named_so_and_never_put_back(tmp_path, capsys):
+    """Even by a run whose --pattern takes the piece's name."""
+    from inshimtu2.watch import RESERVED, file_generation
+    p = tmp_path / "p.vti"
+    p.write_text("x")
+    names = []
+    real = cli._take
+
+    def note(f, claim, at=cli._HERE):
+        names.append(claim)
+        return real(f, claim, at)
+    cli._take, saved = note, cli._take
+    try:
+        assert cli._remove_if_unchanged(str(p), file_generation(str(p)), piece=True)
+    finally:
+        cli._take = saved
+    assert ".inshimtu-deleting-piece-" in names[0] and RESERVED.search(names[0])
+    claim = tmp_path / f"q.vti.inshimtu-deleting-piece-{_dead_pid()}"
+    claim.write_text("old")
+    cli._recover_claims(str(tmp_path), takes=lambda d, name: True)
+    assert claim.exists() and not (tmp_path / "q.vti").exists()
+    assert "is a piece" in capsys.readouterr().err and not cli._deletion_stopped
+
+
+def test_a_restore_by_link_checks_the_directory_again_before_the_unlink(tmp_path):
+    """The directory moves after the claim is linked back: the claim is not
+    removed there, and deleting stops."""
+    watched, sub = tmp_path / "w", tmp_path / "w" / "sub"
+    sub.mkdir(parents=True)
+    (sub / "c.claim").write_text("x")
+    at = cli._At(cli._open_dir_in(str(watched), str(sub)), str(sub), str(watched))
+    calls = []
+    real = at.check
+
+    def check():
+        calls.append(1)
+        if len(calls) == 2:
+            os.rename(sub, tmp_path / "moved")
+        return real()
+    at.check = check
+    try:
+        assert cli._restore("c.claim", "c.vti", at) == "restored"
+    finally:
+        os.close(at.fd)
+    assert sorted(p.name for p in (tmp_path / "moved").iterdir()) == ["c.claim", "c.vti"]
+    assert cli._deletion_stopped
+
+
+def test_a_piece_directory_made_again_is_not_removed(tmp_path, monkeypatch):
+    """The directory the pieces left is replaced by a new, empty one (the
+    simulation's next step): it stays."""
+    _tree(tmp_path, ["s.pvti", "d/p_0.vti"])
+    it = Item(path=str(tmp_path / "s.pvti"), step=1, pieces=[str(tmp_path / "d" / "p_0.vti")])
+    real = cli._delete_one
+
+    def then_remake(item, f, *a, **kw):
+        out = real(item, f, *a, **kw)
+        if f.endswith("p_0.vti"):
+            os.rmdir(tmp_path / "d")
+            os.mkdir(tmp_path / "d")
+        return out
+    monkeypatch.setattr(cli, "_delete_one", then_remake)
+    cli._delete(it, str(tmp_path))
+    assert (tmp_path / "d").is_dir() and not (tmp_path / "s.pvti").exists()
+
+
+def test_a_link_outside_the_tree_repointed_since_the_last_inventory_protects(tmp_path):
+    """b.pvti names out/link/a.pvti, outside the watched tree (a collection
+    may name another step's header). The link is pointed at the watched
+    directory after the last inventory, with nothing in the tree changed:
+    a's cleanup must look again, and keep a.pvti (and so its pieces)."""
+    w, out = tmp_path / "w", tmp_path / "out"
+    w.mkdir()
+    out.mkdir()
+    (out / "elsewhere").mkdir()
+    os.symlink(out / "elsewhere", out / "link")
+    (w / "a0.vti").write_text("<VTKFile></VTKFile>")
+    _hdr(w / "a.pvti", ["a0.vti"])
+    _hdr(w / "b.pvti", ["../out/link/a.pvti"])
+    old = time.time() - 60
+    os.utime(w, (old, old))                  # (not "changed in the last seconds")
+    watcher, it = _handed(w, r"a\.pvti")
+    assert str(w / "a.pvti") not in watcher.piece_owners()    # the inventory, then
+    os.remove(out / "link")
+    os.symlink(w, out / "link")
+    cli._delete(it, str(w), cli._NamedByOthers(watcher.piece_owners, set(), it.path))
+    assert (w / "a.pvti").exists() and (w / "a0.vti").exists()
+
+
+def _linked_out(tmp_path):
+    """w/ with b.pvti naming ../out/link/x.vti, link -> w (x.vti is b's)."""
+    w, out = tmp_path / "w", tmp_path / "out"
+    w.mkdir()
+    out.mkdir()
+    (out / "elsewhere").mkdir()
+    os.symlink(w, out / "link")
+    (w / "x.vti").write_text("<VTKFile></VTKFile>")
+    _hdr(w / "b.pvti", ["../out/link/x.vti"])
+    old = time.time() - 60
+    os.utime(w, (old, old))
+    return w, out
+
+
+def test_a_target_a_link_no_longer_leads_to_is_not_protected(tmp_path):
+    from inshimtu2.watch import Watcher
+    w, out = _linked_out(tmp_path)
+    watcher = Watcher(str(w), r"x", existing=True)
+    assert str(w / "x.vti") in watcher.piece_owners()
+    os.remove(out / "link")
+    os.symlink(out / "elsewhere", out / "link")
+    assert str(w / "x.vti") not in watcher.piece_owners(fresh=True)
+
+
+def test_names_through_links_are_looked_up_once_per_cleanup(tmp_path, monkeypatch):
+    """Not at every file: that would be every name for every piece."""
+    from inshimtu2.watch import Watcher
+    w, _out = _linked_out(tmp_path)
+    watcher = Watcher(str(w), r"x", existing=True)
+    first = watcher.piece_owners(fresh=True)
+    calls = []
+    real = os.path.realpath
+    monkeypatch.setattr(os.path, "realpath", lambda p, *a, **kw: calls.append(p) or real(p, *a, **kw))
+    assert watcher.piece_owners() is first and calls == []
+    watcher.piece_owners(fresh=True)
+    assert calls
+
+
+def test_a_piece_claim_is_not_promised_back_without_delete(tmp_path, capsys):
+    claim = tmp_path / f"q.vti.inshimtu-deleting-piece-{_dead_pid()}"
+    claim.write_text("old")
+    cli._recover_claims(str(tmp_path), restore=False)
+    err = capsys.readouterr().err
+    assert "is a piece" in err and "put back" not in err

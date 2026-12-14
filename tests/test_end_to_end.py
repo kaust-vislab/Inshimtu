@@ -54,7 +54,12 @@ def run(tmp_path, *args, ranks=1, background=False, timeout=180, pvpython=None):
               "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"], "--poll", "0.2",
               "--ready-file", str(tmp_path / "ready")]
     if ranks == 1:
-        cmd = [pvpython or pvbin("pvpython"), launcher]
+        exe = pvpython or pvbin("pvpython")
+        if exe is None:
+            # (bindings importable, but no launcher to start; with
+            # INSHIMTU_TESTS_NO_SKIP this skip fails the run)
+            pytest.skip("needs pvpython on PATH or under PARAVIEW_INSTALL")
+        cmd = [exe, launcher]
     else:
         cmd = MPIEXEC + ["-np", str(ranks), pvbin("pvbatch"), "--sym", launcher]
     cmd += list(args) + common
@@ -211,8 +216,7 @@ def test_overwritten_file_is_processed_each_time(tmp_path):
     for i in range(3):
         tmp = w / "tmp.part"
         shutil.copy(src, tmp)
-        os.replace(tmp, w / "last.vti")
-        os.utime(w / "last.vti")
+        os.replace(tmp, w / "last.vti")         # a new inode each time: a new generation
         # the next generation only once this one was processed (rewrites
         # between two scans may be seen as one)
         deadline = time.time() + 60
@@ -288,11 +292,20 @@ def test_mpi_ranks_share_one_copy_of_the_data(tmp_path, ranks):
     lo = [min(x["bounds"][2 * a] for x in first) for a in range(3)]
     hi = [max(x["bounds"][2 * a + 1] for x in first) for a in range(3)]
     assert lo == pytest.approx([0, 0, 0]) and hi == pytest.approx([6.4, 6.4, 6.4])
-    # ... each holding a part, and about one copy in all (slabs share a plane)
-    assert all(0 < x["points"] < 65 ** 3 for x in first)
-    # (at least one copy: a rank's slab missing would fall short; the planes
-    # slabs share add a little)
-    assert 65 ** 3 <= sum(x["points"] for x in first) < 1.1 * 65 ** 3
+    # ... each holding a part: its box of grid points, all of them together
+    # (a plane missing between two slabs would not show in the point total
+    # if another plane were counted twice)
+    import numpy as np
+    covered = np.zeros((65, 65, 65), dtype=bool)
+    for x in first:
+        box = [(round(x["bounds"][2 * a] / 0.1), round(x["bounds"][2 * a + 1] / 0.1))
+               for a in range(3)]
+        assert 0 < x["points"] < 65 ** 3
+        assert x["points"] == np.prod([hi - lo + 1 for lo, hi in box])
+        covered[tuple(slice(lo, hi + 1) for lo, hi in box)] = True
+    assert covered.all()
+    # and about one copy in all (slabs share a plane)
+    assert sum(x["points"] for x in first) < 1.1 * 65 ** 3
     assert len(glob.glob(str(tmp_path / "perf" / "inshimtu_timers" / "steps" / "rank_*.jsonl"))) == ranks
 
 
@@ -547,12 +560,14 @@ def test_signal_between_steps_stops_a_batch(tmp_path):
     proc, rec = run(tmp_path, "--watch", GS, "--pattern", PATTERN, "--replay",
                     "--script-arg", "sleep=1", "--perf-dir", str(tmp_path / "perf"), background=True)
     deadline = time.time() + 120
-    while not records(rec) and time.time() < deadline:
+    while not records(rec):
+        assert time.time() < deadline and proc.poll() is None, "the first step never ran"
         time.sleep(0.1)
     signal_group(proc, signal.SIGTERM)
     out, _ = finish(proc, timeout=60)
     s = json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
-    assert s["processed"] <= 2 and s["processed"] + s["failed"] == 10, out
+    # the step running when the signal came is finished; the rest are not run
+    assert 1 <= s["processed"] <= 2 and s["processed"] + s["failed"] == 10, out
     assert "SIGTERM" in s["ended_because"]
 
 

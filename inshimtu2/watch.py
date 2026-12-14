@@ -71,9 +71,10 @@ def piece_files(path, partial=False):
     return [os.path.join(base, s) for s in names]
 
 
-# names Inshimtu gives files while deleting (cli): a claim, or a generation
-# set aside unread. Never an input, whatever --pattern says
-RESERVED = re.compile(r"\.inshimtu-(deleting|unread)-\d+$")
+# names Inshimtu gives files while deleting (cli): a claim (of an input, or
+# of a piece), or a generation set aside unread. Never an input, whatever
+# --pattern says
+RESERVED = re.compile(r"\.inshimtu-(deleting-(piece-)?|unread-)\d+$")
 
 
 def _uses_step(template):
@@ -161,7 +162,11 @@ def xml_complete(path):
     allowed, however much): the tag's text earlier in an unfinished file does
     not count."""
     try:
-        with open(path, "rb") as f:
+        # never waits: a FIFO is not complete (nor read), whatever names it
+        f = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
+        with f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return False
             end = f.seek(0, os.SEEK_END)
             tail = b""
             while end > 0:
@@ -281,6 +286,11 @@ class Watcher:
         read from the generation the signature describes."""
         before = _stat(path)
         pieces = piece_files(path)
+        for f in pieces:
+            # a FIFO (or a device) named as a piece: opening it to check or
+            # read it could wait for a writer forever
+            if not stat.S_ISREG(os.stat(f).st_mode):
+                raise OSError(f"{f} is not a regular file")
         sig = self._signature([path] + pieces)
         if sig[0] != before:
             raise OSError("rewritten while its piece list was read")
@@ -402,24 +412,42 @@ class Watcher:
             self._arrivals += 1
         return self._arrival_step[path]
 
-    def piece_owners(self):
+    def piece_owners(self, fresh=False):
         """{real path of a piece: headers there now that name it}, for every
-        VTK header in the directory, whether ``--pattern`` matches it or not
-        (the paths a header names are cached per generation; where they lead is
-        looked up each time, as a link among them may be pointed elsewhere).
+        VTK header in the directory, whether ``--pattern`` matches it or not.
         With --delete, a piece another header names is not deleted. Every
         subdirectory, with or without --recursive: cleanup follows a step's
         pieces into them, and a header there may name the same piece.
 
-        Cheap to call again: the tree is walked again only if a directory in
-        it or one of its headers changed since the last walk (or a directory
-        changed in the last seconds, where a coarse mtime could hide it), so a
-        cleanup can ask before every piece."""
+        Cheap to call before every file a cleanup deletes. The names a header
+        gives are parsed once per generation of it. The tree is walked again
+        (and every name looked up again) only if a directory in it or one of
+        its headers changed since the last walk (or a directory changed in the
+        last seconds, where a coarse mtime could hide it): a link in the tree
+        changed is a directory changed. A name that leads through a link or
+        out of the tree is looked up again with ``fresh`` too (a cleanup asks
+        so when it starts): what it passes through outside the tree can change
+        unseen. (One changed outside the tree during a cleanup is not seen.)"""
         cached = self._owners
-        if cached is not None and self._owners_still(cached):
-            return cached[2]
-        dirs, headers, owners = {}, {}, {}
-        named = {}
+        if cached is None or not self._owners_still(cached):
+            cached = self._walk_owners()
+        elif fresh and cached[3]:
+            cached = cached[:4] + (cached[4], self._merge(cached[2], cached[3]))
+            self._owners = cached
+        return cached[5]
+
+    @staticmethod
+    def _merge(stable, volatile):
+        """``stable`` plus where each (header, name) of ``volatile`` leads now."""
+        if not volatile:
+            return stable
+        owners = {k: set(v) for k, v in stable.items()}
+        for header, f in volatile:
+            owners.setdefault(os.path.realpath(f), set()).add(header)
+        return owners
+
+    def _walk_owners(self):
+        dirs, headers, named = {}, {}, {}
         stack = [self.directory]
         while stack:
             d = stack.pop()
@@ -444,15 +472,28 @@ class Watcher:
                     continue
                 named[e.path] = hit
                 headers[e.path] = gen
-                for f in hit[1]:
-                    owners.setdefault(os.path.realpath(f), set()).add(e.path)
         self._pieces_named = named           # headers gone since are dropped
-        self._owners = (dirs, headers, owners, time.time_ns())
-        return owners
+        # a name in the tree reached without links: its real path is the
+        # tree's real path plus the same rest, and stays so while no directory
+        # in the tree changes; any other is looked up at every call
+        top = os.path.abspath(self.directory)
+        top_real = os.path.realpath(self.directory)
+        stable, volatile = {}, []
+        for header, (_gen, pieces) in named.items():
+            for f in pieces:
+                real, plain = os.path.realpath(f), os.path.abspath(f)
+                rel = os.path.relpath(plain, top)
+                if rel.startswith(os.pardir) or real != os.path.join(top_real, rel):
+                    volatile.append((header, f))   # (only where it leads now counts)
+                else:
+                    stable.setdefault(real, set()).add(header)
+        self._owners = (dirs, headers, stable, volatile, time.time_ns(),
+                        self._merge(stable, volatile))
+        return self._owners
 
     def _owners_still(self, cached):
         """Whether nothing an inventory saw has changed since."""
-        dirs, headers, _owners, taken = cached
+        dirs, headers, _stable, _volatile, taken, _owners = cached
         try:
             for d, mtime in dirs.items():
                 now = os.stat(d).st_mtime_ns

@@ -774,3 +774,47 @@ def test_layout_names_many_duplicates_as_before_and_quickly():
     got = [n for _, n in layout([[((i,), n) for i, n in enumerate(names)]])]
     assert time.perf_counter() - t < 1.0
     assert got == plain(names)
+
+
+COLLINEAR = [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0), (0, 1, 0)]
+
+
+@pytest.mark.parametrize("as_grid", [False, True])
+def test_a_polygon_that_cannot_be_triangulated_fails_the_step(as_grid):
+    """A collinear pentagon beside a triangle: VTK cannot triangulate it.
+    Sending the triangle alone would drop the polygon and its cell data."""
+    from inshimtu2.blueprint import UnsupportedData
+    pd = _cell_field(_poly(COLLINEAR, Polys=[[0, 1, 2, 3, 4], [0, 1, 5]]), [1.0, 2.0])
+    with pytest.raises(UnsupportedData, match="triangulated"):
+        describe(_ug(pd) if as_grid else pd)
+
+
+def test_two_component_bit_arrays_are_unpacked_whole():
+    from vtkmodules.vtkCommonCore import vtkBitArray
+    img = wavelet()
+    b = vtkBitArray()
+    b.SetName("flags")
+    b.SetNumberOfComponents(2)
+    b.SetNumberOfTuples(img.GetNumberOfPoints())
+    want = [int(i % 3 == 0) for i in range(2 * img.GetNumberOfPoints())]
+    for i, v in enumerate(want):
+        b.SetValue(i, v)
+    img.GetPointData().AddArray(b)
+    n, _ = describe(img)
+    assert list(np.asarray(n["fields/flags/values/x"])[:4]) == want[0:8:2]
+    assert list(np.asarray(n["fields/flags/values/y"])[:4]) == want[1:8:2]
+
+
+def test_a_partition_that_is_not_a_data_set_fails_the_step():
+    """A hyper-tree grid partition beside an image: GetPartition() would give
+    None for it, and the block would be sent as empty."""
+    from vtkmodules.vtkCommonDataModel import (vtkHyperTreeGrid, vtkPartitionedDataSet,
+                                               vtkPartitionedDataSetCollection)
+    from inshimtu2 import blueprint
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, wavelet())
+    pds.SetPartition(1, vtkHyperTreeGrid())
+    pdc = vtkPartitionedDataSetCollection()
+    pdc.SetPartitionedDataSet(0, pds)
+    with pytest.raises(blueprint.UnsupportedData, match="vtkHyperTreeGrid"):
+        blueprint.blocks(pdc)

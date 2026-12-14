@@ -199,7 +199,11 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
 * `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
   `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
-  `lag` (first seen until done).
+  `lag` (first seen until done). Each line carries the `run_id` too.
+
+One launch per directory: rank 0 holds a lock on `inshimtu_timers/lock` while it
+runs, and a second launch given the same `--perf-dir` stops before it clears
+or writes anything. Where the file system has no locks, it warns and goes on.
 
 Both JSON files carry the launch's `run_id` and `started_utc`, and under Slurm
 `launch`: the job id, step id and restart count. A launch stopped before it
@@ -222,23 +226,28 @@ workflow has been checked.
   meanwhile (a move in the instant between check and change is not caught).
   Whoever can write in the watched directory is trusted as the simulation is:
   Inshimtu does not check who wrote a file, or a claim it finds there.
-* Names ending in `.inshimtu-deleting-N` or `.inshimtu-unread-N` are
-  Inshimtu's own (below), and never inputs, whatever `--pattern` says.
+* Names ending in `.inshimtu-deleting-N`, `.inshimtu-deleting-piece-N` or
+  `.inshimtu-unread-N` are Inshimtu's own (below), and never inputs, whatever
+  `--pattern` says.
 * Each step must own its pieces. A piece that another step's header names is
   kept while that header is in the watched directory, in any subdirectory
   (handed out, waiting, or not processed), and so is a piece that is itself an
   input not processed yet. Who names what is looked at again before each file
   is deleted, so a header written during a cleanup protects too; a header
   written later that names an already deleted piece cannot be protected.
+  Where a name leads through a link outside the watched tree is looked up when
+  each cleanup starts: such a link changed during a cleanup is not seen.
 * The pieces go only once the cleanup has removed the header itself: if the
   header is not there (it moved, or something else removed it), its pieces
   are kept. A piece named through a link and `..` (`sub/../p.vti`, `sub` a
   link) is kept: the file read is not the one at the plain path.
-* A subdirectory the pieces of a step leave empty is removed. A simulation
-  that writes every step into one directory it made only once must keep
-  something else in it, or make it again before each step.
-* A file is claimed by renaming it to `NAME.inshimtu-deleting-PID`, checked,
-  then removed or put back. The header goes first and its pieces only after
+* A subdirectory the pieces of a step leave empty is removed: the very
+  directory they were deleted from, not one made again under its name since
+  (checked just before, so only one made in the instant between is not
+  seen). A simulation that writes every step into one directory it made only
+  once must keep something else in it, or make it again before each step.
+* A file is claimed by renaming it to `NAME.inshimtu-deleting-PID` (a piece:
+  `NAME.inshimtu-deleting-piece-PID`), checked, then removed or put back. The header goes first and its pieces only after
   it, so a header replaced meanwhile keeps the pieces it names (one published
   again under the name stops the cleanup of the pieces; only one that appears
   in the instant between that check and a piece's removal is not seen), and an
@@ -257,7 +266,9 @@ workflow has been checked.
   either way, and for any other claim, it reports it. A run without
   `--delete` changes nothing there and reports it. It looks in every
   subdirectory, with or without `--recursive`, since pieces are often in one
-  (a claimed piece is reported, not put back: its header was deleted first).
+  (a claimed piece, named so, is reported, not put back: its header was
+  deleted first, and a later `--pattern` that takes its name must not make it
+  an input).
   A claimed symbolic link is put back as the link. A link replaced by a new
   link, even to the same file, is a new file, and is kept. A claim whose process
   may still be running is left alone and reported; a process with that pid
@@ -268,10 +279,11 @@ workflow has been checked.
   for one already there: replay it, or run with `--existing`, as the message
   that put it back says.
 * If Inshimtu cannot rename or remove one of its own claim names (a read-only
-  directory, say), or leaves a claim at startup unresolved (its process may be
-  running), `--delete` stops for the rest of the run, with a message:
-  deleting the file under its own name would let a later run find the name
-  free and put an older generation back.
+  directory, say), or leaves a claim of an input at startup unresolved (its
+  process may be running, or `--pattern` does not take its name), `--delete`
+  stops for the rest of the run, with a message: deleting the file under its
+  own name would let a later run find the name free and put an older
+  generation back. Look at the claim, then delete it or rename it yourself.
 * A file the simulation rewrote under the same name meanwhile is kept, if the
   simulation replaces it (a new file, or writing it again after closing it). A
   writer that still has the old file open and writes more into it after
@@ -310,7 +322,11 @@ Catalyst 2.1 built with Python bindings.
 * Files are found by scanning the directory, so very large directories make each scan slower.
 * Cell shapes beyond the linear ones (quadratic, polyhedra) are not supported: such a
   file is reported as failed and the run goes on. Polygons mixed with other shapes are
-  triangulated.
+  triangulated; a polygon VTK cannot triangulate (all its points on a line, say) fails
+  the file, as does a partition that is not a data set (a hyper-tree grid): sending
+  the rest would drop it, and its cell data, unseen.
+* A piece that is not a regular file (a FIFO, a device) keeps its step waiting: it
+  is never opened.
 * A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
   A `/` in an array or block name becomes `_`.
 * If one rank hits an unexpected error, all ranks stop (`MPI_Abort`) rather than wait.

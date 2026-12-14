@@ -1,6 +1,8 @@
 """Timing logs."""
 import json
 
+import pytest
+
 from inshimtu2.perf import PerfLog
 
 
@@ -57,6 +59,9 @@ def test_a_new_start_clears_every_rank_log_before_any_rank_opens_one(tmp_path):
     class Comm:
         def Barrier(self):
             order.append(sorted(p.name for p in steps.iterdir()))
+
+        def bcast(self, obj, root=0):
+            return obj
     PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
     assert order == [[]]                    # cleared before the barrier, nothing opened yet
     assert sorted(p.name for p in steps.iterdir()) == ["rank_00000.jsonl"]
@@ -89,3 +94,41 @@ def test_the_summary_is_written_when_the_step_log_cannot_close(tmp_path):
     s = json.loads((tmp_path / "inshimtu_timers" / "summary.json").read_text())
     assert s["processed"] == 3 and s["complete"] is False and "too large" in s["step_log_error"]["0"]
     assert s["finalized"] is True and s["ended_because"] == "done file"
+
+
+def test_a_second_launch_with_the_same_perf_dir_is_refused(tmp_path):
+    """It would clear the first launch's records and write over them."""
+    from inshimtu2.perf import PerfLog
+    first = PerfLog(str(tmp_path))
+    first.step(step=1)
+    with pytest.raises(RuntimeError, match="own --perf-dir"):
+        PerfLog(str(tmp_path))
+    first.summary(processed=1)
+    assert (tmp_path / "inshimtu_timers" / "summary.json").exists()
+    steps = (tmp_path / "inshimtu_timers" / "steps" / "rank_00000.jsonl").read_text()
+    assert f'"run_id": "{first.run_id}"' in steps
+    PerfLog(str(tmp_path)).summary(processed=0)       # free once the first is done
+
+
+def test_a_lock_that_cannot_be_opened_stops_every_rank(tmp_path, monkeypatch):
+    """Rank 0's failure is shared, not raised before the others hear of it."""
+    import builtins
+    heard = []
+
+    class Comm:
+        def bcast(self, obj, root=0):
+            heard.append(obj)
+            return obj
+
+        def Barrier(self):
+            pass
+    real = builtins.open
+
+    def no_lock(path, *a, **kw):
+        if str(path).endswith("lock"):
+            raise PermissionError(13, "denied", path)
+        return real(path, *a, **kw)
+    monkeypatch.setattr(builtins, "open", no_lock)
+    with pytest.raises(RuntimeError, match="cannot open"):
+        PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
+    assert heard and "cannot open" in heard[0][0]
