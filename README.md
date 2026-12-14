@@ -233,6 +233,12 @@ One launch per directory: rank 0 holds a lock on `inshimtu_timers/lock` while it
 runs, and a second launch given the same `--perf-dir` stops before it clears
 or writes anything. Where the file system has no locks, it warns and goes on.
 
+No timing file is written through a link, even in a directory others can write:
+`inshimtu_timers` and `steps` must not be links (else every rank stops), and
+each log and JSON file is a new file of the run's own, made in their place (a
+link or file someone puts at that name meanwhile makes the write fail, it is
+not followed). Still, give each launch a directory only you can write.
+
 Both JSON files carry the launch's `run_id` and `started_utc`, and under Slurm
 `launch`: the job id, step id and restart count. A launch stopped before it
 starts logging leaves the previous launch's files: a summary whose `run_id` is
