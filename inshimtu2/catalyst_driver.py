@@ -25,6 +25,9 @@ class ExecuteError(Exception):
     """A step could not be handed to Catalyst; the run can go on."""
 
 
+TIMESTEP_MIN, TIMESTEP_MAX = -2**31, 2**31 - 1   # what ParaView's timestep (an int) holds
+
+
 class CatalystFailed(RuntimeError):
     """catalyst_execute failed: the run cannot go on. ParaView disables a
     script that raised, for the rest of the session (later steps fail without
@@ -50,6 +53,11 @@ class Driver:
             node[f"catalyst_load/search_paths/{implementation}"] = search_path
         if comm is not None:
             node["catalyst/mpi_comm"] = comm.py2f()
+        # Catalyst 2.1 can run steps in the background (CATALYST_ASYNC_ENABLED):
+        # execute would then return before the scripts ran, and --delete could
+        # remove a file a script later fails on. This setting takes precedence
+        # over the environment; Catalyst 2.0 ignores it.
+        node["catalyst/async/enabled"] = 0
         self.catalyst.initialize(node)
         self._held = None
         self.implementation_path = self._about()
@@ -78,6 +86,12 @@ class Driver:
         Raises ExecuteError if this step could not be described (the run can
         go on), CatalystFailed if catalyst_execute failed (it cannot).
         """
+        if not TIMESTEP_MIN <= int(step) <= TIMESTEP_MAX:
+            # ParaView reads it as a C int: 2147483648 arrives as -2147483648
+            # (probed with ParaView 6.2.1). The same step on every rank, so
+            # every rank fails it here, before the vote
+            raise ExecuteError(f"step {step} is outside the range Catalyst passes on "
+                               f"({TIMESTEP_MIN}..{TIMESTEP_MAX})")
         t0 = time.time()
         ex = self.conduit.Node()
         ex["catalyst/state/timestep"] = int(step)

@@ -753,3 +753,24 @@ def test_a_polygon_after_other_cells_is_triangulated_on_its_own_points():
     assert n["topologies/mesh/elements/shape"] == "tri"
     conn = np.asarray(n["topologies/mesh/elements/connectivity"]).reshape(-1, 3)
     assert sorted(set(conn[1:].ravel().tolist())) == [3, 4, 5, 6, 7]   # the pentagon's own
+
+
+def test_layout_names_many_duplicates_as_before_and_quickly():
+    """4000 blocks named "wall" (and names that collide with the suffixes):
+    the same names as the plain search, without retrying every suffix."""
+    import time
+    from inshimtu2.blueprint import layout
+
+    def plain(names):
+        out, used = [], set()
+        for n in names:
+            while n in used:
+                n += "_"
+            used.add(n)
+            out.append(n)
+        return out
+    names = ["wall"] * 4000 + ["wall__", "inlet", "wall", "inlet_", "inlet"]
+    t = time.perf_counter()
+    got = [n for _, n in layout([[((i,), n) for i, n in enumerate(names)]])]
+    assert time.perf_counter() - t < 1.0
+    assert got == plain(names)

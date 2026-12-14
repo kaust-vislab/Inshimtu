@@ -152,12 +152,19 @@ def layout(per_rank):
             if names.get(key) is None:
                 names[key] = name
     out, used = [], set()
+    tried = {}                               # a name -> the last suffix it was given
     for key in sorted(names):
         name = names[key]
         name = re.sub(r"[^A-Za-z0-9_.-]", "_", name) if name else "block_" + "_".join(map(str, key))
         name = _path_safe(name)
-        while name in used:
-            name += "_"
+        base = name
+        if name in used:
+            # resume where this name's last duplicate stopped: 4000 blocks
+            # named "wall" would otherwise retry every earlier suffix
+            name = tried.get(base, base) + "_"
+            while name in used:
+                name += "_"
+            tried[base] = name
         used.add(name)
         out.append((key, name))
     return out
