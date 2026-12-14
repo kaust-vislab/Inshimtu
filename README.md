@@ -291,9 +291,9 @@ workflow has been checked.
 
 ## Tests
 
-ParaView's Python may have no pytest (Kitware's binaries have none). It is pure
-Python, so install it beside and put it on the path, as CI does, with a Python
-of the same version as ParaView's (pytest's dependencies differ between
+ParaView's Python may have no pytest or hypothesis (Kitware's binaries have
+none). Both are pure Python, so install them beside and put it on the path, as CI does, with a Python
+of the same version as ParaView's (their dependencies differ between
 versions); then run the tests with
 ParaView's Python:
 
@@ -301,7 +301,7 @@ ParaView's Python:
 cp tests/env.sh.example tests/env.sh   # edit the paths
 source tests/env.sh
 py=$(pvpython -c 'import sys; print("python%d.%d" % sys.version_info[:2])' | tail -1)
-$py -m pip install --target ~/pytest-site pytest         # once
+$py -m pip install --target ~/pytest-site pytest hypothesis   # once
 export PYTHONPATH=~/pytest-site:$PYTHONPATH
 pvpython -m pytest tests
 ```
@@ -312,6 +312,15 @@ The MPI tests start ranks with `mpirun --oversubscribe`; set `INSHIMTU_MPIEXEC`
 for another launcher (MPICH: `INSHIMTU_MPIEXEC=mpiexec`). Without ParaView the
 tests that need it are skipped; set `INSHIMTU_TESTS_NO_SKIP=1` to make any
 skipped test fail the run.
+
+`tests/test_properties.py` runs Inshimtu with `--delete` against random
+sequences of what can happen to the watched directory while it works: files
+written, rewritten in place, replaced, removed or linked, headers naming
+shared pieces, written while they are read or deleted, and signals. It checks
+that no file a header there names is deleted, that only a generation that was
+processed (or skipped by the policy) is deleted, and that every input found
+ends exactly once (processed, skipped, or reported as failed). It runs 60 cases;
+`INSHIMTU_PROPERTY_EXAMPLES=5000` searches longer.
 
 GitHub Actions runs `ruff`, the plain-Python tests on Python 3.10 and 3.12, and
 the whole suite (no skips allowed) under Kitware's ParaView 6.2.1 binary with

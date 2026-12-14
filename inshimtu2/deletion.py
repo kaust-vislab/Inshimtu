@@ -382,7 +382,10 @@ def delete_file(item, f, root, keep, role=INPUT, emptied=None, at=None):
     try:
         def judge(on, moved=False):
             seen = _seen(f, on, at, keep, real, moved=moved)
+            # a header put back under the step's own name names its pieces
+            # too (the owners leave that name out): looked at every time
             return verdict(item.stats.get(f), seen, role=role, stopped=stopped,
+                           header_back=role == PIECE and os.path.lexists(item.path),
                            pieces_same=_pieces_same(item) if role == INPUT else True)
         v = judge(name)
         if v.action != DELETE:

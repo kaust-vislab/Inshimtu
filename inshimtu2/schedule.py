@@ -250,6 +250,7 @@ class Schedule:
         """A signal before step ``rest[0]``: it and the rest are not run."""
         for it in rest:
             self.chosen.discard(it.path)
+            self.rejected.add(it.path)       # a newer file there: counted already
             self._outcome("failed", it.path, f"{_name(it.path)} not processed: stopped by a signal")
 
     def rewritten(self, rest, late, when):

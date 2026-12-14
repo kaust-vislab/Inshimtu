@@ -338,6 +338,11 @@ class Watcher:
         stability wait (not the completeness checks): used for replay."""
         now = self.clock()
         ready = []
+        # a file handed out that is gone now: one put there later is new, even
+        # with the same inode, size and time (a freed inode reused within one
+        # tick of the file system's clock)
+        for path in [p for p in self.done if not os.path.lexists(p)]:
+            self.forget(path)
         for path, m in self._matches():
             if path not in self._first_seen:
                 self._first_seen[path] = now
@@ -374,6 +379,13 @@ class Watcher:
                               stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
         return ready
+
+    def forget(self, path):
+        """``path`` was handed out and is gone (deleted by --delete, say): a
+        file put there later is a new one, whatever its stat."""
+        self.done.pop(path, None)
+        self._first_seen.pop(path, None)
+        self._arrival_step.pop(path, None)
 
     def _complete_only(self, path, step=None):
         """(complete, pieces, signature checked): replay's check, no waiting for

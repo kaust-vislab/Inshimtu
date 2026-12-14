@@ -797,3 +797,28 @@ def test_a_fifo_named_as_a_piece_never_blocks(tmp_path, replay):
     t.start()
     t.join(10)
     assert done and not any(done[0])
+
+
+def test_a_file_gone_and_back_with_the_same_stat_is_new(tmp_path, monkeypatch):
+    """Found by the property test: a file handed out, deleted, and a new one
+    under its name that got the freed inode, the same size and the same mtime
+    (one tick of a coarse clock) was taken for the one already handed out."""
+    from inshimtu2 import watch
+    f = tmp_path / "s_1.vti"
+    write(f, XML)
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    assert [it.step for it in w.scan(force=True)] == [1]
+    same = watch._stat(str(f))
+    real = watch._stat
+    monkeypatch.setattr(watch, "_stat", lambda p, dir_fd=None: (
+        same if p == str(f) else real(p, dir_fd=dir_fd)))
+    f.unlink()
+    assert w.scan(force=True) == []                  # it is gone: forgotten
+    write(f, XML)                                    # back, with the same stat
+    assert [it.step for it in w.scan(force=True)] == [1]
+    # forgotten when told, too (--delete removed it): no scan between
+    assert w.scan(force=True) == []
+    f.unlink()
+    w.forget(str(f))
+    write(f, XML)
+    assert [it.step for it in w.scan(force=True)] == [1]

@@ -39,7 +39,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install numpy pytest
+      - run: pip install numpy pytest hypothesis
       - run: python -m pytest -q -rs tests
 
   # Every test, under Kitware's ParaView binary (with its own MPICH) and
@@ -92,7 +92,7 @@ jobs:
           sudo apt-get install -y -qq libgl1 libegl1 libglu1-mesa libxt6 libxrender1 libsm6 libice6
           cat_py=$(dirname "$(find ~/catalyst -name catalyst_conduit -type d | head -1)")
           # ParaView's own Python has no pytest; it is pure Python, so add it alongside.
-          pip install --target "$HOME/pytest-site" pytest
+          pip install --target "$HOME/pytest-site" pytest hypothesis
           {
             echo "PARAVIEW_INSTALL=$HOME/paraview"
             echo "PYTHONPATH=$cat_py:$HOME/pytest-site"

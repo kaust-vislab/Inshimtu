@@ -89,7 +89,9 @@ def _remove_if_unchanged(f, expected, still=None, at=deletion.HERE, piece=False)
     """One file through deletion.delete_file, as a step handed it out
     (``expected``: its generation then); whether it was removed."""
     path = at.show(f) if at.fd is not None else f
-    it = Item(path=path, step=0, stats={path: expected})
+    # a piece's header is the one this cleanup removed: not there
+    header = path + ".removed-header.pvti" if piece else path
+    it = Item(path=header, step=0, pieces=[path] if piece else [], stats={path: expected})
     return deletion.delete_file(
         it, path, at.root, None, role=deletion.PIECE if piece else deletion.INPUT,
         at=at if at.fd is not None else None) == deletion.DELETE
@@ -540,6 +542,9 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
 
         def waiting_pieces(self):
             return set()
+
+        def forget(self, path):
+            pass
 
         def piece_owners(self, fresh=False):
             return {}
@@ -2397,3 +2402,26 @@ def test_a_piece_claim_is_not_promised_back_without_delete(tmp_path, capsys):
     deletion.recover_claims(str(tmp_path), restore=False)
     err = capsys.readouterr().err
     assert "is a piece" in err and "put back" not in err
+
+
+def test_a_header_put_back_while_a_piece_is_claimed_keeps_it(tmp_path, monkeypatch):
+    """Found by the property test: the header is deleted, and a new one under
+    its name (still being written) names the piece just as it is claimed."""
+    from test_watch import XML
+
+    from inshimtu2.watch import Watcher, piece_files, stats
+    a = _pvti(tmp_path, "a-1.pvti", "p1.vti")
+    w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
+    it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
+    header = open(a).read()
+    real = deletion._take
+
+    def write_header_then(f, claim, at=deletion.HERE):
+        if f == "p1.vti":
+            with open(a, "w") as h:
+                h.write(header[:header.index("</")])     # not complete yet
+        return real(f, claim, at)
+    monkeypatch.setattr(deletion, "_take", write_header_then)
+    deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=a))
+    assert (tmp_path / "p1.vti").read_text() == XML
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]

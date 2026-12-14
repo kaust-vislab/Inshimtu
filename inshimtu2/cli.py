@@ -242,8 +242,12 @@ def _run(a, comm):
         (headers may come or change during the cleanup too); only headers
         there then, so one under a name this run deleted is a replacement,
         and protects too."""
-        deletion.delete(it, a.watch, deletion.Keep(needed=needed, waiting=watcher.waiting(),
-                                                    owners=watcher.piece_owners, header=it.path))
+        if deletion.delete(it, a.watch, deletion.Keep(needed=needed, waiting=watcher.waiting(),
+                                                       owners=watcher.piece_owners,
+                                                       header=it.path)):
+            # removed: a file there before the next scan is new, even if it
+            # looks the same (an inode reused within one mtime tick)
+            watcher.forget(it.path)
 
     def rewritten(items, i, when):
         """Whether the batch stops at ``items[i]``, changed since it
@@ -413,6 +417,8 @@ def _run(a, comm):
                     continue
                 t2 = time.time()
                 del data, blocks
+                if rank == 0:
+                    sched.done(it)               # visualized: what --delete may now remove
                 t3 = t2
                 if a.delete:
                     if comm:
@@ -420,8 +426,6 @@ def _run(a, comm):
                     if rank == 0:
                         cleanup(it, needed)
                     t3 = time.time()
-                if rank == 0:
-                    sched.done(it)
                 rec = dict(step=it.step, time=t, file=os.path.basename(it.path), read=t1 - t0,
                            wrap=wrap, execute=execute, delete=t3 - t2)
                 if rank == 0:   # first_seen is rank 0's clock: lag means nothing on other nodes
