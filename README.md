@@ -225,9 +225,18 @@ workflow has been checked.
 * Names ending in `.inshimtu-deleting-N` or `.inshimtu-unread-N` are
   Inshimtu's own (below), and never inputs, whatever `--pattern` says.
 * Each step must own its pieces. A piece that another step's header names is
-  kept while that header is in the watched directory (handed out, waiting, or
-  not processed); a header written later that names an already deleted piece
-  cannot be protected.
+  kept while that header is in the watched directory, in any subdirectory
+  (handed out, waiting, or not processed), and so is a piece that is itself an
+  input not processed yet. Who names what is looked at again before each file
+  is deleted, so a header written during a cleanup protects too; a header
+  written later that names an already deleted piece cannot be protected.
+* The pieces go only once the cleanup has removed the header itself: if the
+  header is not there (it moved, or something else removed it), its pieces
+  are kept. A piece named through a link and `..` (`sub/../p.vti`, `sub` a
+  link) is kept: the file read is not the one at the plain path.
+* A subdirectory the pieces of a step leave empty is removed. A simulation
+  that writes every step into one directory it made only once must keep
+  something else in it, or make it again before each step.
 * A file is claimed by renaming it to `NAME.inshimtu-deleting-PID`, checked,
   then removed or put back. The header goes first and its pieces only after
   it, so a header replaced meanwhile keeps the pieces it names (one published

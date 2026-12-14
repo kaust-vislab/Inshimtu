@@ -202,6 +202,7 @@ class Watcher:
         self._marker_used = {}       # path -> marker signature that released it last
         self._marker_seen = {}
         self._pieces_named = {}      # header -> (its generation, the piece paths it names)
+        self._owners = None          # the last piece_owners() inventory (see there)
         if not existing:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
@@ -223,20 +224,27 @@ class Watcher:
                                 pass
 
     # -- discovery ---------------------------------------------------------
-    def _candidates(self):
-        if self.recursive:
-            for root, _dirs, files in os.walk(self.directory):
-                for name in files:
-                    if not RESERVED.search(name):
-                        yield os.path.join(root, name), name
-        else:
+    def _candidates(self, recursive=None):
+        """(path, name) of the regular files (or links to one) in the
+        directory, and with ``recursive`` (default: --recursive) in its
+        subdirectories, not following links to directories. Not a FIFO or a
+        device: opening one could block the scan for good."""
+        recursive = self.recursive if recursive is None else recursive
+        dirs = [self.directory]
+        while dirs:
+            d = dirs.pop()
             try:
-                entries = list(os.scandir(self.directory))
-            except FileNotFoundError:
-                return
+                entries = list(os.scandir(d))
+            except OSError:              # gone, or not readable: nothing there
+                continue
             for e in entries:
-                if e.is_file() and not RESERVED.search(e.name):
-                    yield e.path, e.name
+                try:
+                    if recursive and e.is_dir(follow_symlinks=False):
+                        dirs.append(e.path)
+                    elif e.is_file() and not RESERVED.search(e.name):
+                        yield e.path, e.name
+                except OSError:
+                    continue
 
     def _matches(self):
         out = []
@@ -349,7 +357,10 @@ class Watcher:
             if path in self._marker_seen:
                 self._marker_used[path] = self._marker_seen.pop(path)
             ready.append(Item(path=path, step=step, time=_number(m.groupdict().get("time")),
-                              first_seen=self._first_seen[path], ready_at=now, pieces=pieces,
+                              # when it passed, not when the scan began: a
+                              # drain's deadline is judged by this
+                              first_seen=self._first_seen[path], ready_at=self.clock(),
+                              pieces=pieces,
                               stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
         return ready
@@ -396,21 +407,63 @@ class Watcher:
         VTK header in the directory, whether ``--pattern`` matches it or not
         (the paths a header names are cached per generation; where they lead is
         looked up each time, as a link among them may be pointed elsewhere).
-        With --delete, a piece another header names is not deleted."""
-        owners = {}
-        for path, name in self._candidates():
-            if not name.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES):
-                continue
+        With --delete, a piece another header names is not deleted. Every
+        subdirectory, with or without --recursive: cleanup follows a step's
+        pieces into them, and a header there may name the same piece.
+
+        Cheap to call again: the tree is walked again only if a directory in
+        it or one of its headers changed since the last walk (or a directory
+        changed in the last seconds, where a coarse mtime could hide it), so a
+        cleanup can ask before every piece."""
+        cached = self._owners
+        if cached is not None and self._owners_still(cached):
+            return cached[2]
+        dirs, headers, owners = {}, {}, {}
+        named = {}
+        stack = [self.directory]
+        while stack:
+            d = stack.pop()
             try:
-                gen = _stat(path)
-                cached = self._pieces_named.get(path)
-                if cached is None or cached[0] != gen:
-                    cached = self._pieces_named[path] = (gen, piece_files(path, partial=True))
-            except (OSError, ValueError):
+                dirs[d] = os.stat(d).st_mtime_ns
+                entries = list(os.scandir(d))
+            except OSError:
                 continue
-            for f in cached[1]:
-                owners.setdefault(os.path.realpath(f), set()).add(path)
+            for e in entries:
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+                        continue
+                    if (not e.name.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES)
+                            or RESERVED.search(e.name) or not e.is_file()):
+                        continue
+                    gen = _stat(e.path)
+                    hit = self._pieces_named.get(e.path)
+                    if hit is None or hit[0] != gen:
+                        hit = (gen, piece_files(e.path, partial=True))
+                except (OSError, ValueError):
+                    continue
+                named[e.path] = hit
+                headers[e.path] = gen
+                for f in hit[1]:
+                    owners.setdefault(os.path.realpath(f), set()).add(e.path)
+        self._pieces_named = named           # headers gone since are dropped
+        self._owners = (dirs, headers, owners, time.time_ns())
         return owners
+
+    def _owners_still(self, cached):
+        """Whether nothing an inventory saw has changed since."""
+        dirs, headers, _owners, taken = cached
+        try:
+            for d, mtime in dirs.items():
+                now = os.stat(d).st_mtime_ns
+                if now != mtime or now >= taken - 2_000_000_000:
+                    return False
+            for h, gen in headers.items():
+                if _stat(h) != gen:
+                    return False
+        except OSError:
+            return False
+        return True
 
     def waiting(self):
         """Paths that match but are not ready yet."""

@@ -290,7 +290,9 @@ def test_mpi_ranks_share_one_copy_of_the_data(tmp_path, ranks):
     assert lo == pytest.approx([0, 0, 0]) and hi == pytest.approx([6.4, 6.4, 6.4])
     # ... each holding a part, and about one copy in all (slabs share a plane)
     assert all(0 < x["points"] < 65 ** 3 for x in first)
-    assert sum(x["points"] for x in first) < 1.1 * 65 ** 3
+    # (at least one copy: a rank's slab missing would fall short; the planes
+    # slabs share add a little)
+    assert 65 ** 3 <= sum(x["points"] for x in first) < 1.1 * 65 ** 3
     assert len(glob.glob(str(tmp_path / "perf" / "inshimtu_timers" / "steps" / "rank_*.jsonl"))) == ranks
 
 
