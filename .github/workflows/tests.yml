@@ -1,0 +1,116 @@
+name: tests
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PV_VERSION: "6.2.1"
+  PV_SERIES: "v6.2"
+  PV_PYTHON: "3.12"
+  CATALYST_VERSION: "v2.1.0"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # later steps run third-party code
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check --output-format github .
+
+  # Plain Python: the tests that need ParaView and Catalyst skip themselves.
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # later steps run third-party code
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install numpy pytest hypothesis
+      - run: python -m pytest -q -rs tests
+
+  # Every test, under Kitware's ParaView binary (with its own MPICH) and
+  # Catalyst 2 built with Python bindings. No test may skip here.
+  paraview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false   # later steps run third-party code
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PV_PYTHON }}
+
+      - name: Cache ParaView and Catalyst
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/paraview
+            ~/catalyst
+          key: pv-${{ env.PV_VERSION }}-catalyst-${{ env.CATALYST_VERSION }}-py${{ env.PV_PYTHON }}-1
+
+      - name: Get ParaView
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          name=ParaView-${PV_VERSION}-MPI-Linux-Python${PV_PYTHON}-x86_64
+          curl -fsSL -o pv.tar.gz https://www.paraview.org/files/${PV_SERIES}/${name}.tar.gz
+          mkdir -p ~/paraview
+          tar -xzf pv.tar.gz -C ~/paraview --strip-components=1
+          rm pv.tar.gz
+
+      - name: Build Catalyst with Python bindings
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
+          pip install numpy
+          git clone --depth 1 -b ${CATALYST_VERSION} https://gitlab.kitware.com/paraview/catalyst.git cat-src
+          cmake -S cat-src -B cat-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=$HOME/catalyst -DCATALYST_WRAP_PYTHON=ON \
+            -DCATALYST_USE_MPI=OFF -DCATALYST_BUILD_TESTING=OFF \
+            -DPython3_EXECUTABLE=$(which python)
+          cmake --build cat-build
+          cmake --install cat-build
+
+      - name: Environment
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libegl1 libglu1-mesa libxt6 libxrender1 libsm6 libice6
+          cat_py=$(dirname "$(find ~/catalyst -name catalyst_conduit -type d | head -1)")
+          # ParaView's own Python has no pytest; it is pure Python, so add it alongside.
+          pip install --target "$HOME/pytest-site" pytest hypothesis
+          {
+            echo "PARAVIEW_INSTALL=$HOME/paraview"
+            echo "PYTHONPATH=$cat_py:$HOME/pytest-site"
+            echo "LD_LIBRARY_PATH=$HOME/catalyst/lib:$HOME/catalyst/lib64"
+            echo "INSHIMTU_CATALYST_LIB=$HOME/paraview/lib/catalyst"
+            echo "INSHIMTU_MPIEXEC=$HOME/paraview/bin/mpiexec"
+            echo "VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow"
+            echo "INSHIMTU_TESTS_NO_SKIP=1"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/paraview/bin" >> "$GITHUB_PATH"
+
+      - name: Check the install
+        run: |
+          ls "$INSHIMTU_CATALYST_LIB"
+          pvpython -c "import catalyst, catalyst_conduit, vtkmodules, mpi4py; print('ok', catalyst.__file__)"
+
+      - name: Tests
+        # pvpython reads -r itself, so pytest's report flags go in PYTEST_ADDOPTS.
+        env:
+          PYTEST_ADDOPTS: "-rs"
+        run: pvpython -m pytest -q tests

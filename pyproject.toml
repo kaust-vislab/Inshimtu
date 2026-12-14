@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inshimtu2"
+dynamic = ["version"]
+description = "In situ visualization from the files a simulation already writes (ParaView Catalyst 2)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy"]
+# ParaView (pvpython/pvbatch) and Catalyst 2's Python bindings come from your
+# ParaView and Catalyst installs, not from PyPI.
+
+[project.optional-dependencies]
+test = ["pytest", "hypothesis"]
+mpi = ["mpi4py"]
+
+[tool.setuptools]
+packages = ["inshimtu2"]
+
+[tool.setuptools.dynamic]
+version = {attr = "inshimtu2.__version__"}
+
+[tool.ruff]
+line-length = 120
+# The traced ParaView pipelines under tests/pipelines are kept as ParaView
+# writes them; record.py is ours and is checked.
+extend-exclude = ["tests/pipelines/gridwriter.py", "tests/pipelines/png_writer_*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
