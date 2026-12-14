@@ -68,14 +68,38 @@ def test_cli_imports_without_vtk():
 import os  # noqa: E402
 import re  # noqa: E402
 
-from inshimtu2 import cli  # noqa: E402
+from inshimtu2 import cli, deletion  # noqa: E402
+
+
+def _handed_item(**kw):
+    """An Item as the watcher hands it out: with the generation of each of
+    its files that is there."""
+    from inshimtu2 import watch
+    from inshimtu2.watch import file_generation
+    it = watch.Item(**kw)                    # (as patched by a test)
+    for f in [it.path] + list(it.pieces):
+        try:
+            it.stats[f] = file_generation(f)
+        except OSError:
+            pass
+    return it
+
+
+def _remove_if_unchanged(f, expected, still=None, at=deletion.HERE, piece=False):
+    """One file through deletion.delete_file, as a step handed it out
+    (``expected``: its generation then); whether it was removed."""
+    path = at.show(f) if at.fd is not None else f
+    it = Item(path=path, step=0, stats={path: expected})
+    return deletion.delete_file(
+        it, path, at.root, None, role=deletion.PIECE if piece else deletion.INPUT,
+        at=at if at.fd is not None else None) == deletion.DELETE
 
 
 @pytest.fixture(autouse=True)
 def _deleting_afresh(monkeypatch):
     """--delete's stop state is per run: a test that sets it must not leave it
     set for the next (main() resets it; direct calls do not)."""
-    monkeypatch.setattr(cli, "_deletion_stopped", None)
+    monkeypatch.setattr(deletion, "stopped", None)
 
 
 def test_defaults():
@@ -173,33 +197,33 @@ def _tree(root, files):
 
 def test_delete_removes_file_pieces_and_their_empty_directory(tmp_path):
     _tree(tmp_path, ["s.pvti", "s/p_0.vti", "s/p_1.vti"])
-    it = Item(path=str(tmp_path / "s.pvti"), step=1,
+    it = _handed_item(path=str(tmp_path / "s.pvti"), step=1,
               pieces=[str(tmp_path / "s" / "p_0.vti"), str(tmp_path / "s" / "p_1.vti")])
-    cli._delete(it)
+    deletion.delete(it)
     assert sorted(os.listdir(tmp_path)) == []
 
 
 def test_delete_keeps_directories_with_other_files_and_the_watch_directory(tmp_path):
     _tree(tmp_path, ["s.pvti", "s/p_0.vti", "s/other.txt", "keep.txt"])
-    it = Item(path=str(tmp_path / "s.pvti"), step=1, pieces=[str(tmp_path / "s" / "p_0.vti")])
-    cli._delete(it)
+    it = _handed_item(path=str(tmp_path / "s.pvti"), step=1, pieces=[str(tmp_path / "s" / "p_0.vti")])
+    deletion.delete(it)
     assert sorted(os.listdir(tmp_path)) == ["keep.txt", "s"]
     assert os.listdir(tmp_path / "s") == ["other.txt"]
 
 
 def test_delete_tolerates_files_already_gone(tmp_path):
     _tree(tmp_path, ["a.raw"])
-    it = Item(path=str(tmp_path / "a.raw"), step=1, pieces=[str(tmp_path / "gone.vti")])
-    cli._delete(it)
-    cli._delete(it)
+    it = _handed_item(path=str(tmp_path / "a.raw"), step=1, pieces=[str(tmp_path / "gone.vti")])
+    deletion.delete(it)
+    deletion.delete(it)
     assert os.listdir(tmp_path) == []
 
 
 def test_delete_removes_nested_piece_directories_deepest_first(tmp_path):
     _tree(tmp_path, ["m.vtm", "m/a/b_0.vtu", "m/b_1.vtu"])
-    it = Item(path=str(tmp_path / "m.vtm"), step=0,
+    it = _handed_item(path=str(tmp_path / "m.vtm"), step=0,
               pieces=[str(tmp_path / "m" / "a" / "b_0.vtu"), str(tmp_path / "m" / "b_1.vtu")])
-    cli._delete(it)
+    deletion.delete(it)
     assert os.listdir(tmp_path) == []
 
 
@@ -208,7 +232,7 @@ def test_delete_problem_is_reported_not_raised(tmp_path, capsys):
     _tree(tmp_path, ["ro/a.raw"])
     (tmp_path / "ro").chmod(0o500)
     try:
-        cli._delete(Item(path=str(tmp_path / "ro" / "a.raw"), step=1), root=str(tmp_path))
+        deletion.delete(_handed_item(path=str(tmp_path / "ro" / "a.raw"), step=1), root=str(tmp_path))
     finally:
         (tmp_path / "ro").chmod(0o700)
     if os.geteuid() != 0:
@@ -218,10 +242,10 @@ def test_delete_problem_is_reported_not_raised(tmp_path, capsys):
 
 def test_delete_never_touches_files_outside_the_watched_directory(tmp_path):
     _tree(tmp_path, ["watch/h.pvti", "watch/h/p_0.vti", "elsewhere/p_1.vti"])
-    it = Item(path=str(tmp_path / "watch" / "h.pvti"), step=1,
+    it = _handed_item(path=str(tmp_path / "watch" / "h.pvti"), step=1,
               pieces=[str(tmp_path / "watch" / "h" / "p_0.vti"),
                       str(tmp_path / "watch" / ".." / "elsewhere" / "p_1.vti")])
-    cli._delete(it, root=str(tmp_path / "watch"))
+    deletion.delete(it, root=str(tmp_path / "watch"))
     assert os.listdir(tmp_path / "watch") == []
     assert (tmp_path / "elsewhere" / "p_1.vti").exists()
 
@@ -354,10 +378,10 @@ def test_delete_leaves_a_newer_generation(tmp_path):
     tmp = tmp_path / "new"
     tmp.write_text("BB")
     os.replace(tmp, f)                                  # an atomic replace: a new inode
-    cli._delete(it, str(tmp_path))
+    deletion.delete(it, str(tmp_path))
     assert f.read_text() == "BB"
     it = Item(path=str(f), step=2, stats=stats([str(f)]))
-    cli._delete(it, str(tmp_path))
+    deletion.delete(it, str(tmp_path))
     assert not f.exists()
 
 
@@ -369,14 +393,18 @@ def test_delete_leaves_a_file_replaced_while_it_is_being_deleted(tmp_path, monke
     f.write_text("A")
     it = Item(path=str(f), step=1, stats=stats([str(f)]))
 
+    calls = []
+
     def check_then_replace(path, dir_fd=None):
         gen = file_generation(path, dir_fd=dir_fd)
-        tmp = tmp_path / "new"
-        tmp.write_text("BB")
-        os.replace(tmp, f)                              # the producer, between check and remove
+        if not calls:                                   # the check before the claim
+            calls.append(path)
+            tmp = tmp_path / "new"
+            tmp.write_text("BB")
+            os.replace(tmp, f)                          # the producer, between check and claim
         return gen
-    monkeypatch.setattr(cli, "file_generation", check_then_replace)
-    cli._delete(it, str(tmp_path))
+    monkeypatch.setattr(deletion, "file_generation", check_then_replace)
+    deletion.delete(it, str(tmp_path))
     assert f.read_text() == "BB"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["last.vti"]    # no claim left over
 
@@ -388,7 +416,7 @@ def test_delete_puts_back_a_newer_generation_it_claimed(tmp_path):
     it = Item(path=str(f), step=1, stats=stats([str(f)]))
     f.write_text("BB")                                  # rewritten in place
     ino = os.stat(f).st_ino
-    cli._delete(it, str(tmp_path))
+    deletion.delete(it, str(tmp_path))
     assert f.read_text() == "BB" and os.stat(f).st_ino == ino
     assert sorted(p.name for p in tmp_path.iterdir()) == ["last.vti"]
 
@@ -400,12 +428,18 @@ def test_delete_never_replaces_an_even_newer_file(tmp_path, monkeypatch):
     it = Item(path=str(f), step=1, stats=stats([str(f)]))
     f.write_text("BB")                                  # newer than handed out
 
+    calls = []
+
     def check_then_write(path, dir_fd=None):
+        calls.append(path)
+        if len(calls) == 1:
+            return it.stats[str(f)]                     # the check before the claim missed "BB"
         gen = file_generation(path, dir_fd=dir_fd)
-        f.write_text("CCC")                             # newer still, after the claim
+        if len(calls) == 2:
+            f.write_text("CCC")                         # newer still, after the claim
         return gen
-    monkeypatch.setattr(cli, "file_generation", check_then_write)
-    cli._delete(it, str(tmp_path))
+    monkeypatch.setattr(deletion, "file_generation", check_then_write)
+    deletion.delete(it, str(tmp_path))
     assert f.read_text() == "CCC"
     # "BB" was never read either: it stays, under the claim name, to be looked at
     claims = [p for p in tmp_path.iterdir() if p.name != "last.vti"]
@@ -417,9 +451,9 @@ def test_delete_keeps_pieces_another_header_needs(tmp_path):
     shared, own = tmp_path / "shared.vtu", tmp_path / "own.vtu"
     for p in (shared, own):
         p.write_text("x")
-    it = Item(path=str(tmp_path / "a.vtm"), step=1, pieces=[str(shared), str(own)])
     (tmp_path / "a.vtm").write_text("x")
-    cli._delete(it, str(tmp_path), keep={os.path.realpath(shared)})
+    it = _handed_item(path=str(tmp_path / "a.vtm"), step=1, pieces=[str(shared), str(own)])
+    deletion.delete(it, str(tmp_path), keep=deletion.Keep(needed={os.path.realpath(shared)}))
     assert shared.exists() and not own.exists() and not (tmp_path / "a.vtm").exists()
 
 
@@ -435,8 +469,8 @@ def test_delete_keeps_a_skipped_file_another_header_names(tmp_path):
     which is kept, names it."""
     piece = tmp_path / "s_1.vti"
     piece.write_text("x")
-    it = Item(path=str(piece), step=1)
-    cli._delete(it, str(tmp_path), keep={os.path.realpath(piece)})
+    it = _handed_item(path=str(piece), step=1)
+    deletion.delete(it, str(tmp_path), keep=deletion.Keep(needed={os.path.realpath(piece)}))
     assert piece.exists()
 
 
@@ -454,7 +488,6 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
     steps) per scan, or a callable returning that; the last entry repeats.
     ``time_of(step)`` is the time a file's name gives (None: none)."""
     import os
-    from inshimtu2.watch import Item
     executed = []
 
     class FakeDriver:
@@ -496,8 +529,8 @@ def _scripted_run(tmp_path, monkeypatch, scans, *args, ending=None, read=None, f
             self._gone = list(gone[0]) if gone else []
             if ready or waiting:
                 self.last_discovery = time.time()
-            return [Item(path=self._path(s), step=s, time=time_of(s), ready_at=self.ready_at(s))
-                    for s in ready]
+            return [_handed_item(path=self._path(s), step=s, time=time_of(s),
+                                 ready_at=self.ready_at(s)) for s in ready]
 
         def waiting(self):
             return [self._path(s) for s in self._waiting]
@@ -932,7 +965,7 @@ def test_delete_keeps_a_piece_another_header_there_names(tmp_path):
     w = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True)
     owners = w.piece_owners()
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
-    assert cli._delete(it, str(tmp_path), cli._NamedByOthers(owners, set(), a))
+    assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=owners, header=a))
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-2.pvti", "shared.vti"]
 
 
@@ -940,12 +973,10 @@ def test_a_header_deleted_this_pass_no_longer_holds_its_pieces(tmp_path):
     from inshimtu2.watch import Watcher, piece_files, stats
     a = _pvti(tmp_path, "a-1.pvti", "shared.vti")
     b = _pvti(tmp_path, "a-2.pvti", "shared.vti")
-    owners = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True).piece_owners()
-    gone = set()
+    owners = Watcher(str(tmp_path), r"a-(\d+)\.pvti", existing=True).piece_owners
     for h in (a, b):
         it = Item(path=h, step=1, pieces=piece_files(h), stats=stats([h] + piece_files(h)))
-        assert cli._delete(it, str(tmp_path), cli._NamedByOthers(owners, gone, h))
-        gone.add(h)
+        assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=owners, header=h))
     assert list(tmp_path.iterdir()) == []
 
 
@@ -959,7 +990,7 @@ def test_a_header_replaced_before_cleanup_keeps_its_pieces(tmp_path):
     new = tmp_path / "new.tmp"
     new.write_text(open(a).read())
     os.replace(new, a)
-    assert cli._delete(it, str(tmp_path)) is False
+    assert deletion.delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
 
 
@@ -969,14 +1000,14 @@ def test_pieces_go_only_after_the_header(tmp_path, monkeypatch):
     from inshimtu2.watch import piece_files, stats
     a = _pvti(tmp_path, "a-1.pvti", "p1.vti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
-    real = cli._remove_if_unchanged
+    real = deletion.delete_file
 
-    def header_fails(f, expected, still=None, at=cli._HERE, **kw):
-        if at.show(f) == a:
-            raise PermissionError("read-only")
-        return real(f, expected, still, at, **kw)
-    monkeypatch.setattr(cli, "_remove_if_unchanged", header_fails)
-    assert cli._delete(it, str(tmp_path)) is False
+    def header_fails(item, f, *rest, **kw):
+        if f == item.path:
+            return deletion.KEEP                       # (a read-only directory, say)
+        return real(item, f, *rest, **kw)
+    monkeypatch.setattr(deletion, "delete_file", header_fails)
+    assert deletion.delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti"]
 
 
@@ -993,7 +1024,7 @@ def test_restore_without_hard_links_never_replaces_a_newer_file(tmp_path, monkey
     monkeypatch.setattr(os.path, "exists",
                         lambda p: False if str(p) == str(f) else real_exists(p))
     f.write_text("newest")                                  # published "after the check"
-    assert cli._restore(str(claim), str(f)) == "taken"
+    assert deletion._restore(str(claim), str(f)) == "taken"
     assert f.read_text() == "newest"
 
 
@@ -1004,7 +1035,7 @@ def test_restore_without_hard_links_puts_the_file_back(tmp_path, monkeypatch):
     def no_links(*a, **kw):
         raise PermissionError(1, "hard links not supported")
     monkeypatch.setattr(os, "link", no_links)
-    assert cli._restore(str(claim), str(f)) == "restored"
+    assert deletion._restore(str(claim), str(f)) == "restored"
     assert f.read_text() == "claimed" and not claim.exists()
 
 
@@ -1018,7 +1049,7 @@ def _dead_pid():
 def test_claims_of_a_stopped_run_are_put_back(tmp_path):
     claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
     claim.write_text("data")
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     assert sorted(p.name for p in tmp_path.iterdir()) == ["s_1.vti"]
 
 
@@ -1027,7 +1058,7 @@ def test_a_claim_is_left_when_a_newer_file_has_its_name(tmp_path):
     claim.write_text("old")
     (tmp_path / "s_1.vti").write_text("new")
     ino = claim.stat().st_ino
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     assert (tmp_path / "s_1.vti").read_text() == "new" and not claim.exists()
     # under a name no later run restores, and no watch takes as input
     assert (tmp_path / f"s_1.vti.inshimtu-unread-{ino}").read_text() == "old"
@@ -1037,25 +1068,25 @@ def test_a_set_aside_generation_is_not_restored_once_the_newer_one_is_gone(tmp_p
     claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
     claim.write_text("old")
     (tmp_path / "s_1.vti").write_text("new")
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     (tmp_path / "s_1.vti").unlink()                  # processed and deleted by that run
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     assert not (tmp_path / "s_1.vti").exists()
 
 
 def test_a_claim_of_a_live_run_is_left_alone(tmp_path, monkeypatch):
     import subprocess
     import sys
-    monkeypatch.setattr(cli, "_deletion_stopped", None)
+    monkeypatch.setattr(deletion, "stopped", None)
     run = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "run_inshimtu2.py"])
     try:
         claim = tmp_path / f"s_1.vti.inshimtu-deleting-{run.pid}"
         claim.write_text("data")
-        cli._recover_claims(str(tmp_path))
+        deletion.recover_claims(str(tmp_path))
         assert claim.exists() and not (tmp_path / "s_1.vti").exists()
         # unresolved: a newer s_1.vti must not be deleted this run, or a later
         # run could put this older generation back as new
-        assert cli._deletion_stopped
+        assert deletion.stopped
     finally:
         run.kill()
         run.wait()
@@ -1160,13 +1191,13 @@ def test_a_claim_that_cannot_be_put_back_safely_is_reported_as_left(tmp_path, mo
     def no(*a, **kw):
         raise PermissionError(1, "not supported")
     monkeypatch.setattr(os, "link", no)
-    monkeypatch.setattr(cli, "_rename_noreplace", no)
-    cli._recover_claims(str(tmp_path))
+    monkeypatch.setattr(deletion, "_rename_noreplace", no)
+    deletion.recover_claims(str(tmp_path))
     err = capsys.readouterr().err
     assert claim.exists() and not (tmp_path / "s_1.vti").exists()
     assert "put back" not in err and str(claim) in err
     # still recoverable: a newer s_1.vti must not be deleted this run
-    assert cli._deletion_stopped
+    assert deletion.stopped
 
 
 def test_a_header_published_again_during_cleanup_keeps_the_pieces(tmp_path, monkeypatch):
@@ -1176,16 +1207,16 @@ def test_a_header_published_again_during_cleanup_keeps_the_pieces(tmp_path, monk
     a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
     header = open(a).read()
-    real = cli._remove_if_unchanged
+    real = deletion.delete_file
 
-    def then_publish(f, expected, still=None, at=cli._HERE, **kw):
-        out = real(f, expected, still, at, **kw)
-        if at.show(f) == a:
+    def then_publish(item, f, *rest, **kw):
+        out = real(item, f, *rest, **kw)
+        if f == item.path:
             with open(a, "w") as h:                    # the header only: the pieces
                 h.write(header)                        # keep their generation
         return out
-    monkeypatch.setattr(cli, "_remove_if_unchanged", then_publish)
-    cli._delete(it, str(tmp_path))
+    monkeypatch.setattr(deletion, "delete_file", then_publish)
+    deletion.delete(it, str(tmp_path))
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti", "p2.vti"]
 
 
@@ -1205,7 +1236,7 @@ def test_pid_must_name_a_process(pid):
 def test_a_directory_named_like_a_claim_is_not_recovered(tmp_path):
     d = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
     d.mkdir()
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     assert d.is_dir() and not (tmp_path / "s_1.vti").exists()
 
 
@@ -1229,12 +1260,12 @@ def test_a_restored_file_is_reported_restored_when_the_claim_cannot_be_removed(t
             raise PermissionError(1, "read-only")
         return real_remove(p, *a, **kw)
     monkeypatch.setattr(os, "remove", remove)
-    monkeypatch.setattr(cli, "_deletion_stopped", None)
-    assert cli._restore(str(claim), str(tmp_path / "s_1.vti")) == "restored"
+    monkeypatch.setattr(deletion, "stopped", None)
+    assert deletion._restore(str(claim), str(tmp_path / "s_1.vti")) == "restored"
     assert (tmp_path / "s_1.vti").read_text() == "data"
     # the claim name still holds it: deleting it under its own name would let a
     # later run find the name free and put this processed generation back
-    assert cli._deletion_stopped and "cannot remove" in cli._deletion_stopped
+    assert deletion.stopped and "cannot remove" in deletion.stopped
 
 
 def test_a_setup_failure_still_writes_a_summary(tmp_path):
@@ -1303,7 +1334,7 @@ def test_a_replacement_link_whose_target_is_not_there_yet_is_put_back(tmp_path):
     expected = file_generation(str(f))
     f.unlink()
     os.symlink("not-yet.vti", f)                         # the producer's replacement
-    assert cli._remove_if_unchanged(str(f), expected) is False
+    assert _remove_if_unchanged(str(f), expected) is False
     assert os.path.islink(f) and os.readlink(f) == "not-yet.vti"
     assert [p.name for p in tmp_path.iterdir()] == ["p1.vti"]
 
@@ -1312,7 +1343,7 @@ def test_a_claimed_link_is_put_back_as_the_link(tmp_path):
     (tmp_path / "target.vti").write_text("data")
     claim = tmp_path / f"p.vti.inshimtu-deleting-{_dead_pid()}"
     os.symlink("target.vti", claim)
-    assert cli._restore(str(claim), str(tmp_path / "p.vti")) == "restored"
+    assert deletion._restore(str(claim), str(tmp_path / "p.vti")) == "restored"
     assert os.path.islink(tmp_path / "p.vti")
 
 
@@ -1321,7 +1352,7 @@ def test_a_claim_in_a_piece_subdirectory_is_recovered(tmp_path):
     sub.mkdir()
     claim = sub / f"piece_0.vti.inshimtu-deleting-{_dead_pid()}"
     claim.write_text("data")
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     assert (sub / "piece_0.vti").read_text() == "data" and not claim.exists()
 
 
@@ -1465,7 +1496,7 @@ def test_pieces_a_header_names_by_cleanup_time_are_kept(tmp_path, monkeypatch):
 def test_without_delete_a_claim_is_reported_not_put_back(tmp_path, capsys):
     claim = tmp_path / f"s_1.vti.inshimtu-deleting-{_dead_pid()}"
     claim.write_text("data")
-    cli._recover_claims(str(tmp_path), restore=False)
+    deletion.recover_claims(str(tmp_path), restore=False)
     assert claim.exists() and not (tmp_path / "s_1.vti").exists()
     assert "--delete" in capsys.readouterr().err
 
@@ -1474,7 +1505,7 @@ def test_a_claim_with_this_processs_pid_is_an_earlier_processs(tmp_path):
     """Recovery runs before this process claims anything: a reused pid."""
     claim = tmp_path / f"s_1.vti.inshimtu-deleting-{os.getpid()}"
     claim.write_text("data")
-    cli._recover_claims(str(tmp_path))
+    deletion.recover_claims(str(tmp_path))
     assert (tmp_path / "s_1.vti").read_text() == "data" and not claim.exists()
 
 
@@ -1484,12 +1515,12 @@ def test_a_claim_never_replaces_an_earlier_claim(tmp_path, monkeypatch, noreplac
     if not noreplace:                                       # a file system without it
         def unsupported(*a):
             raise OSError(38, "not supported")
-        monkeypatch.setattr(cli, "_rename_noreplace", unsupported)
+        monkeypatch.setattr(deletion, "_rename_noreplace", unsupported)
     f = tmp_path / "s_1.vti"
     f.write_text("this run's")
     earlier = tmp_path / f"s_1.vti.inshimtu-deleting-{os.getpid()}"
     earlier.write_text("an earlier run's only copy")
-    assert cli._remove_if_unchanged(str(f), file_generation(str(f))) is False
+    assert _remove_if_unchanged(str(f), file_generation(str(f))) is False
     assert f.read_text() == "this run's" and earlier.read_text() == "an earlier run's only copy"
 
 
@@ -1501,7 +1532,7 @@ def test_a_header_stays_when_a_piece_was_rewritten_under_it(tmp_path):
     a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
     write(tmp_path / "p1.vti", "<VTKFile>new generation</VTKFile>\n", mtime=4000)
-    assert cli._delete(it, str(tmp_path)) is False
+    assert deletion.delete(it, str(tmp_path)) is False
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a-1.pvti", "p1.vti", "p2.vti"]
 
 
@@ -1596,7 +1627,7 @@ def test_a_claim_whose_pid_is_now_another_program_is_put_back(tmp_path):
     try:
         claim = tmp_path / f"s_1.vti.inshimtu-deleting-{p.pid}"
         claim.write_text("data")
-        cli._recover_claims(str(tmp_path))
+        deletion.recover_claims(str(tmp_path))
         assert (tmp_path / "s_1.vti").read_text() == "data"
     finally:
         p.kill()
@@ -1626,7 +1657,7 @@ def test_a_header_republished_during_skip_cleanup_protects_its_pieces(tmp_path, 
     _pvti(tmp_path, "a-1.pvti", "shared.vti")
     _pvti(tmp_path, "a-2.pvti", "shared.vti")
     _pvti(tmp_path, "a-3.pvti", "own.vti")
-    real = cli._delete
+    real = deletion.delete
 
     def then_republish(item, root=None, keep=()):
         out = real(item, root, keep)
@@ -1650,7 +1681,7 @@ def test_a_header_republished_during_skip_cleanup_protects_its_pieces(tmp_path, 
 
         def finalize(self):
             pass
-    monkeypatch.setattr(cli, "_delete", then_republish)
+    monkeypatch.setattr(deletion, "delete", then_republish)
     monkeypatch.setattr(cli, "_comm", lambda mode: None)
     monkeypatch.setattr(cli, "Driver", Driver)
     monkeypatch.setattr(cli, "read", lambda path, rank=0, size=1: _FakeData())
@@ -1673,7 +1704,7 @@ def test_a_piece_in_a_linked_directory_is_not_deleted(tmp_path):
     write(tmp_path / "a-1.pvti", PVTI_OF.format('<Piece Source="linked/p1.vti"/>'))
     a = str(tmp_path / "a-1.pvti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
-    assert cli._delete(it, str(tmp_path)) is True                  # the header goes
+    assert deletion.delete(it, str(tmp_path)) is True                  # the header goes
     assert (real_dir / "p1.vti").exists()
 
 
@@ -1760,7 +1791,7 @@ def test_a_file_counted_at_the_deadline_is_not_counted_again_when_it_vanishes(tm
 def test_recovery_never_follows_a_directory_swapped_for_a_link(tmp_path, monkeypatch):
     """The walk saw a directory; by the time of the restore it is a link to
     somewhere outside the watched directory: nothing there is touched."""
-    monkeypatch.setattr(cli, "_deletion_stopped", None)    # (set here; restored after)
+    monkeypatch.setattr(deletion, "stopped", None)    # (set here; restored after)
     watched, outside = tmp_path / "watched", tmp_path / "outside"
     watched.mkdir()
     outside.mkdir()
@@ -1769,7 +1800,7 @@ def test_recovery_never_follows_a_directory_swapped_for_a_link(tmp_path, monkeyp
     os.symlink(outside, watched / "sub")
     monkeypatch.setattr(cli.os, "walk",
                         lambda root: iter([(str(watched / "sub"), [], [name])]))
-    cli._recover_claims(str(watched))
+    deletion.recover_claims(str(watched))
     assert (outside / name).exists() and not (outside / "s_1.vti").exists()
 
 
@@ -1851,35 +1882,41 @@ def test_a_claim_that_cannot_be_set_aside_stops_deleting(tmp_path, monkeypatch):
     """An unread generation still under its claim name: a later run would put
     it back once the newer file was deleted, so nothing more is deleted."""
     from inshimtu2.watch import stats
-    monkeypatch.setattr(cli, "_deletion_stopped", None)
+    monkeypatch.setattr(deletion, "stopped", None)
     f = tmp_path / "last.vti"
     f.write_text("A")
     it = Item(path=str(f), step=1, stats=stats([str(f)]))
     f.write_text("BB")                                  # newer than handed out
     real_lstat = os.lstat
 
+    calls = []
+
     def check_then_write(path, dir_fd=None):
-        f.write_text("CCC")                             # newer still: the name is taken
-        return None                                     # (not what was handed out)
+        calls.append(path)
+        if len(calls) == 1:
+            return it.stats[str(f)]                     # the check before the claim missed "BB"
+        if len(calls) == 2:
+            f.write_text("CCC")                         # newer still: the name is taken
+        return ("not", "what was handed out")
 
     def lstat(path, *a, **kw):
         if ".inshimtu-deleting-" in str(path):
             raise PermissionError(1, "no")
         return real_lstat(path, *a, **kw)
-    monkeypatch.setattr(cli, "file_generation", check_then_write)
+    monkeypatch.setattr(deletion, "file_generation", check_then_write)
     monkeypatch.setattr(os, "lstat", lstat)
-    cli._delete(it, str(tmp_path))
+    deletion.delete(it, str(tmp_path))
     monkeypatch.setattr(os, "lstat", real_lstat)
-    assert cli._deletion_stopped
+    assert deletion.stopped
     other = tmp_path / "other.vti"
     other.write_text("x")
-    assert cli._delete(Item(path=str(other), step=2, stats=stats([str(other)])),
+    assert deletion.delete(Item(path=str(other), step=2, stats=stats([str(other)])),
                        str(tmp_path)) is False
     assert other.exists()
 
 
 def test_each_run_starts_deleting_afresh(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "_deletion_stopped", "an earlier run's")
+    monkeypatch.setattr(deletion, "stopped", "an earlier run's")
     (tmp_path / "s_1.vti").write_text("x")
     _scripted_run(tmp_path, monkeypatch, [([1], []), ([], [])], "--replay", "--delete")
     assert not (tmp_path / "s_1.vti").exists()
@@ -1889,18 +1926,18 @@ def test_piece_cleanup_stops_when_deleting_stops_midway(tmp_path, monkeypatch):
     """The first piece is put back but its claim name stays: --delete stops,
     and the second piece is not deleted."""
     from inshimtu2.watch import piece_files, stats
-    monkeypatch.setattr(cli, "_deletion_stopped", None)
+    monkeypatch.setattr(deletion, "stopped", None)
     a = _pvti(tmp_path, "a-1.pvti", "p1.vti", "p2.vti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
-    real = cli._remove_if_unchanged
+    real = deletion.delete_file
 
-    def p1_stops(f, expected, still=None, at=cli._HERE, **kw):
-        if at.show(f).endswith("p1.vti"):
-            cli._stop_deleting("p1.vti put back, its claim name stays")
-            return False
-        return real(f, expected, still, at, **kw)
-    monkeypatch.setattr(cli, "_remove_if_unchanged", p1_stops)
-    cli._delete(it, str(tmp_path))
+    def p1_stops(item, f, *rest, **kw):
+        if f.endswith("p1.vti"):
+            deletion.stop("p1.vti put back, its claim name stays")
+            return deletion.KEEP
+        return real(item, f, *rest, **kw)
+    monkeypatch.setattr(deletion, "delete_file", p1_stops)
+    deletion.delete(it, str(tmp_path))
     assert (tmp_path / "p2.vti").exists()
 
 
@@ -1931,7 +1968,7 @@ def test_a_link_replaced_by_a_new_link_to_the_same_target_is_kept(tmp_path):
     it = Item(path=str(link), step=1, stats=stats([str(link)]))
     os.symlink("data.vti", tmp_path / "new.lnk")
     os.replace(tmp_path / "new.lnk", link)
-    assert cli._delete(it, str(tmp_path)) is False
+    assert deletion.delete(it, str(tmp_path)) is False
     assert link.is_symlink() and os.readlink(link) == "data.vti"
 
 
@@ -1941,7 +1978,7 @@ def test_an_unchanged_link_is_still_deleted(tmp_path):
     link = tmp_path / "last.vti"
     os.symlink("data.vti", link)
     it = Item(path=str(link), step=1, stats=stats([str(link)]))
-    assert cli._delete(it, str(tmp_path)) is True
+    assert deletion.delete(it, str(tmp_path)) is True
     assert not os.path.lexists(link) and (tmp_path / "data.vti").exists()
 
 
@@ -1983,13 +2020,13 @@ def test_nothing_is_changed_in_a_directory_moved_out_of_the_watch(tmp_path, repl
     sub.mkdir(parents=True)
     (sub / "p.vti").write_text("piece")
     gen = file_generation(str(sub / "p.vti"))
-    at = cli._At(cli._open_dir_in(str(watched), str(sub)), str(sub), str(watched))
+    at = deletion.At(deletion.open_dir_in(str(watched), str(sub)), str(sub), str(watched))
     try:
         os.rename(sub, tmp_path / "moved")
         if replaced:
             sub.mkdir()
         try:
-            removed = cli._remove_if_unchanged("p.vti", gen, at=at)
+            removed = _remove_if_unchanged("p.vti", gen, at=at)
         except OSError:
             removed = False
     finally:
@@ -2020,24 +2057,28 @@ def test_no_restore_in_a_directory_moved_out_after_the_claim(tmp_path):
     watched, sub = tmp_path / "watched", tmp_path / "watched" / "sub"
     sub.mkdir(parents=True)
     (sub / "p.vti").write_text("piece")
-    at = cli._At(cli._open_dir_in(str(watched), str(sub)), str(sub), str(watched))
-    real = cli.file_generation
+    at = deletion.At(deletion.open_dir_in(str(watched), str(sub)), str(sub), str(watched))
+    real = deletion.file_generation
+
+    calls = []
 
     def move_then(path, dir_fd=None):
-        os.rename(sub, tmp_path / "moved")
+        calls.append(path)
+        if len(calls) == 2:                             # on the claimed file
+            os.rename(sub, tmp_path / "moved")
         return real(path, dir_fd=dir_fd)
     try:
-        cli.file_generation, saved = move_then, cli.file_generation
+        deletion.file_generation, saved = move_then, deletion.file_generation
         try:
-            assert cli._remove_if_unchanged("p.vti", ("not", "this"), at=at) is False
+            assert _remove_if_unchanged("p.vti", real(str(sub / "p.vti")), at=at) is False
         finally:
-            cli.file_generation = saved
+            deletion.file_generation = saved
     finally:
         os.close(at.fd)
     names = [p.name for p in (tmp_path / "moved").iterdir()]
     assert len(names) == 1 and ".inshimtu-deleting-" in names[0]
-    assert cli._deletion_stopped and "moved" in cli._deletion_stopped
-    assert real is cli.file_generation
+    assert deletion.stopped and "moved" in deletion.stopped
+    assert real is deletion.file_generation
 
 
 def test_a_piece_a_header_in_a_subdirectory_names_is_kept_without_recursive(tmp_path):
@@ -2049,7 +2090,7 @@ def test_a_piece_a_header_in_a_subdirectory_names_is_kept_without_recursive(tmp_
     w = Watcher(str(tmp_path), r"step-(\d+)\.pvti", existing=True, recursive=False)
     a = str(tmp_path / "step-1.pvti")
     it = Item(path=a, step=1, pieces=piece_files(a), stats=stats([a] + piece_files(a)))
-    assert cli._delete(it, str(tmp_path), cli._NamedByOthers(w.piece_owners(), set(), a))
+    assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners(), header=a))
     assert (tmp_path / "sub" / "shared.vti").exists()
 
 
@@ -2074,15 +2115,15 @@ def test_a_header_written_during_the_cleanup_protects_a_later_piece(tmp_path, mo
         (tmp_path / p).write_text("<VTKFile></VTKFile>")
     _hdr(tmp_path / "a.pvti", ["a0.vti", "shared.vti"])
     w, it = _handed(tmp_path, r"a\.pvti")
-    real = cli._delete_one
+    real = deletion.delete_file
 
     def then_b(item, f, *a, **kw):
         out = real(item, f, *a, **kw)
         if f.endswith("a0.vti"):
             _hdr(tmp_path / "b.pvti", ["shared.vti"])
         return out
-    monkeypatch.setattr(cli, "_delete_one", then_b)
-    cli._delete(it, str(tmp_path), cli._NamedByOthers(w.piece_owners, set(), it.path))
+    monkeypatch.setattr(deletion, "delete_file", then_b)
+    deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=it.path))
     assert (tmp_path / "shared.vti").exists() and not (tmp_path / "a0.vti").exists()
 
 
@@ -2093,15 +2134,15 @@ def test_a_header_whose_directory_was_renamed_keeps_its_pieces(tmp_path, monkeyp
     (tmp_path / "p" / "x.vti").write_text("<VTKFile></VTKFile>")
     _hdr(tmp_path / "run" / "h.pvti", ["../p/x.vti"])
     w, it = _handed(tmp_path, r"h\.pvti", recursive=True)
-    real, moved = cli._take, []
+    real, moved = deletion._take, []
 
-    def take(f, claim, at=cli._HERE):
+    def take(f, claim, at=deletion.HERE):
         if not moved:
             moved.append(1)
             os.rename(tmp_path / "run", tmp_path / "run_old")
         return real(f, claim, at)
-    monkeypatch.setattr(cli, "_take", take)
-    assert cli._delete(it, str(tmp_path), cli._NamedByOthers(w.piece_owners, set(), it.path)) is False
+    monkeypatch.setattr(deletion, "_take", take)
+    assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=it.path)) is False
     assert (tmp_path / "p" / "x.vti").exists() and (tmp_path / "run_old" / "h.pvti").exists()
 
 
@@ -2113,12 +2154,11 @@ def test_a_failed_directory_check_claims_nothing(tmp_path):
     (root / "sub").mkdir(parents=True)
     (root / "sub" / "p.vti").write_text("x")
     gen = file_generation(str(root / "sub" / "p.vti"))
-    at = cli._At(cli._open_dir_in(str(root), str(root / "sub")), str(root / "sub"), str(root))
+    at = deletion.At(deletion.open_dir_in(str(root), str(root / "sub")), str(root / "sub"), str(root))
     try:
         os.rename(root / "sub", out)
         os.symlink(out, root / "sub")
-        with pytest.raises(OSError):
-            cli._remove_if_unchanged("p.vti", gen, None, at)
+        assert _remove_if_unchanged("p.vti", gen, None, at) is False
     finally:
         os.close(at.fd)
     assert sorted(p.name for p in out.iterdir()) == ["p.vti"]
@@ -2129,7 +2169,7 @@ def test_a_claim_name_with_an_impossible_pid_is_left_not_a_crash(tmp_path):
     claim = tmp_path / "sub" / "x.vti.inshimtu-deleting-4294967296"
     claim.write_text("x")
     for restore in (False, True):
-        cli._recover_claims(str(tmp_path), restore=restore)
+        deletion.recover_claims(str(tmp_path), restore=restore)
     assert claim.exists()
 
 
@@ -2143,7 +2183,7 @@ def test_a_path_through_a_linked_directory_and_dotdot_is_not_deleted(tmp_path):
     _hdr(tmp_path / "A.pvti", ["sub/../p.vti"])
     _hdr(tmp_path / "B.pvti", ["p.vti"])
     w, it = _handed(tmp_path, r"A\.pvti")
-    cli._delete(it, str(tmp_path), cli._NamedByOthers(w.piece_owners, set(), it.path))
+    deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=it.path))
     assert (tmp_path / "p.vti").exists()
 
 
@@ -2163,7 +2203,7 @@ def test_recovery_never_restores_a_reserved_name(tmp_path, monkeypatch):
             pass
     monkeypatch.setattr(cli, "_comm", lambda mode: None)
     monkeypatch.setattr(cli, "Driver", Driver)
-    monkeypatch.setattr(cli, "_maybe_inshimtu", lambda pid: False)
+    monkeypatch.setattr(deletion, "_maybe_inshimtu", lambda pid: False)
     cli.main(["--watch", str(tmp_path), "--pattern", ".*", "--script", __file__, "--replay",
               "--delete", "--quiet", "--poll", "0.01"])
     assert claim.exists() and not (tmp_path / "h.pvti.inshimtu-unread-77").exists()
@@ -2174,8 +2214,8 @@ def test_a_piece_that_is_a_waiting_input_is_kept(tmp_path):
     (tmp_path / "s_2.vti").write_text("<VTKFile></VTKFile>")   # an input still waiting
     _hdr(tmp_path / "a.pvti", ["s_2.vti"])
     w, it = _handed(tmp_path, r"a\.pvti")
-    keep = cli._NamedByOthers(w.piece_owners, set(), it.path, [str(tmp_path / "s_2.vti")])
-    cli._delete(it, str(tmp_path), keep)
+    keep = deletion.Keep(owners=w.piece_owners, header=it.path, waiting=[str(tmp_path / "s_2.vti")])
+    deletion.delete(it, str(tmp_path), keep)
     assert (tmp_path / "s_2.vti").exists()
 
 
@@ -2212,16 +2252,16 @@ def test_a_claim_that_cannot_be_removed_stops_deleting(tmp_path, monkeypatch):
             raise PermissionError(1, "not permitted")
         return real(path, *a, **kw)
     monkeypatch.setattr(os, "remove", no_claim_removal)
-    assert cli._remove_if_unchanged(str(f), gen) is False
-    assert cli._deletion_stopped and "cannot remove" in cli._deletion_stopped
+    assert _remove_if_unchanged(str(f), gen) is False
+    assert deletion.stopped and "cannot remove" in deletion.stopped
 
 
 def test_an_unresolved_claim_the_pattern_does_not_take_stops_deleting(tmp_path):
     claim = tmp_path / f"p.vti.inshimtu-deleting-{_dead_pid()}"
     claim.write_text("old")
-    cli._recover_claims(str(tmp_path), takes=lambda d, name: name.endswith(".pvti"))
+    deletion.recover_claims(str(tmp_path), takes=lambda d, name: name.endswith(".pvti"))
     assert claim.exists() and not (tmp_path / "p.vti").exists()
-    assert cli._deletion_stopped
+    assert deletion.stopped
 
 
 def test_a_piece_claim_is_named_so_and_never_put_back(tmp_path, capsys):
@@ -2230,22 +2270,22 @@ def test_a_piece_claim_is_named_so_and_never_put_back(tmp_path, capsys):
     p = tmp_path / "p.vti"
     p.write_text("x")
     names = []
-    real = cli._take
+    real = deletion._take
 
-    def note(f, claim, at=cli._HERE):
+    def note(f, claim, at=deletion.HERE):
         names.append(claim)
         return real(f, claim, at)
-    cli._take, saved = note, cli._take
+    deletion._take, saved = note, deletion._take
     try:
-        assert cli._remove_if_unchanged(str(p), file_generation(str(p)), piece=True)
+        assert _remove_if_unchanged(str(p), file_generation(str(p)), piece=True)
     finally:
-        cli._take = saved
+        deletion._take = saved
     assert ".inshimtu-deleting-piece-" in names[0] and RESERVED.search(names[0])
     claim = tmp_path / f"q.vti.inshimtu-deleting-piece-{_dead_pid()}"
     claim.write_text("old")
-    cli._recover_claims(str(tmp_path), takes=lambda d, name: True)
+    deletion.recover_claims(str(tmp_path), takes=lambda d, name: True)
     assert claim.exists() and not (tmp_path / "q.vti").exists()
-    assert "is a piece" in capsys.readouterr().err and not cli._deletion_stopped
+    assert "is a piece" in capsys.readouterr().err and not deletion.stopped
 
 
 def test_a_restore_by_link_checks_the_directory_again_before_the_unlink(tmp_path):
@@ -2254,7 +2294,7 @@ def test_a_restore_by_link_checks_the_directory_again_before_the_unlink(tmp_path
     watched, sub = tmp_path / "w", tmp_path / "w" / "sub"
     sub.mkdir(parents=True)
     (sub / "c.claim").write_text("x")
-    at = cli._At(cli._open_dir_in(str(watched), str(sub)), str(sub), str(watched))
+    at = deletion.At(deletion.open_dir_in(str(watched), str(sub)), str(sub), str(watched))
     calls = []
     real = at.check
 
@@ -2265,19 +2305,19 @@ def test_a_restore_by_link_checks_the_directory_again_before_the_unlink(tmp_path
         return real()
     at.check = check
     try:
-        assert cli._restore("c.claim", "c.vti", at) == "restored"
+        assert deletion._restore("c.claim", "c.vti", at) == "restored"
     finally:
         os.close(at.fd)
     assert sorted(p.name for p in (tmp_path / "moved").iterdir()) == ["c.claim", "c.vti"]
-    assert cli._deletion_stopped
+    assert deletion.stopped
 
 
 def test_a_piece_directory_made_again_is_not_removed(tmp_path, monkeypatch):
     """The directory the pieces left is replaced by a new, empty one (the
     simulation's next step): it stays."""
     _tree(tmp_path, ["s.pvti", "d/p_0.vti"])
-    it = Item(path=str(tmp_path / "s.pvti"), step=1, pieces=[str(tmp_path / "d" / "p_0.vti")])
-    real = cli._delete_one
+    it = _handed_item(path=str(tmp_path / "s.pvti"), step=1, pieces=[str(tmp_path / "d" / "p_0.vti")])
+    real = deletion.delete_file
 
     def then_remake(item, f, *a, **kw):
         out = real(item, f, *a, **kw)
@@ -2285,8 +2325,8 @@ def test_a_piece_directory_made_again_is_not_removed(tmp_path, monkeypatch):
             os.rmdir(tmp_path / "d")
             os.mkdir(tmp_path / "d")
         return out
-    monkeypatch.setattr(cli, "_delete_one", then_remake)
-    cli._delete(it, str(tmp_path))
+    monkeypatch.setattr(deletion, "delete_file", then_remake)
+    deletion.delete(it, str(tmp_path))
     assert (tmp_path / "d").is_dir() and not (tmp_path / "s.pvti").exists()
 
 
@@ -2309,7 +2349,7 @@ def test_a_link_outside_the_tree_repointed_since_the_last_inventory_protects(tmp
     assert str(w / "a.pvti") not in watcher.piece_owners()    # the inventory, then
     os.remove(out / "link")
     os.symlink(w, out / "link")
-    cli._delete(it, str(w), cli._NamedByOthers(watcher.piece_owners, set(), it.path))
+    deletion.delete(it, str(w), deletion.Keep(owners=watcher.piece_owners, header=it.path))
     assert (w / "a.pvti").exists() and (w / "a0.vti").exists()
 
 
@@ -2354,6 +2394,6 @@ def test_names_through_links_are_looked_up_once_per_cleanup(tmp_path, monkeypatc
 def test_a_piece_claim_is_not_promised_back_without_delete(tmp_path, capsys):
     claim = tmp_path / f"q.vti.inshimtu-deleting-piece-{_dead_pid()}"
     claim.write_text("old")
-    cli._recover_claims(str(tmp_path), restore=False)
+    deletion.recover_claims(str(tmp_path), restore=False)
     err = capsys.readouterr().err
     assert "is a piece" in err and "put back" not in err
