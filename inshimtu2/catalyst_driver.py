@@ -224,9 +224,10 @@ def data_time(data):
         while t is None and not it.IsDoneWithTraversal():
             t = _field_time(it.GetCurrentDataObject())
             it.GoToNextItem()
-    if t is None:
+    if t is None and hasattr(data, "GetInformation"):
+        # (VTK's data only: imported here, so nothing else needs VTK)
         from vtkmodules.vtkCommonDataModel import vtkDataObject
-        info = data.GetInformation() if hasattr(data, "GetInformation") else None
+        info = data.GetInformation()
         key = vtkDataObject.DATA_TIME_STEP()
         if info is not None and info.Has(key):
             t = float(info.Get(key))
