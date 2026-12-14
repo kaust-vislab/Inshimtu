@@ -4,3 +4,4 @@ __pycache__/
 tests/env.sh
 .pytest_cache/
 .hypothesis/
+/tmp*/
