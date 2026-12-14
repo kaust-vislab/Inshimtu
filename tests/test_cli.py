@@ -2656,9 +2656,9 @@ def test_a_step_deletes_the_pieces_of_a_header_among_its_pieces(tmp_path):
     w = Watcher(str(tmp_path), r"step-(\d+)\.vtm", existing=True)
     pieces = all_pieces(a)
     it = Item(path=a, step=1, pieces=pieces, stats=stats([a] + pieces))
-    assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=a,
-                                                            own=pieces))
+    assert deletion.delete(it, str(tmp_path), deletion.Keep(owners=w.piece_owners, header=a))
     assert list(tmp_path.iterdir()) == []
+
 
 
 def test_only_pieces_are_asked_whether_no_scan_found_them(tmp_path):

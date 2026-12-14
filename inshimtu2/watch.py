@@ -158,10 +158,13 @@ def stats(files):
     return {f: _stat(f) for f in files}
 
 
-def all_pieces(path):
+def all_pieces(path, tolerant=False, headers=None):
     """``piece_files(path)``, as it lists them, followed by the pieces of
     those that are headers in turn (a .vtm naming a .pvti). Each header is
-    followed once: one naming itself, or one that names it, does not loop."""
+    followed once: one naming itself, or one that names it, does not loop.
+    A nested header missing or not complete raises, or with ``tolerant`` is
+    listed without its pieces. ``headers``: a dict given gets each nested
+    header's generation, taken before it was read."""
     out, followed = [], {os.path.realpath(path)}
 
     def walk(header):
@@ -170,9 +173,16 @@ def all_pieces(path):
         for f in pieces:
             if f.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES):
                 real = os.path.realpath(f)
-                if real not in followed:
-                    followed.add(real)
+                if real in followed:
+                    continue
+                followed.add(real)
+                try:
+                    if headers is not None:
+                        headers[f] = _stat(f)
                     walk(f)
+                except (OSError, ValueError):
+                    if not tolerant:
+                        raise
     walk(path)
     return out
 
@@ -184,7 +194,8 @@ def _generation(path):
     later)."""
     before = _stat(path)
     try:
-        pieces = all_pieces(path)
+        # a nested header not there yet: listed (unknown), the rest kept
+        pieces = all_pieces(path, tolerant=True)
     except (OSError, ValueError):
         pieces = []
     sig = []
@@ -370,14 +381,16 @@ class Watcher:
         """(pieces, signature of the file and its pieces), with the piece list
         read from the generation the signature describes."""
         before = _stat(path)
-        pieces = all_pieces(path)            # a header's headers' too
+        nested = {}
+        pieces = all_pieces(path, headers=nested)   # a header's headers' too
         for f in pieces:
             # a FIFO (or a device) named as a piece: opening it to check or
             # read it could wait for a writer forever
             if not stat.S_ISREG(os.stat(f).st_mode):
                 raise OSError(f"{f} is not a regular file")
         sig = self._signature([path] + pieces)
-        if sig[0] != before:
+        if sig[0] != before or any(sig[1 + i] != nested[f]
+                                   for i, f in enumerate(pieces) if f in nested):
             raise OSError("rewritten while its piece list was read")
         return pieces, sig
 

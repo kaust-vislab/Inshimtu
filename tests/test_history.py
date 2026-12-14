@@ -337,3 +337,27 @@ def test_a_piece_that_is_an_input_not_found_yet_is_kept(tmp_path, monkeypatch):
         "--watch", str(w_dir), "--pattern", r"[hp]_(?P<step>\d+)\.p?vti", "--existing",
         "--replay", "--delete"])
     assert executed == [1, 2], (executed, sched.outcomes)
+
+
+def test_a_nested_header_another_step_names_keeps_its_pieces(tmp_path, monkeypatch):
+    """step-1.vtm and step-2.vtm both name mesh.pvti (a static mesh block),
+    which names m0.vti; step 2 also waits for b2.vti, never written. Step 1's
+    cleanup keeps mesh.pvti (step 2 names it), and so m0.vti: mesh.pvti,
+    kept, still names it."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+
+    def vtm(*files):
+        return ('<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+                + "".join(f'<DataSet index="{i}" file="{f}"/>' for i, f in enumerate(files))
+                + "</vtkMultiBlockDataSet></VTKFile>\n")
+    _write(w_dir / "m0.vti")
+    _write(w_dir / "mesh.pvti", _header(["m0.vti"]))
+    _write(w_dir / "step-1.vtm", vtm("mesh.pvti"))
+    _write(w_dir / "step-2.vtm", vtm("mesh.pvti", "b2.vti"))
+    rc, sched, executed = _run(monkeypatch, Watcher, [
+        "--watch", str(w_dir), "--pattern", r"step-(?P<step>\d+)\.vtm", "--existing",
+        "--replay", "--delete", "--drain-timeout", "0.2"])
+    assert executed == [1]
+    assert not (w_dir / "step-1.vtm").exists()
+    assert (w_dir / "mesh.pvti").exists() and (w_dir / "m0.vti").exists()
