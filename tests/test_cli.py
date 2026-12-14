@@ -2535,3 +2535,25 @@ def test_a_signal_during_finalize_still_gets_its_summary(tmp_path, monkeypatch):
         signal.signal(signal.SIGTERM, old)
     assert got == []
     assert json.loads((tmp_path / "perf" / "inshimtu_timers" / "summary.json").read_text())
+
+
+def test_an_input_rewritten_since_its_hand_off_is_not_deleted_as_a_piece(tmp_path, monkeypatch):
+    """Step 1 was rewritten (its new generation is still to be read); step 2
+    names its file as a piece: step 2's cleanup must keep it."""
+    from inshimtu2 import watch
+    for s in (1, 2):
+        (tmp_path / f"s_{s}.vti").write_text("x")
+    real_item = watch.Item
+
+    def item(**kw):
+        if kw["step"] == 2:
+            kw["pieces"] = [str(tmp_path / "s_1.vti")]
+        it = real_item(**kw)
+        it.stats = watch.stats([it.path] + it.pieces)
+        return it
+    monkeypatch.setattr(watch, "Item", item)
+    monkeypatch.setattr(cli, "_generation", lambda it: "changed" if it.step == 1 else "same")
+    rc, executed = _scripted_run(tmp_path, monkeypatch, [([1, 2], []), ([], [])],
+                                 "--idle", "0.2", "--drain-timeout", "0.1", "--delete")
+    assert executed == [2]
+    assert (tmp_path / "s_1.vti").exists()

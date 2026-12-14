@@ -320,6 +320,18 @@ def run_world(script, mode, policy, settle=0.0):
                 w.handed_out(items)
                 return items
 
+            def waiting_steps(self):
+                # between the scan and the schedule's decisions (a hand-off
+                # replaced or removed right after it)
+                w.act("while steps are released")
+                return super().waiting_steps()
+
+            def waiting(self):
+                # the schedule lists what still waits (at the drain's deadline,
+                # say): a hand-off replaced or removed right after the scan
+                w.act("while waiting files are listed")
+                return super().waiting()
+
         class Driver:
             implementation_path = None
 

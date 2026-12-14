@@ -72,6 +72,15 @@ class Schedule:
         self.last_arrival = None
         self.outcomes = []       # (kind, path, why): one per input
         self.late = False        # the drain's deadline has passed (as of the last pass)
+        # one input, one outcome. A failure counted for a path covers every
+        # generation of it found up to then (a held step and its newer
+        # generation are one input), a failed hand-off its own generation;
+        # a later failure there counts only for one found later. Needs the
+        # watcher's discovery numbers (``discoveries``: found, found_no(),
+        # vanished_found); without them every failure counts.
+        self.discoveries = None
+        self.counted_upto = {}   # path -> Watcher.found when a failure was counted for it
+        self.counted_handoffs = {}   # path -> discovery numbers of failed hand-offs
         self.processed = self.skipped = self.failed = 0
 
     # -- outcomes ---------------------------------------------------------
@@ -87,12 +96,32 @@ class Schedule:
             if why:
                 self.report(why)
 
+    def _fail(self, path, why, found=None):
+        """Count a failure for ``path``, covering the generations found so far,
+        unless one counted already covers ``found`` (its discovery number).
+        Returns whether it counted."""
+        if self.discoveries is not None and found and found <= self.counted_upto.get(path, 0):
+            return False
+        if self.discoveries is not None:
+            self.counted_upto[path] = self.discoveries.found
+        self._outcome("failed", path, why)
+        return True
+
+    def _found(self, path):
+        return self.discoveries.found_no(path) if self.discoveries is not None else None
+
     def done(self, it):
         """Step ``it`` was visualized."""
         self._outcome("processed", it.path)
 
     def failed_step(self, it, why=""):
-        """Step ``it`` was handed out and could not be visualized."""
+        """Step ``it`` was handed out and could not be visualized: a failure for
+        that generation only (one found since stays its own input)."""
+        if self.discoveries is not None and it.found:
+            if (it.found <= self.counted_upto.get(it.path, 0)
+                    or it.found in self.counted_handoffs.get(it.path, ())):
+                return                       # counted already (the deadline, say)
+            self.counted_handoffs.setdefault(it.path, set()).add(it.found)
         self._outcome("failed", it.path, why)
 
     def failed_other(self, why):
@@ -111,10 +140,12 @@ class Schedule:
         # replay: a hand-off still held under the name is the same loss (its
         # replacement came and went); a later file there is a new arrival
         self.held = [h for h in self.held if h.path not in lost]
+        known = self.discoveries.vanished_found if self.discoveries is not None else {}
         for p in sorted(lost):
             self.deferred.pop(p, None)
             self.chosen.discard(p)           # a later file under the name is a new pick
-            self._outcome("failed", p, f"{_name(p)} disappeared before it was read: not processed")
+            self._fail(p, f"{_name(p)} disappeared before it was read: not processed",
+                       known.get(p))
 
     def plan(self, *, now, signal, scan, waiting, waiting_steps, last_discovery, ending,
              generation, exists, vanished):
@@ -139,7 +170,7 @@ class Schedule:
                     if q not in self.rejected]
             self.rejected.update(left)
             for q in left:
-                self._outcome("failed", q, f"{_name(q)} not processed: stopped by a signal")
+                self._fail(q, f"{_name(q)} not processed: stopped by a signal", self._found(q))
             self.held = []
             p.finished = True
         # the drain's deadline passed before this scan (a long step): files
@@ -156,9 +187,8 @@ class Schedule:
                     and (expired or it.ready_at >= self.drain_until)]
             for it in late:
                 self.rejected.add(it.path)
-                self._outcome("failed", it.path,
-                              f"{_name(it.path)} became complete after the drain's deadline: "
-                              "not processed")
+                self._fail(it.path, f"{_name(it.path)} became complete after the drain's deadline: "
+                           "not processed", it.found)
             self.held = [it for it in self.held if it.path not in self.rejected]
         ready = [it for it in ready if it.path not in self.rejected]
         if ready:
@@ -200,7 +230,7 @@ class Schedule:
             elif t >= self.drain_until:
                 self.rejected.update(left)
                 for q in left:
-                    self._outcome("failed", q, f"{_name(q)} never became complete")
+                    self._fail(q, f"{_name(q)} never became complete", self._found(q))
                 p.finished = True
         if p.finished:
             self.lost(vanished(), exists)
@@ -209,8 +239,8 @@ class Schedule:
             counted = set(waiting()) | self.rejected
             for q in list(self.deferred):
                 if q not in counted:
-                    self._outcome("failed", q, f"{_name(q)} was rewritten and not read again: "
-                                  "not processed")
+                    self._fail(q, f"{_name(q)} was rewritten and not read again: not processed",
+                               self._found(q))
             self.deferred.clear()
         self.late = self.drain_until is not None and t >= self.drain_until
         return p
@@ -226,7 +256,7 @@ class Schedule:
             elif state == "changed":
                 self.deferred[it.path] = it.step
             else:
-                self._outcome("failed", it.path, f"{it.path} (or a piece) is gone: not processed")
+                self._fail(it.path, f"{it.path} (or a piece) is gone: not processed", it.found)
         return out
 
     def _release(self, ready, blocked, t, generation, exists):
@@ -261,7 +291,7 @@ class Schedule:
                     break
             else:
                 self.chosen.discard(it.path)
-                self._outcome("failed", it.path, f"{it.path} (or a piece) is gone: not processed")
+                self._fail(it.path, f"{it.path} (or a piece) is gone: not processed", it.found)
         return released
 
     # -- events during a batch ---------------------------------------------
@@ -274,7 +304,7 @@ class Schedule:
         for it in rest:
             self.chosen.discard(it.path)
             self.rejected.add(it.path)       # a newer file there: counted already
-            self._outcome("failed", it.path, f"{_name(it.path)} not processed: stopped by a signal")
+            self._fail(it.path, f"{_name(it.path)} not processed: stopped by a signal", it.found)
 
     def rewritten(self, rest, late, when):
         """Step ``rest[0]`` changed since it passed the readiness check: not
@@ -285,8 +315,8 @@ class Schedule:
         it = rest[0]
         if late:
             self.rejected.add(it.path)
-            self._outcome("failed", it.path, f"{_name(it.path)} was rewritten {when}, after the "
-                          "drain deadline: not processed")
+            self._fail(it.path, f"{_name(it.path)} was rewritten {when}, after the drain "
+                       "deadline: not processed", it.found)
             return False
         self.chosen.add(it.path)             # its new generation keeps the policy's pick
         self.deferred[it.path] = it.step

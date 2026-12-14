@@ -10,9 +10,13 @@ in an ASCII file its values are counted.
 
 ``complete(path)`` is True when every section the file declares is whole,
 False when one ends early (or the file is not a legacy VTK file), and None
-when the file holds something this does not follow (strings, ``long`` values
-whose size depends on the writer, a section it does not know): such a file is
-read as before, with only ``--settle`` or ``--marker`` to say it is complete.
+when the file holds something this does not follow (strings, a section it
+does not know): such a file is read as before, with only ``--settle`` or
+``--marker`` to say it is complete. A file whose last line has no newline,
+all its values there, is ``UNTERMINATED``: VTK reads it, but a writer may be
+in the middle of its last value. ``long`` values, whose size is the
+writer's platform's, are taken at the size after which the next section, or
+the next array of a FIELD block, starts.
 
 One case cannot be seen: a file cut exactly between two sections looks like a
 complete file with fewer arrays. Writing the file under another name and
@@ -24,8 +28,8 @@ import stat
 SIZES = {"bit": None, "char": 1, "signed_char": 1, "unsigned_char": 1, "short": 2,
          "unsigned_short": 2, "int": 4, "unsigned_int": 4, "float": 4, "double": 8,
          "vtktypeint64": 8, "vtktypeuint64": 8, "vtktypeint32": 4, "vtktypeuint32": 4,
-         # their size depends on how VTK was built (or on the platform): the
-         # one after which the next section starts
+         # vtkDataWriter writes vtkIdType as 4 bytes; long's size is the
+         # writer's platform's: the one after which the next section starts
          "vtkidtype": (4, 8), "long": (4, 8), "unsigned_long": (4, 8)}
 KEYWORDS = {"DATASET", "DIMENSIONS", "ORIGIN", "SPACING", "ASPECT_RATIO", "POINTS",
             "X_COORDINATES", "Y_COORDINATES", "Z_COORDINATES", "VERTICES", "LINES", "POLYGONS",
@@ -41,6 +45,13 @@ REQUIRED = {"STRUCTURED_POINTS": {"DIMENSIONS"}, "STRUCTURED_GRID": {"DIMENSIONS
             "POLYDATA": {"POINTS"}, "UNSTRUCTURED_GRID": {"POINTS"}}
 
 
+# complete() of a file whose last line has no newline: whole if the writer
+# has finished, cut inside its last value if not (ASCII "0." of "0.5"); the
+# watcher reads it once it has been unchanged for UNTERMINATED_SETTLE seconds
+UNTERMINATED = "unterminated"
+UNTERMINATED_SETTLE = 2.0
+
+
 class _Unknown(Exception):
     """Something this does not follow: no verdict."""
 
@@ -54,14 +65,22 @@ class _File:
         self.f, self.size = f, size
         self.binary = False
         self.version = (0, 0)
+        # the file's last line has no newline: VTK reads it, but a writer may
+        # still be in the middle of it (UNTERMINATED: the watcher waits)
+        self.unterminated = False
 
-    def line(self, blank=False):
+    def line(self, blank=False, data=False):
         """The next line (the next non-blank one unless ``blank``); _Short at
-        the end of the file."""
+        the end of the file. Only a line of values (``data``) may end the
+        file without its newline: any other line is then cut."""
         while True:
             raw = self.f.readline()
+            if not raw:
+                raise _Short()
             if not raw.endswith(b"\n"):
-                raise _Short()                   # every line the writer ends
+                if not data:
+                    raise _Short()
+                self.unterminated = True         # the end of the file
             text = raw.decode("latin-1").strip()
             if text or blank:
                 return text
@@ -87,38 +106,49 @@ class _File:
         if not self.binary:
             left = n
             while left > 0:
-                left -= len(self.line().split())
+                left -= len(self.line(data=True).split())
             if left < 0:
                 raise _Unknown()             # a line holds more than this section
             return
         size = SIZES[kind]
-        if isinstance(size, tuple):
-            start, short = self.f.tell(), False
-            for each in size:
-                end = start + n * each
-                if end >= self.size:
-                    short = True
-                elif self._section_at(end):
-                    self.f.seek(end)
-                    return
-            if short:
-                raise _Short()
-            raise _Unknown()
-        nbytes = (n + 7) // 8 if size is None else n * size
-        end = self.f.tell() + nbytes
-        if end >= self.size:
-            raise _Short()                       # the writer ends binary data with a newline
-        self.f.seek(end)
+        start, short = self.f.tell(), False
+        for each in size if isinstance(size, tuple) else (size,):
+            end = start + ((n + 7) // 8 if each is None else n * each)
+            if end > self.size:
+                short = True
+                continue
+            if end == self.size:
+                # all its bytes, and not the newline the writer puts after them
+                self.unterminated = True
+                self.f.seek(end)
+                return
+            after = self._section_at(end) if isinstance(size, tuple) else True
+            if after == "cut":
+                short = True
+            elif after:
+                self.f.seek(end)
+                return
+        if short:
+            raise _Short()
+        raise _Unknown()
 
     def _section_at(self, pos):
-        """Whether the file ends at ``pos`` (white space aside) or a section
-        line starts there."""
+        """Whether the file ends at ``pos`` (white space aside), or a section
+        line or a FIELD array's line starts there; "cut" if the file ends
+        inside the line there."""
         self.f.seek(pos)
-        rest = self.f.read(64).lstrip()
+        chunk = self.f.read(256)
+        rest = chunk.lstrip()
         if not rest:
             return True                          # its newline, and the end of the file
-        word = rest.split(None, 1)[0].decode("latin-1").upper()
-        return word in KEYWORDS
+        if b"\n" not in rest and pos + len(chunk) >= self.size:
+            return "cut"
+        words = rest.split(b"\n", 1)[0].decode("latin-1").split()
+        if words[0].upper() in KEYWORDS or words[0] == "NULL_ARRAY":
+            return True
+        # a FIELD array: name, components, tuples, type
+        return (len(words) == 4 and words[1].isdecimal() and words[2].isdecimal()
+                and words[3].lower() in SIZES)
 
 
 def _int(token):
@@ -138,8 +168,9 @@ def complete(path):
             st = os.fstat(f.fileno())
             if not stat.S_ISREG(st.st_mode):
                 return False
-            _check(_File(f, st.st_size))
-            return True
+            r = _File(f, st.st_size)
+            _check(r)
+            return UNTERMINATED if r.unterminated else True
         except _Short:
             return False
         except _Unknown:

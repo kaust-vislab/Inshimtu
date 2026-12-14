@@ -22,6 +22,11 @@ SLURM_ENDED = {"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NOD
                "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT"}
 
 
+# seconds one squeue or sacct may take (an answer late is no answer): a check
+# makes up to three, and a SIGTERM waits for them (Slurm's KillWait is 30 s)
+SLURM_TIMEOUT = 8
+
+
 class Ending:
     def __init__(self, *, done=None, pid=None, slurm_job=None, idle=None,
                  slurm_every=10.0, clock=time.time):
@@ -51,7 +56,8 @@ class Ending:
             done = _sacct_state(job)
             if done in SLURM_ENDED:
                 return f"Slurm job {job} is {done}"
-            if done is None and last_arrival is not None:
+            if done in (None, "") and last_arrival is not None:
+                # (accounting may lag; it does not say the step still runs)
                 return f"Slurm job {job} is gone (files arrived: it ran)"
             parent = _slurm_state(job.split(".", 1)[0])
             if parent is not None and (parent == "" or parent in SLURM_ENDED):
@@ -130,7 +136,8 @@ def _sacct_state(step):
         return None
     try:
         out = subprocess.run(["sacct", "-n", "-P", f"--jobs={step}", "--format=JobID,State"],
-                             capture_output=True, text=True, timeout=30, env=_slurm_env())
+                             capture_output=True, text=True, timeout=SLURM_TIMEOUT,
+                             env=_slurm_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     if out.returncode != 0:
@@ -154,7 +161,8 @@ def _slurm_state(job):
         # leaves out must not read as gone
         args = [f"--steps={job}"] if step else [f"--jobs={job}", "--states=all"]
         out = subprocess.run(["squeue", "-h", *args, "-o", "%i" if step else "%T"],
-                             capture_output=True, text=True, timeout=30, env=_slurm_env())
+                             capture_output=True, text=True, timeout=SLURM_TIMEOUT,
+                             env=_slurm_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     if out.returncode != 0:

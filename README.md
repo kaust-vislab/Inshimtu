@@ -81,7 +81,9 @@ A matching file is read only when all of these hold:
   with all its values (ASCII or binary, file versions 4 and 5). A file cut
   exactly between two sections, after the last required one, looks complete;
   a construct the check does not know (a string array, say) is left to the
-  settle time and the reader;
+  settle time and the reader. A file whose last line has no newline (written
+  by hand, say) is read once it has been unchanged for 2 s (at once with
+  `--replay`): until then its last value may still be being written;
 * the file and its pieces were unchanged over one scan, and for `--settle S`
   seconds by Inshimtu's own clock (file system clock skew does not matter);
 * or, with `--marker '{path}.done'`, instead of the last check, the marker file
@@ -114,7 +116,7 @@ name per step.
 | `--settle S`, `--marker T`, `--poll S` | completeness (above); seconds between scans (default 1) |
 | `--done F` | stop when file `F` appears or is touched |
 | `--pid P` | stop when process `P` exits (same node) |
-| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once files arrived and squeue does not list it, or when its job ends. `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
+| `--slurm-job J` | stop when Slurm job or step `J` (`123`, `123.4`) ends. A step not started yet is waited for: it has ended once squeue listed it and no longer does, once `sacct` says it ended, once files arrived and squeue does not list it (unless `sacct` says it still runs), or when its job ends. `SQUEUE_*` filters in the environment are ignored (`SQUEUE_CLUSTERS` is kept) |
 | `--idle S` | stop after `S` seconds without a new file (counted from the last file found, complete or not). It starts counting at the first file: if none may ever come, add `--done`, `--pid` or `--slurm-job` |
 | `--replay` | process the files already there, then stop; for finished files: no `--settle` wait (a `--marker`, if given, is still required) |
 | `--drain-timeout S` | after a stop, wait up to `S` s (default 60) for files still being written; a file still incomplete then counts as failed |
@@ -151,12 +153,16 @@ in `--perf-dir` (`processed`, `failed`, `ended_because`) has the real outcome.
 ## Reading formats
 
 VTK XML files (`.vti`, `.vtr`, `.vts`, `.vtu`, `.vtp`, `.vtm` and their parallel
-headers) are read with VTK's readers. Anything else goes through the reader ParaView
-chooses for that file name, so formats ParaView opens (legacy VTK, NetCDF, HDF5,
-Exodus, ...) can be watched too.
+headers) are read with VTK's readers, and NetCDF files (`.nc`, `.nc4`, `.ncdf`,
+`.cdf`) with VTK's CF-convention reader (ParaView 6.2 would pick its EAM reader
+for any `.nc`). Anything else goes through the reader ParaView chooses for that
+file name, so formats ParaView opens (legacy VTK, HDF5, Exodus, ...) can be
+watched too. A file that holds several times (a `.pvd`, an Exodus file) is
+read at its first time, and that time is given to Catalyst.
 
-The data is described to Catalyst as Conduit Mesh Blueprint without copying the
-field arrays: image data, rectilinear, structured and unstructured grids and poly
+The data is described to Catalyst as Conduit Mesh Blueprint without copying
+single-component field arrays (multi-component arrays, bit arrays and point
+coordinates are copied, one array per component): image data, rectilinear, structured and unstructured grids and poly
 data (mixed linear cell shapes; pixels and voxels as quads and hexahedra; points
 without cells, such as particles, as a point mesh, and a one-point grid as one
 vertex; multi-component, 64-bit integer and bit arrays).
@@ -212,7 +218,7 @@ With `--perf-dir D`, Inshimtu writes `D/inshimtu_timers/`:
   ends normally reports every rank's finalize and step log, not only rank 0's.
   `finalized` says that `catalyst_finalize` returned success; ParaView logs an error raised in a script's own
   `catalyst_finalize` and still returns success, so look for those in the log;
-* `steps/rank_NNNNN.jsonl`: one line per file per rank, in seconds: `read`,
+* `steps/rank_NNNNN.jsonl`: one line per processed file per rank, in seconds: `read`,
   `wrap` (describing the data), `execute` (Catalyst), `delete`, and on rank 0
   only (other nodes' clocks differ) `wait_ready` (first seen until complete) and
   `lag` (first seen until done). Each line carries the `run_id` too.
@@ -357,7 +363,9 @@ Catalyst 2.1 built with Python bindings.
 * A piece that is not a regular file (a FIFO, a device) keeps its step waiting: it
   is never opened.
 * A point array and a cell array with the same name: the cell array is passed as `<name>_cell`.
-  A `/` in an array or block name becomes `_`.
+  A `/` in an array name becomes `_`; in a block name, every character other
+  than letters, digits, `_`, `.` and `-` does. Arrays without a name, string
+  arrays and the data set's field data (other than its time) are not passed.
 * If one rank hits an unexpected error, all ranks stop (`MPI_Abort`) rather than wait.
 * Inshimtu holds one step in memory at a time, to leave room for the simulation:
   the previous step's data is released before the next file is read. Catalyst sees

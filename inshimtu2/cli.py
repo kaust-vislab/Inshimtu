@@ -247,13 +247,18 @@ def _run(a, comm):
     # other ranks follow its broadcasts; the summary and exit status are its)
     sched = (Schedule(replay=a.replay, policy=Policy(a.policy, a.every),
                       drain_timeout=a.drain_timeout) if rank == 0 else None)
+    if sched is not None and hasattr(watcher, "found"):
+        sched.discoveries = watcher          # which generations a failure covers
 
     def cleanup(it, needed):
         """--delete, rank 0: who else needs which file is asked for each one
         (headers may come or change during the cleanup too); only headers
         there then, so one under a name this run deleted is a replacement,
         and protects too."""
-        if deletion.delete(it, a.watch, deletion.Keep(needed=needed, waiting=watcher.pending(),
+        if deletion.delete(it, a.watch, deletion.Keep(needed=needed,
+                                                       # found and not handed out, or
+                                                       # rewritten since: not processed
+                                                       waiting=watcher.pending() + list(sched.deferred),
                                                        owners=watcher.piece_owners,
                                                        header=it.path)):
             # removed: a file there before the next scan is new, even if it

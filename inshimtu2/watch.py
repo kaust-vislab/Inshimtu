@@ -39,6 +39,7 @@ class Item:
     time: float | None = None
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
+    found: int = 0                   # its discovery's number (Watcher.found; 0: not known)
     pieces: list = field(default_factory=list)
     stats: dict = field(default_factory=dict)   # path -> file_generation() when handed out
 
@@ -211,11 +212,13 @@ def xml_complete(path):
 
 def _complete(f):
     """Whether a file's own content says it is complete: VTK XML (its closing
-    tag) and legacy VTK (every section whole); other formats cannot say."""
+    tag) and legacy VTK (every section whole); other formats cannot say.
+    ``legacy.UNTERMINATED``: maybe (see there)."""
     if f.endswith(XML_SUFFIXES):
         return xml_complete(f)
     if f.endswith(".vtk"):
-        return legacy.complete(f) is not False
+        verdict = legacy.complete(f)
+        return verdict if verdict == legacy.UNTERMINATED else verdict is not False
     return True
 
 
@@ -232,6 +235,11 @@ class Watcher:
         self.done = {}               # path -> generation (header and pieces) when handed out
         self.last_discovery = None   # when a new (or rewritten) matching file was last found
         self._first_seen = {}
+        # discoveries are numbered: what a failure counted covers the ones
+        # found up to then (Schedule), and a later one is a new input
+        self.found = 0
+        self._found_no = {}          # path -> the number of its current discovery
+        self.vanished_found = {}     # path -> that number, for what vanished() reported
         self._pending = set()        # found, not handed out yet (see vanished())
         self._last = {}              # path -> signature at the previous scan
         self._changed_at = {}        # path -> when we last saw that signature change
@@ -351,9 +359,15 @@ class Watcher:
         try:
             pieces, sig = self._snapshot(path)
             files = [path] + pieces
+            settle = self.settle
             for f in files:
-                if not _complete(f):
+                ok = _complete(f)
+                if not ok:
                     return False, pieces, sig
+                if ok == legacy.UNTERMINATED:
+                    # its last value may still be being written: unchanged a
+                    # while by our clock first (a marker says it is finished)
+                    settle = max(settle, legacy.UNTERMINATED_SETTLE)
             if self.marker:
                 return self._marker_ok(path, step, files), pieces, sig
         except (OSError, ValueError):
@@ -366,7 +380,7 @@ class Watcher:
             self._last[path] = sig
             self._changed_at[path] = self.clock()
             return False, pieces, sig
-        return self.clock() - self._changed_at[path] >= self.settle, pieces, sig
+        return self.clock() - self._changed_at[path] >= settle, pieces, sig
 
     def scan(self, *, force=False):
         """Return newly ready items, sorted by step. ``force`` skips the
@@ -382,6 +396,8 @@ class Watcher:
             if path not in self._first_seen:
                 self._first_seen[path] = now
                 self.last_discovery = now
+                self.found += 1
+                self._found_no[path] = self.found
             self._pending.add(path)
             step = self._step(m, path)
             if force:
@@ -410,6 +426,7 @@ class Watcher:
                               # when it passed, not when the scan began: a
                               # drain's deadline is judged by this
                               first_seen=self._first_seen[path], ready_at=self.clock(),
+                              found=self._found_no.get(path, 0),
                               pieces=pieces,
                               stats=handed))
         ready.sort(key=lambda it: (it.step, it.path))
@@ -581,6 +598,10 @@ class Watcher:
         was is another generation, which deleting never removes)."""
         return list(self._pending)
 
+    def found_no(self, path):
+        """The number of the discovery of what is at ``path`` now (0: none)."""
+        return self._found_no.get(path, 0)
+
     def waiting_steps(self):
         """The steps of the files that match but are not ready yet."""
         return [self._step(m, p) for p, m in self._matches()]
@@ -593,6 +614,7 @@ class Watcher:
         gone = sorted(p for p in self._pending if not os.path.isfile(p))
         for p in gone:
             self._pending.discard(p)
+            self.vanished_found[p] = self._found_no.pop(p, 0)
             self._first_seen.pop(p, None)
             self._arrival_step.pop(p, None)  # a later file there is a new arrival
             self._last.pop(p, None)

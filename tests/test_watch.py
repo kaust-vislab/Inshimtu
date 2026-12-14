@@ -880,3 +880,18 @@ def test_a_directory_that_cannot_be_read_keeps_everything(tmp_path):
     finally:
         hidden.chmod(0o755)
     assert owners.get(watch_mod.UNREADABLE) == {str(hidden)}
+
+
+def test_a_legacy_file_without_its_final_newline_is_read_once_it_stays_unchanged(tmp_path):
+    """All its values are there, but the last one may still be being written
+    ("0." of "0.5"): read once unchanged for UNTERMINATED_SETTLE by our clock."""
+    from inshimtu2 import legacy
+    clock = Clock()
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vtk", clock=clock)
+    write(tmp_path / "s_1.vtk", "# vtk DataFile Version 4.2\nt\nASCII\nDATASET POLYDATA\n"
+          "POINTS 1 float\n0 0 0.5", mtime=clock.t)
+    assert w.scan() == []
+    clock.t += legacy.UNTERMINATED_SETTLE - 0.5
+    assert w.scan() == []
+    clock.t += 1
+    assert [i.step for i in w.scan()] == [1]

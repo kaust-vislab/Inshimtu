@@ -115,8 +115,16 @@ def test_a_file_cut_anywhere_inside_a_section_is_incomplete(written, tmp_path):
         data = f.read_bytes()
         for p in range(0, len(data), max(1, len(data) // 300)):
             cut.write_bytes(data[:p])
-            if not _at_a_section_boundary(data, p):
-                assert legacy.complete(str(cut)) is False, (f.name, p, data[max(0, p - 30):p + 10])
+            if _at_a_section_boundary(data, p):
+                continue
+            got = legacy.complete(str(cut))
+            # a cut is never complete; one inside the last value of a section
+            # (ASCII "0." of "0.5") looks like a file without its final
+            # newline: unterminated, which the watcher waits on (UNTERMINATED_SETTLE)
+            where = (f.name, p, data[max(0, p - 30):p + 10])
+            assert got is not True, where
+            if got is not False:
+                assert got == legacy.UNTERMINATED and not data[:p].endswith(b"\n"), where
 
 
 def test_a_legacy_file_waits_until_it_is_complete(tmp_path):
