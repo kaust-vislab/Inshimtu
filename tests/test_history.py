@@ -1,6 +1,6 @@
 """Inputs with a history: a name that vanished before, an input that failed
 and is a piece of another step, files there before the watch started. Real
-Watcher and Schedule in-process; Catalyst and the reader are
+Watcher, Schedule and deletion code in-process; Catalyst and the reader are
 replaced (as in test_counted_once.py)."""
 import json
 import os
@@ -43,6 +43,12 @@ def _replace(path, text=XML + " "):
     with open(tmp, "w") as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def _header(pieces):
+    return ('<?xml version="1.0"?>\n<VTKFile type="PImageData"><PImageData>'
+            + "".join(f'<Piece Source="{p}"/>' for p in pieces)
+            + "</PImageData></VTKFile>\n")
 
 
 def _run(monkeypatch, watcher_cls, args, on_read=None):
@@ -129,6 +135,67 @@ def test_a_rewritten_hand_off_that_disappears_counts_even_after_an_earlier_vanis
     outcomes = [o for o in sched.outcomes if o[1] == str(s1)]
     # gen A (vanished) and gen B (handed out, rewritten, gone): two inputs
     assert len(outcomes) == 2, outcomes
+
+
+# -- --delete keeps an input that was not processed, as a piece too ---------
+
+
+def test_delete_keeps_a_piece_that_is_an_input_failed_for_the_deadline(tmp_path, monkeypatch):
+    """--pattern takes both the header h_1.pvti and its piece p_2.vti. The
+    drain has begun (done file) and p_9.vti keeps it open. In the next scan
+    h_1 passes readiness before the deadline and p_2 after it (a scan that
+    crosses the deadline), p_2 as a file the watcher saw complete only then.
+    p_2 is counted failed ("became complete after the drain's deadline: not
+    processed"); h_1's cleanup must not delete it: README Deleting says a
+    piece that is itself an input not processed is kept. One clock, the
+    test's, for the run and the watcher: a pause of the machine changes
+    nothing."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    done = tmp_path / "done"
+    h1, p2, p9 = w_dir / "h_1.pvti", w_dir / "p_2.vti", w_dir / "p_9.vti"
+    state = {"scans": 0}
+
+    class Clock:
+        t = 1000.0
+
+        def time(self):
+            return self.t
+
+        def sleep(self, s):
+            self.t += s
+    clock = Clock()
+    monkeypatch.setattr(cli, "time", clock)
+
+    class W(Watcher):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **dict(kw, clock=clock.time))
+
+        def scan(self, force=False):
+            state["scans"] += 1
+            if state["scans"] == 1:
+                _write(p2)
+                _write(h1, _header(["p_2.vti"]))
+                _write(p9, CUT)                  # never completes: the drain stays open
+                done.write_text("")
+            items = super().scan(force=force)
+            for it in items:
+                if state["scans"] == 2 and it.path == str(p2):
+                    it.complete_at = it.ready_at     # seen complete only in this scan
+            return items
+
+        def _is_ready(self, path, step, now):
+            if state["scans"] == 2 and path == str(p2):
+                clock.t += 0.6                   # h_1 passed; the deadline passes now
+            return super()._is_ready(path, step, now)
+
+    rc, sched, executed = _run(monkeypatch, W, [
+        "--watch", str(w_dir), "--pattern", r"[hp]_(?P<step>\d+)\.p?vti", "--done", str(done),
+        "--drain-timeout", "0.3", "--delete", "--poll", "0.01"])
+    assert executed == [1]                       # h_1 was visualized
+    p2_out = [o for o in sched.outcomes if o[1] == str(p2)]
+    assert [o[0] for o in p2_out] == ["failed"], p2_out    # p_2, as an input: not processed
+    assert p2.exists(), "an input counted as not processed was deleted (as h_1's piece)"
 
 
 # -- files there at the start are not arrivals --------------------------------
@@ -241,3 +308,78 @@ def test_complete_file_written_before_done_is_processed(tmp_path, monkeypatch):
     # s_3 was complete before done.flag appeared: it must be processed
     assert executed == [1, 2, 3], (executed, summ)
     assert rc == 0, summ
+
+
+# -- an input no scan has found yet is not deleted as a piece -----------------
+
+
+def test_a_piece_that_is_an_input_not_found_yet_is_kept(tmp_path, monkeypatch):
+    """--pattern takes the header h_1.pvti and its piece p_2.vti. The first
+    scan listed the directory before p_2 was there; h_1 then passed (p_2 was
+    complete by its check). h_1's cleanup must keep p_2: no scan has found
+    it as an input yet, and the next one does."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    h1, p2 = w_dir / "h_1.pvti", w_dir / "p_2.vti"
+    _write(p2)
+    _write(h1, _header(["p_2.vti"]))
+    state = {"lists": 0}
+
+    class W(Watcher):
+        def _candidates(self, recursive=None):
+            state["lists"] += 1
+            for path, name in super()._candidates(recursive):
+                if state["lists"] <= 2 and name == "p_2.vti":
+                    continue                     # not there yet when listed
+                yield path, name
+
+    rc, sched, executed = _run(monkeypatch, W, [
+        "--watch", str(w_dir), "--pattern", r"[hp]_(?P<step>\d+)\.p?vti", "--existing",
+        "--replay", "--delete"])
+    assert executed == [1, 2], (executed, sched.outcomes)
+
+
+def test_a_nested_header_another_step_names_keeps_its_pieces(tmp_path, monkeypatch):
+    """step-1.vtm and step-2.vtm both name mesh.pvti (a static mesh block),
+    which names m0.vti; step 2 also waits for b2.vti, never written. Step 1's
+    cleanup keeps mesh.pvti (step 2 names it), and so m0.vti: mesh.pvti,
+    kept, still names it."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+
+    def vtm(*files):
+        return ('<?xml version="1.0"?>\n<VTKFile type="vtkMultiBlockDataSet"><vtkMultiBlockDataSet>'
+                + "".join(f'<DataSet index="{i}" file="{f}"/>' for i, f in enumerate(files))
+                + "</vtkMultiBlockDataSet></VTKFile>\n")
+    _write(w_dir / "m0.vti")
+    _write(w_dir / "mesh.pvti", _header(["m0.vti"]))
+    _write(w_dir / "step-1.vtm", vtm("mesh.pvti"))
+    _write(w_dir / "step-2.vtm", vtm("mesh.pvti", "b2.vti"))
+    rc, sched, executed = _run(monkeypatch, Watcher, [
+        "--watch", str(w_dir), "--pattern", r"step-(?P<step>\d+)\.vtm", "--existing",
+        "--replay", "--delete", "--drain-timeout", "0.2"])
+    assert executed == [1]
+    assert not (w_dir / "step-1.vtm").exists()
+    assert (w_dir / "mesh.pvti").exists() and (w_dir / "m0.vti").exists()
+
+
+def test_a_skipped_input_that_a_picked_header_names_stays_while_a_later_pick_fails(
+        tmp_path, monkeypatch):
+    """--policy every:2 --delete: steps h_1.pvti (naming p_2.vti), p_2.vti and
+    s_3.vti; steps 1 and 3 are picked, 2 skipped. Step 1's cleanup must not
+    delete p_2.vti as its piece: step 3, picked over it, then fails, and a
+    skipped file goes only once the steps picked over it ran."""
+    w_dir = tmp_path / "w"
+    w_dir.mkdir()
+    _write(w_dir / "p_2.vti")
+    _write(w_dir / "h_1.pvti", _header(["p_2.vti"]))
+    _write(w_dir / "s_3.vti")
+
+    def on_read(path):
+        if path.endswith("s_3.vti"):
+            raise OSError("cannot read s_3.vti")
+    rc, sched, executed = _run(monkeypatch, Watcher, [
+        "--watch", str(w_dir), "--pattern", r"[hps]_(?P<step>\d+)\.p?vti", "--existing",
+        "--replay", "--policy", "every:2", "--delete"], on_read=on_read)
+    assert executed == [1], (executed, sched.outcomes)
+    assert (w_dir / "p_2.vti").exists()

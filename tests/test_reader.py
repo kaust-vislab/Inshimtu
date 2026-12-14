@@ -157,7 +157,7 @@ def test_every_xml_suffix_has_a_reader(suffix):
 
 def test_a_vtm_naming_a_pvti_block_is_a_read_error(tmp_path):
     """VTK (ParaView 6.2.1's) has no reader for a .pvti inside a .vtm: the
-    step is a read error (it fails), not data
+    step is a read error (it fails, and --delete keeps its files), not data
     with a block missing (README)."""
     import shutil
     from inshimtu2.reader import read

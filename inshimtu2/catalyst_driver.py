@@ -16,7 +16,8 @@ class MissingBindings(SetupError):
 
 class ScriptNotLoaded(SetupError):
     """A Catalyst script was not registered: ParaView skips a script it cannot
-    find with only a warning, and every step would then "succeed" without it."""
+    find with only a warning, and every step would then "succeed" without it
+    (and --delete remove what it never visualized)."""
 
 
 def _import_catalyst():
@@ -97,9 +98,9 @@ class Driver:
         if comm is not None:
             node["catalyst/mpi_comm"] = comm.py2f()
         # Catalyst 2.1 can run steps in the background (CATALYST_ASYNC_ENABLED):
-        # execute would then return before the scripts ran, and a step would
-        # count as processed before a script failed on it. This setting takes
-        # precedence over the environment; Catalyst 2.0 ignores it.
+        # execute would then return before the scripts ran, and --delete could
+        # remove a file a script later fails on. This setting takes precedence
+        # over the environment; Catalyst 2.0 ignores it.
         node["catalyst/async/enabled"] = 0
         scripts = [os.path.abspath(s) for s in scripts]
         before = [_identity(s) for s in scripts]

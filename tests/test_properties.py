@@ -1,11 +1,16 @@
 """Property tests: random sequences of what a simulation (or anyone) does to
 the watched directory, at every point of a real run, and the promises that
-must hold whatever the sequence: every input that was there to be found ends
-exactly once (processed, skipped by the policy, or reported as failed).
+must hold whatever the sequence:
 
-The run is the real one (watcher, schedule), in-process, with Catalyst and
-the reader replaced; the world acts before each scan, during each read and
-each Catalyst call. Set INSHIMTU_PROPERTY_EXAMPLES for a longer search.
+1. no file is deleted that a header in the directory names;
+2. only a generation that was processed (or skipped by the policy) is deleted;
+3. every input that was there to be found ends exactly once: processed,
+   skipped by the policy, or reported as failed.
+
+The run is the real one (watcher, schedule, deletion), in-process, with
+Catalyst and the reader replaced; the world acts before each scan, during
+each read and each Catalyst call, and between a deletion's checks and its
+claim. Set INSHIMTU_PROPERTY_EXAMPLES for a longer search.
 """
 import os
 import shutil
@@ -16,11 +21,12 @@ import time
 import pytest
 
 hypothesis = pytest.importorskip("hypothesis")
-from hypothesis import HealthCheck, event, given, settings  # noqa: E402
+from hypothesis import HealthCheck, event, example, given, settings  # noqa: E402
 from hypothesis import strategies as st  # noqa: E402
 
-from inshimtu2 import cli  # noqa: E402
-from inshimtu2.watch import PARALLEL_SUFFIXES, Watcher, file_generation, piece_files  # noqa: E402
+from inshimtu2 import cli, deletion  # noqa: E402
+from inshimtu2.watch import (COLLECTION_SUFFIXES, PARALLEL_SUFFIXES, RESERVED, Watcher,  # noqa: E402
+                             file_generation, piece_files)
 
 EXAMPLES = int(os.environ.get("INSHIMTU_PROPERTY_EXAMPLES", "60"))
 XML = '<?xml version="1.0"?>\n<VTKFile type="ImageData"><ImageData></ImageData></VTKFile>\n'
@@ -82,15 +88,16 @@ class World:
         self.uncovered = {}      # input path -> generations written and not yet accounted for
         self.seen = set()        # serials of generations there when a scan ran
         # input path -> its last generation, while it is missing, and whether
-        # the run can know it went (missing at a scan): only
+        # the run can know it went (deleted by it, or missing at a scan): only
         # then is a file there later with the same stat a new one to it
         self.gone = {}
         # input path -> the generation the watcher last handed out, while it
         # holds it as done (a scan that finds it changed finds a new input)
         self.handed = {}
         self.history = {}        # input path -> every generation it had, in order
+        self.deletable = set()   # (path, generation) of files processed or skipped
         self.violations = []
-        self.counts = dict(processed=0, skipped=0, failed=0, signal=0, acts=0)
+        self.counts = dict(processed=0, skipped=0, failed=0, deleted=0, signal=0, acts=0)
         self.done = os.path.join(root, "..", os.path.basename(root) + ".done")
 
     def path(self, name):
@@ -161,8 +168,8 @@ class World:
             return None
         sig = []
         try:
-            pieces = piece_files(f) if f.endswith(PARALLEL_SUFFIXES) else []
-        except (OSError, ValueError):            # (not complete yet: its own stat tells)
+            pieces = piece_files(f, partial=True) if f.endswith(PARALLEL_SUFFIXES) else []
+        except OSError:
             pieces = []
         for p in pieces:
             try:
@@ -237,6 +244,9 @@ class World:
             # read); the newest of equal values (a freed inode reused within
             # one mtime tick looks the same as before: it is the later file)
             self.uncovered[path] = left[at[-1] + 1:]
+            if kind != "failed":                 # never what was not visualized
+                self.deletable.update((os.path.abspath(p), gen)
+                                      for p, gen in it.stats.items())
         else:
             if not left:
                 self.violations.append(f"failed {path}: nothing left to account for (counted twice?)")
@@ -250,12 +260,51 @@ class World:
                 self.violations.append(f"{f}: {len(missed)} generation(s) found by a scan and never "
                                        "accounted for")
 
+    # -- deletion ---------------------------------------------------------
+
+    def named_now(self):
+        """Real paths the headers in the directory name now."""
+        named = {}
+        for d, _dirs, names in os.walk(self.root):
+            for n in names:
+                if n.endswith(PARALLEL_SUFFIXES + COLLECTION_SUFFIXES) and not RESERVED.search(n):
+                    h = os.path.join(d, n)
+                    try:
+                        if not os.path.isfile(h):
+                            continue
+                        for p in piece_files(h, partial=True):
+                            named.setdefault(os.path.realpath(p), h)
+                    except OSError:
+                        pass
+        return named
+
+    def unlinking(self, at, name):
+        st_ = os.stat(name, dir_fd=at.fd, follow_symlinks=False)
+        if st_.st_nlink > 1:
+            return                                   # (a claim linked back: no data goes)
+        self.counts["deleted"] += 1
+        m = deletion.CLAIM.fullmatch(name)
+        orig = m.group(1) if m else name
+        path = os.path.abspath(at.show(orig) if at.fd is not None else orig)
+        gen = file_generation(name, dir_fd=at.fd)
+        if (path, gen) not in self.deletable:
+            self.violations.append(f"deleted {path}: not a generation that was processed or skipped"
+                                   f" ({gen}; processed or skipped: {sorted(self.deletable)})")
+        if self.gens.get(path) is not None:
+            # the run deleted it: a file put there later is a new one to it
+            self.gone[path] = (self.gens[path], True)
+            self.gens[path] = None
+        by = self.named_now().get(os.path.realpath(path))
+        if by is not None:
+            self.violations.append(f"deleted {path}: {by} names it")
+
+
 def run_world(script, mode, policy, settle=0.0):
     root = tempfile.mkdtemp(prefix="inshimtu-prop-")
     try:
         w = World(root, script)
         w.act("start")                                    # what is there before the run
-        args = ["--watch", root, "--pattern", PATTERN, "--script", __file__,
+        args = ["--watch", root, "--pattern", PATTERN, "--script", __file__, "--delete",
                 "--poll", "0.005", "--drain-timeout", "0.05", "--quiet", "--settle", str(settle)]
         args += ["--replay"] if mode == "replay" else ["--existing", "--done", w.done]
         if policy == "latest":
@@ -335,16 +384,29 @@ def run_world(script, mode, policy, settle=0.0):
                     w.outcome("skipped", it.path, it)
                 return p
 
+        real_take, real_unlink = deletion._take, deletion._unlink
+
+        def take(f, claim, at=deletion.HERE):
+            w.act("before a claim")
+            return real_take(f, claim, at)
+
+        def unlink(at, name):
+            w.unlinking(at, name)
+            return real_unlink(at, name)
+
         before = signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        saved = (cli.Watcher, cli.Driver, cli.read, cli.Schedule, cli._comm)
+        saved = (cli.Watcher, cli.Driver, cli.read, cli.Schedule, cli._comm, deletion._take,
+                 deletion._unlink)
         cli.Watcher, cli.Driver, cli.read, cli.Schedule = World_Watcher, Driver, read, Recorded
         cli._comm = lambda mode: None
+        deletion._take, deletion._unlink = take, unlink
         try:
             t0 = time.time()
             cli.main(args)
             assert time.time() - t0 < 60, "the run did not end"
         finally:
-            (cli.Watcher, cli.Driver, cli.read, cli.Schedule, cli._comm) = saved
+            (cli.Watcher, cli.Driver, cli.read, cli.Schedule, cli._comm, deletion._take,
+             deletion._unlink) = saved
             signal.signal(signal.SIGTERM, before)
         w.check_end()
         return w
@@ -357,6 +419,17 @@ def run_world(script, mode, policy, settle=0.0):
             pass
 
 
+# a header replaced just before its claim, with --replay: the claim's
+# check took the step's own header for an input no scan had found
+@example(script=[[("write", "p_a.vti", True), ("write", "p_a.vti", True)], [],
+                 [("link", "p_a.vti", "p_b.vti"), ("replace", "s_3.vti", True)],
+                 [("write", "s_1.vti", True), ("write", "p_a.vti", True)],
+                 [("replace", "sub/p_c.vti", True), ("header", "h_5.pvti", ["p_b.vti"], True, True)],
+                 [],
+                 [("replace", "sub/p_c.vti", True), ("header", "h_5.pvti", ["p_b.vti"], True, True)],
+                 [], [],
+                 [("write", "s_1.vti", True), ("header", "h_5.pvti", ["p_b.vti"], True, True)]],
+         mode="replay", policy="all", settle=0.0)
 @settings(max_examples=EXAMPLES, deadline=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 @given(script=st.lists(st.lists(actions, max_size=2), min_size=1, max_size=25),
@@ -367,3 +440,32 @@ def test_whatever_happens_to_the_directory_the_promises_hold(script, mode, polic
     for what, n in sorted(w.counts.items()):
         event(f"{what}: {'none' if n == 0 else '1' if n == 1 else 'several'}")
     assert not w.violations, "\n".join(w.violations + [f"{a}: {b}" for a, b in w.log])
+
+
+# -- the decisions themselves ------------------------------------------------
+
+gens = st.one_of(st.none(), st.tuples(st.integers(0, 2)))
+
+
+@given(handed=gens, now=gens, role=st.sampled_from([deletion.INPUT, deletion.PIECE]),
+       stopped=st.sampled_from([None, "why"]), header_removed=st.booleans(),
+       header_back=st.booleans(), pieces_same=st.booleans(), in_tree=st.booleans(),
+       same_place=st.booleans(), moved=st.booleans(), needed=st.booleans(),
+       waiting=st.booleans(), named=st.booleans(), unreadable=st.booleans())
+def test_a_file_is_deleted_only_when_every_condition_holds(
+        handed, now, role, stopped, header_removed, header_back, pieces_same, in_tree,
+        same_place, moved, needed, waiting, named, unreadable):
+    seen = deletion.Seen(generation=now, in_tree=in_tree, same_place=same_place, moved=moved,
+                         needed=needed, waiting=waiting,
+                         named_by=frozenset({"h"}) if named else frozenset(),
+                         unreadable=frozenset({"d"}) if unreadable else frozenset())
+    v = deletion.verdict(handed, seen, role=role, stopped=stopped, header_removed=header_removed,
+                         header_back=header_back, pieces_same=pieces_same)
+    if v.action == deletion.DELETE:
+        assert stopped is None and handed is not None and now == handed
+        assert in_tree and same_place and not moved
+        assert not (needed or waiting or named or unreadable)
+        assert role == deletion.INPUT and pieces_same or (
+            role == deletion.PIECE and header_removed and not header_back)
+    if now is None and v.action != deletion.KEEP:
+        assert v.action == deletion.GONE
