@@ -39,6 +39,9 @@ class Item:
     time: float | None = None
     first_seen: float = 0.0          # wall time the name was first matched
     ready_at: float = 0.0            # wall time it was found ready
+    # wall time this generation was first seen complete (then settled
+    # unchanged until ready_at); 0: not known (ready_at stands for it)
+    complete_at: float = 0.0
     found: int = 0                   # its discovery's number (Watcher.found; 0: not known)
     at_start: bool = False           # there when the watch started (--existing): not an arrival
     pieces: list = field(default_factory=list)
@@ -430,13 +433,15 @@ class Watcher:
             self.done[path] = (handed[path], pieces, tuple(handed[f] for f in pieces))
             self._pending.discard(path)
             self._last.pop(path, None)
-            self._changed_at.pop(path, None)
+            ready_at = self.clock()
+            complete_at = self._changed_at.pop(path, ready_at)
             if path in self._marker_seen:
                 self._marker_used[path] = self._marker_seen.pop(path)
             ready.append(Item(path=path, step=step, time=_number(m.groupdict().get("time")),
                               # when it passed, not when the scan began: a
                               # drain's deadline is judged by this
-                              first_seen=self._first_seen[path], ready_at=self.clock(),
+                              first_seen=self._first_seen[path], ready_at=ready_at,
+                              complete_at=complete_at,
                               found=self._found_no.get(path, 0),
                               at_start=path in self._found_at_start,
                               pieces=pieces,

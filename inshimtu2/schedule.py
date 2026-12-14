@@ -188,18 +188,17 @@ class Schedule:
                 self._fail(q, f"{_name(q)} not processed: stopped by a signal")
             self.held = []
             p.finished = True
-        # the drain's deadline passed before this scan (a long step): files
-        # that become ready now are too late, as the deadline would have found
-        # them incomplete
-        expired = self.reason is not None and self.drain_until is not None and now() >= self.drain_until
+        scanned_at = now()
         ready = [] if p.finished else scan()
         if self.reason is not None and self.drain_until is not None and ready:
-            # a hand-off that passed readiness after the deadline (the whole
-            # scan, if it began after it; else by when each file was found
-            # ready), a new generation of a held step too (the held one,
-            # replaced, is not run: this counts for it)
+            # a hand-off first seen complete after the deadline is too late (a
+            # new generation of a held step too: the held one, replaced, is
+            # not run; this counts for it). One complete before it is not,
+            # though a long batch kept the scan that hands it out until after
+            # the deadline: the drain waits for files still being written,
+            # not for Catalyst
             late = [it for it in ready if it.path not in self.rejected
-                    and (expired or it.ready_at >= self.drain_until)]
+                    and _complete_at(it, scanned_at) >= self.drain_until]
             for it in late:
                 self.rejected.add(it.path)
                 self._fail(it.path, f"{_name(it.path)} became complete after the drain's deadline: "
@@ -340,3 +339,9 @@ class Schedule:
             self.held = sorted(list(rest[1:]) + self.held, key=lambda x: (x.step, x.path))
             return True
         return False
+
+
+def _complete_at(it, scanned_at):
+    """When ``it`` was first seen complete; not known: when it was found
+    ready; not known either: the scan that found it."""
+    return getattr(it, "complete_at", 0.0) or getattr(it, "ready_at", 0.0) or scanned_at

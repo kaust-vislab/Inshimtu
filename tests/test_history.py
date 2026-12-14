@@ -2,6 +2,7 @@
 and is a piece of another step, files there before the watch started. Real
 Watcher, Schedule and deletion code in-process; Catalyst and the reader are
 replaced (as in test_counted_once.py)."""
+import json
 import os
 import signal
 import stat
@@ -9,7 +10,7 @@ import time
 
 import pytest
 
-from inshimtu2 import cli
+from inshimtu2 import cli, watch
 from inshimtu2.watch import Watcher
 
 XML = '<?xml version="1.0"?>\n<VTKFile type="ImageData"><ImageData></ImageData></VTKFile>\n'
@@ -143,9 +144,10 @@ def test_delete_keeps_a_piece_that_is_an_input_failed_for_the_deadline(tmp_path,
     """--pattern takes both the header h_1.pvti and its piece p_2.vti. The
     drain has begun (done file) and p_9.vti keeps it open. In the next scan
     h_1 passes readiness before the deadline and p_2 after it (a scan that
-    crosses the deadline). p_2 is counted failed ("became complete after the
-    drain's deadline: not processed"), yet h_1's cleanup deletes it: README
-    Deleting says a piece that is itself an input not processed yet is kept."""
+    crosses the deadline), p_2 as a file the watcher saw complete only then.
+    p_2 is counted failed ("became complete after the drain's deadline: not
+    processed"); h_1's cleanup must not delete it: README Deleting says a
+    piece that is itself an input not processed is kept."""
     w_dir = tmp_path / "w"
     w_dir.mkdir()
     done = tmp_path / "done"
@@ -160,7 +162,11 @@ def test_delete_keeps_a_piece_that_is_an_input_failed_for_the_deadline(tmp_path,
                 _write(h1, _header(["p_2.vti"]))
                 _write(p9, CUT)                  # never completes: the drain stays open
                 done.write_text("")
-            return super().scan(force=force)
+            items = super().scan(force=force)
+            for it in items:
+                if state["scans"] == 2 and it.path == str(p2):
+                    it.complete_at = it.ready_at     # seen complete only in this scan
+            return items
 
         def _is_ready(self, path, step, now):
             if state["scans"] == 2 and path == str(p2):
@@ -220,3 +226,69 @@ def test_slurm_step_not_started_is_waited_for_with_existing_files(tmp_path, monk
         "--slurm-job", "123.4", "--done", str(done), "--drain-timeout", "5"])
     assert sched.reason.startswith("done file"), sched.reason
     assert executed == [1]
+
+
+# -- a long batch at the stop does not make finished files late ---------------
+
+_XML = '<?xml version="1.0"?>\n<VTKFile type="ImageData"><ImageData></ImageData></VTKFile>\n'
+
+
+class _Data:
+    def IsA(self, name):
+        return False
+
+    def GetFieldData(self):
+        return None
+
+
+def test_complete_file_written_before_done_is_processed(tmp_path, monkeypatch):
+    """A file written completely before the stop, handed out only after a
+    batch longer than --drain-timeout: processed, not "too late"."""
+    w = tmp_path / "w"
+    w.mkdir()
+    done = tmp_path / "done.flag"
+    executed = []
+
+    class Driver:
+        implementation_path = None
+
+        def __init__(self, *a, **kw):
+            pass
+
+        def execute(self, step, t, data, **kw):
+            executed.append(step)
+            time.sleep(0.4)                  # Catalyst slower than the simulation
+            return 0.0, 0.0
+
+        def release(self):
+            pass
+
+        def finalize(self):
+            pass
+
+    scans = {"n": 0}
+    real_scan = watch.Watcher.scan
+
+    def scan(self, **kw):
+        scans["n"] += 1
+        if scans["n"] == 1:
+            (w / "s_1.vti").write_text(_XML)
+            (w / "s_2.vti").write_text(_XML)
+        elif scans["n"] == 2:
+            # the simulation's last step, complete, then it ends
+            (w / "s_3.vti").write_text(_XML)
+            done.write_text("x")
+        return real_scan(self, **kw)
+
+    monkeypatch.setattr(watch.Watcher, "scan", scan)
+    monkeypatch.setattr(cli, "_comm", lambda mode: None)
+    monkeypatch.setattr(cli, "Driver", Driver)
+    monkeypatch.setattr(cli, "read", lambda path, rank=0, size=1: _Data())
+    perf = tmp_path / "perf"
+    rc = cli.main(["--watch", str(w), "--pattern", r"s_(\d+)\.vti", "--script", __file__,
+                   "--poll", "0.02", "--done", str(done), "--drain-timeout", "0.5",
+                   "--perf-dir", str(perf)])
+    summ = json.load(open(perf / "inshimtu_timers" / "summary.json"))
+    # s_3 was complete before done.flag appeared: it must be processed
+    assert executed == [1, 2, 3], (executed, summ)
+    assert rc == 0, summ
