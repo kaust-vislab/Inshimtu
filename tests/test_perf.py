@@ -15,6 +15,9 @@ def logs():
     yield made
     for log in made:
         log.close_steps()
+        if log._lock is not None:
+            log._lock.close()
+        log._close_tree()
 
 def test_logs_of_ranks_an_earlier_run_had_are_removed(tmp_path):
     steps = tmp_path / "inshimtu_timers" / "steps"
@@ -122,7 +125,6 @@ def test_a_second_launch_with_the_same_perf_dir_is_refused(tmp_path):
 
 def test_a_lock_that_cannot_be_opened_stops_every_rank(tmp_path, monkeypatch):
     """Rank 0's failure is shared, not raised before the others hear of it."""
-    import builtins
     heard = []
 
     class Comm:
@@ -132,13 +134,105 @@ def test_a_lock_that_cannot_be_opened_stops_every_rank(tmp_path, monkeypatch):
 
         def Barrier(self):
             pass
-    real = builtins.open
+    import os
+    from inshimtu2 import perf
+    real = os.open
 
     def no_lock(path, *a, **kw):
         if str(path).endswith("lock"):
             raise PermissionError(13, "denied", path)
         return real(path, *a, **kw)
-    monkeypatch.setattr(builtins, "open", no_lock)
+    monkeypatch.setattr(perf.os, "open", no_lock)
     with pytest.raises(RuntimeError, match="cannot open"):
         PerfLog(str(tmp_path), rank=0, size=2, comm=Comm())
     assert heard and "cannot open" in heard[0][0]
+
+
+# -- no write goes through a link in the timing tree -------------------------
+
+
+def _planted(tmp_path, mode=0o777):
+    """A timing tree others can write, where they left links (soft and hard)
+    to a file of this user's at every name the run writes."""
+    outside = tmp_path / "precious"
+    outside.write_text("keep me\n")
+    timers = tmp_path / "perf" / "inshimtu_timers"
+    (timers / "steps").mkdir(parents=True)
+    for name in ("metadata.json.tmp", "summary.json.tmp", "steps/rank_00001.jsonl"):
+        (timers / name).symlink_to(outside)
+    import os
+    os.link(outside, timers / "steps" / "rank_00000.jsonl")
+    timers.chmod(mode)
+    (timers / "steps").chmod(mode)
+    return outside, timers
+
+
+def test_links_others_left_in_the_timing_tree_are_never_written_through(tmp_path, logs):
+    """Another user who can write inshimtu_timers puts links where the logs go:
+    the run writes files of its own, and the file linked to is untouched."""
+    outside, timers = _planted(tmp_path)
+    log = PerfLog(str(tmp_path / "perf"), rank=0)
+    log.metadata(ranks=2)
+    log.step(step=1)
+    other = PerfLog(str(tmp_path / "perf"), rank=1, size=2)
+    logs.append(other)
+    other.step(step=1)
+    log.summary(processed=1)
+    assert outside.read_text() == "keep me\n"
+    for name in ("metadata.json", "summary.json", "steps/rank_00000.jsonl",
+                 "steps/rank_00001.jsonl"):
+        assert not (timers / name).is_symlink() and (timers / name).stat().st_nlink == 1, name
+    assert json.loads((timers / "summary.json").read_text())["processed"] == 1
+    assert '"step": 1' in (timers / "steps" / "rank_00000.jsonl").read_text()
+
+
+def test_a_name_taken_in_between_is_an_error_not_written_through(tmp_path, monkeypatch):
+    import os
+    from inshimtu2 import perf
+    outside = tmp_path / "precious"
+    outside.write_text("keep me\n")
+    log = PerfLog(str(tmp_path), rank=0)
+    real = os.remove
+
+    def remove(name, *a, **kw):
+        real(name, *a, **kw)
+        if name == "summary.json.tmp":       # another writer is quicker
+            os.symlink(outside, tmp_path / "inshimtu_timers" / name)
+    monkeypatch.setattr(perf.os, "remove", remove)
+    (tmp_path / "inshimtu_timers" / "summary.json.tmp").write_text("old")
+    with pytest.raises(FileExistsError):
+        log.summary(processed=0)
+    assert outside.read_text() == "keep me\n"
+
+
+def test_a_timing_directory_that_is_a_link_is_refused(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "perf").mkdir()
+    (tmp_path / "perf" / "inshimtu_timers").symlink_to(elsewhere)
+    with pytest.raises(RuntimeError, match="cannot use"):
+        PerfLog(str(tmp_path / "perf"), rank=0)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_a_steps_directory_that_is_a_link_stops_every_rank(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "inshimtu_timers").mkdir()
+    (tmp_path / "inshimtu_timers" / "steps").symlink_to(elsewhere)
+    heard = []
+
+    class Comm:
+        def allgather(self, obj):
+            heard.append(obj)
+            return [None, obj]               # rank 0 was fine; this one was not
+
+        def bcast(self, obj, root=0):
+            return obj
+
+        def Barrier(self):
+            pass
+    with pytest.raises(RuntimeError, match="cannot use .*steps"):
+        PerfLog(str(tmp_path), rank=1, size=2, comm=Comm())
+    assert heard and "steps" in heard[0]
+    assert list(elsewhere.iterdir()) == []

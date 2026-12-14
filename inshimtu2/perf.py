@@ -19,6 +19,12 @@ from an earlier launch (one stopped before it could clear them).
 One launch per directory: rank 0 holds a lock on ``inshimtu_timers/lock`` for
 the run, and a second launch given the same directory stops before it clears
 anything (where the file system has no locks, it warns and goes on).
+
+No write goes through a link, even where others can write the tree:
+``inshimtu_timers`` and ``steps`` are opened once (a link in their place stops
+every rank), every file is reached through them, and each log and JSON file
+is a new file made by this run (a name taken in between fails the run's
+logging; it is never written through).
 """
 import errno
 import fcntl
@@ -32,6 +38,9 @@ import uuid
 
 SCHEMA_VERSION = 1
 
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+
 
 class PerfLog:
     def __init__(self, perf_dir, rank=0, size=None, comm=None):
@@ -44,15 +53,19 @@ class PerfLog:
         self.dir = os.path.join(perf_dir, "inshimtu_timers") if perf_dir else None
         self._steps = None
         self._lock = None
+        self._dir_fd = self._steps_fd = None
         refused = None
         if self.dir:
-            os.makedirs(os.path.join(self.dir, "steps"), exist_ok=True)
-            if rank == 0:
+            refused = self._open_tree()
+            if rank == 0 and not refused:
                 refused = self._take_lock()
         if comm is not None and self.dir:
             # every rank stops, or none (rank 0's run id for every rank's log)
+            if hasattr(comm, "allgather"):
+                refused = next((r for r in comm.allgather(refused) if r), None)
             refused, self.run_id = comm.bcast((refused, self.run_id), root=0)
         if refused:
+            self._close_tree()
             raise RuntimeError(refused)
         if self.dir:
             if rank == 0:
@@ -61,22 +74,52 @@ class PerfLog:
                 # and metadata
                 for name in ("summary.json", "metadata.json"):
                     try:
-                        os.remove(os.path.join(self.dir, name))
+                        os.remove(name, dir_fd=self._dir_fd)
                     except FileNotFoundError:
                         pass
                 # and every rank's log: one this run's rank never reopens (it
                 # stopped first) must not pass for this run's
-                _remove_rank_logs(os.path.join(self.dir, "steps"), 0)
+                _remove_rank_logs(self._steps_fd, 0)
         if comm is not None and self.dir:
             comm.Barrier()                   # rank 0 has cleared, before any rank opens
         if self.dir:
-            self._steps = open(os.path.join(self.dir, "steps", f"rank_{rank:05d}.jsonl"), "w")
+            self._steps = _new_file(self._steps_fd, f"rank_{rank:05d}.jsonl")
+
+    def _open_tree(self):
+        """Open ``inshimtu_timers`` and ``steps`` (made if new); why not, if
+        either cannot be (a link, say)."""
+        here = self.dir
+        try:
+            os.makedirs(os.path.dirname(self.dir) or ".", exist_ok=True)
+            try:
+                os.mkdir(self.dir)
+            except FileExistsError:
+                pass
+            self._dir_fd = os.open(self.dir, _DIR)
+            here = os.path.join(self.dir, "steps")
+            try:
+                os.mkdir("steps", dir_fd=self._dir_fd)
+            except FileExistsError:
+                pass
+            self._steps_fd = os.open("steps", _DIR, dir_fd=self._dir_fd)
+            return None
+        except OSError as e:
+            return f"cannot use {here} for timings ({e}; a link in its place is refused)"
+
+    def _close_tree(self):
+        for name in ("_steps_fd", "_dir_fd"):
+            fd = getattr(self, name)
+            if fd is not None:
+                os.close(fd)
+                setattr(self, name, None)
 
     def _take_lock(self):
         """Hold ``lock`` for this launch; why not, if another launch holds it."""
         path = os.path.join(self.dir, "lock")
         try:
-            self._lock = open(path, "a")
+            # (never written: a hard link in its place changes nothing)
+            self._lock = os.fdopen(os.open("lock", _FILE | os.O_APPEND, 0o666,
+                                           dir_fd=self._dir_fd), "a")
         except OSError as e:
             # (returned, not raised: every rank must stop, not rank 0 alone)
             return f"cannot open {path} ({e})"
@@ -110,9 +153,9 @@ class PerfLog:
             "launch": self.launch,
         }
         record.update(fields)
-        _write_json(os.path.join(self.dir, "metadata.json"), record)
+        _write_json(self._dir_fd, "metadata.json", record)
         if fields.get("ranks") is not None:
-            _remove_rank_logs(os.path.join(self.dir, "steps"), fields["ranks"])
+            _remove_rank_logs(self._steps_fd, fields["ranks"])
 
     def step(self, **fields):
         if self._steps:
@@ -145,31 +188,46 @@ class PerfLog:
             fields["complete"] = False
         else:
             fields.pop("step_log_error", None)
-        if self.dir and self.rank == 0:
-            _write_json(os.path.join(self.dir, "summary.json"),
-                        {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
-                         "started_utc": self.started_utc, "launch": self.launch, **fields})
-        if self._lock is not None:
-            self._lock.close()               # (the run's files are all written)
-            self._lock = None
+        try:
+            if self.dir and self.rank == 0:
+                _write_json(self._dir_fd, "summary.json",
+                            {"schema_version": SCHEMA_VERSION, "run_id": self.run_id,
+                             "started_utc": self.started_utc, "launch": self.launch,
+                             **fields})
+        finally:
+            if self._lock is not None:
+                self._lock.close()           # (the run's files are all written)
+                self._lock = None
+            self._close_tree()
         if error is not None:
             raise error
 
 
-def _write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
+def _new_file(dir_fd, name):
+    """``name`` in the directory open as ``dir_fd``, as a new empty file of
+    this run's: whatever stood there (a file, a link) is removed first, and
+    one put there in between is an error, never written through."""
+    try:
+        os.remove(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+    return os.fdopen(os.open(name, _FILE | os.O_EXCL, 0o666, dir_fd=dir_fd), "w")
+
+
+def _write_json(dir_fd, name, obj):
+    tmp = name + ".tmp"
+    with _new_file(dir_fd, tmp) as f:
         json.dump(obj, f, indent=1, sort_keys=True)
         f.write("\n")
-    os.replace(tmp, path)
+    os.replace(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
-def _remove_rank_logs(steps, ranks):
+def _remove_rank_logs(steps_fd, ranks):
     """Remove the step logs of ranks ``ranks`` and up (0: all of them)."""
-    for name in os.listdir(steps):
+    for name in os.listdir(steps_fd):
         if name.startswith("rank_") and name.endswith(".jsonl"):
             try:
                 if int(name[5:-6]) >= ranks:
-                    os.remove(os.path.join(steps, name))
+                    os.remove(name, dir_fd=steps_fd)
             except (ValueError, OSError):
                 pass
