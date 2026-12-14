@@ -147,14 +147,30 @@ def test_delete_keeps_a_piece_that_is_an_input_failed_for_the_deadline(tmp_path,
     crosses the deadline), p_2 as a file the watcher saw complete only then.
     p_2 is counted failed ("became complete after the drain's deadline: not
     processed"); h_1's cleanup must not delete it: README Deleting says a
-    piece that is itself an input not processed is kept."""
+    piece that is itself an input not processed is kept. One clock, the
+    test's, for the run and the watcher: a pause of the machine changes
+    nothing."""
     w_dir = tmp_path / "w"
     w_dir.mkdir()
     done = tmp_path / "done"
     h1, p2, p9 = w_dir / "h_1.pvti", w_dir / "p_2.vti", w_dir / "p_9.vti"
     state = {"scans": 0}
 
+    class Clock:
+        t = 1000.0
+
+        def time(self):
+            return self.t
+
+        def sleep(self, s):
+            self.t += s
+    clock = Clock()
+    monkeypatch.setattr(cli, "time", clock)
+
     class W(Watcher):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **dict(kw, clock=clock.time))
+
         def scan(self, force=False):
             state["scans"] += 1
             if state["scans"] == 1:
@@ -170,12 +186,12 @@ def test_delete_keeps_a_piece_that_is_an_input_failed_for_the_deadline(tmp_path,
 
         def _is_ready(self, path, step, now):
             if state["scans"] == 2 and path == str(p2):
-                time.sleep(0.6)                  # this scan crosses the drain's deadline
+                clock.t += 0.6                   # h_1 passed; the deadline passes now
             return super()._is_ready(path, step, now)
 
     rc, sched, executed = _run(monkeypatch, W, [
         "--watch", str(w_dir), "--pattern", r"[hp]_(?P<step>\d+)\.p?vti", "--done", str(done),
-        "--drain-timeout", "0.3", "--delete"])
+        "--drain-timeout", "0.3", "--delete", "--poll", "0.01"])
     assert executed == [1]                       # h_1 was visualized
     p2_out = [o for o in sched.outcomes if o[1] == str(p2)]
     assert [o[0] for o in p2_out] == ["failed"], p2_out    # p_2, as an input: not processed

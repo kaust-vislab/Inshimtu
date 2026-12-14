@@ -190,6 +190,10 @@ def _merge(pds):
         # poly data among other grids: its shapes made Blueprint shapes first
         parts = [_polydata_to_unstructured(p, polygons=True) if p.IsA("vtkPolyData") else p
                  for p in parts]
+        # which turns a split cell's bit arrays to bytes: every partition's
+        # bits as bytes, or the append would drop arrays whose types differ
+        parts = [_bits_as_bytes(p) for p in parts]
+        first = {k: (c, 3 if t == 1 else t) for k, (c, t) in first.items()}
     for p in parts:
         af.AddInputData(p)
     af.Update()
@@ -197,6 +201,27 @@ def _merge(pds):
     if _arrays(out) != first:
         raise UnsupportedData("merging the partitions changed their arrays: "
                               f"{_array_difference(first, _arrays(out))}")
+    return out
+
+
+def _bits_as_bytes(ds):
+    """``ds``, or a shallow copy with each bit array as unsigned chars (a
+    byte per bit, as describe() passes them)."""
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+    datas = (ds.GetPointData(), ds.GetCellData())
+    if not any(d.GetArray(i) is not None and d.GetArray(i).GetDataType() == 1
+               for d in datas for i in range(d.GetNumberOfArrays())):
+        return ds
+    out = ds.NewInstance()
+    out.ShallowCopy(ds)
+    for d in (out.GetPointData(), out.GetCellData()):
+        for i in range(d.GetNumberOfArrays()):
+            arr = d.GetArray(i)
+            if arr is None or arr.GetDataType() != 1:
+                continue
+            new = numpy_to_vtk(np.ascontiguousarray(vtk_to_numpy(arr)), deep=1, array_type=3)
+            new.SetName(arr.GetName())
+            d.AddArray(new)                  # (replaces the one of that name, in place)
     return out
 
 

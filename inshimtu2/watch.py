@@ -240,7 +240,7 @@ class Watcher:
         # when a matching file was last found, other than one there at the
         # start (--existing): what --idle and --slurm-job take as an arrival
         self.last_discovery = None
-        self._at_start = set()       # --existing: files there at the start, not yet found
+        self._at_start = {}          # --existing: path -> generation there at the start, not yet found
         self._found_at_start = set()  # ... and found (until it goes)
         self._first_seen = {}
         # discoveries are numbered: what a failure counted covers the ones
@@ -258,7 +258,13 @@ class Watcher:
         self._pieces_named = {}      # header -> (its generation, the piece paths it names)
         self._owners = None          # the last piece_owners() inventory (see there)
         if existing:
-            self._at_start = {p for p, name in self._candidates() if self.rx.fullmatch(name)}
+            for path, name in self._candidates():
+                if self.rx.fullmatch(name):
+                    try:
+                        self._at_start[path] = _generation(path)
+                    except OSError:
+                        continue             # gone already: one there later is new
+
         else:
             # Files already there are not new. A snapshot, not an mtime test, so
             # file system clock skew cannot hide new files or let old ones in.
@@ -405,8 +411,12 @@ class Watcher:
         for path, m in self._matches():
             if path not in self._first_seen:
                 self._first_seen[path] = now
-                if path in self._at_start:
-                    self._at_start.discard(path)
+                start = self._at_start.pop(path, None)
+                try:
+                    unchanged = start is not None and _generation(path) == start
+                except OSError:
+                    unchanged = False
+                if unchanged:
                     self._found_at_start.add(path)
                 else:
                     self.last_discovery = now

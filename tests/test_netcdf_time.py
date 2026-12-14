@@ -13,7 +13,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvbin
+from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvpython_or_skip
 from test_formats import _atts, _name  # noqa: E402
 
 
@@ -67,7 +67,7 @@ def test_netcdf_with_two_sets_reaches_catalyst_with_its_time(tmp_path):
     w.mkdir()
     write(str(w / "s_7.nc"), 42.0, True)
     rec = tmp_path / "rec.jsonl"
-    p = subprocess.run([pvbin("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
+    p = subprocess.run([pvpython_or_skip(), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
                         "--pattern", r"s_(\d+)\.nc", "--replay",
                         "--script", os.path.join(PIPELINES, "record.py"),
                         "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"]],

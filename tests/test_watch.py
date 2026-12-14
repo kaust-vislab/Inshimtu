@@ -867,18 +867,21 @@ def test_a_header_set_aside_unread_keeps_its_pieces(tmp_path):
     assert os.path.realpath(tmp_path / "shared.vti") in w.piece_owners()
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any directory")
-def test_a_directory_that_cannot_be_read_keeps_everything(tmp_path):
-    """Its headers may name any file: the inventory says so."""
+def test_a_directory_that_cannot_be_read_keeps_everything(tmp_path, monkeypatch):
+    """Its headers may name any file: the inventory says so. (Listing it
+    is refused by a stand-in, as root could read it.)"""
     clock = Clock()
     w = Watcher(str(tmp_path), r"h-(\d+)\.pvti", recursive=True, clock=clock)
     hidden = tmp_path / "hidden"
     hidden.mkdir()
-    hidden.chmod(0)
-    try:
-        owners = w.piece_owners()
-    finally:
-        hidden.chmod(0o755)
+    real = os.scandir
+
+    def scandir(d="."):
+        if os.fspath(d) == str(hidden):
+            raise PermissionError(13, "Permission denied", str(hidden))
+        return real(d)
+    monkeypatch.setattr(watch_mod.os, "scandir", scandir)
+    owners = w.piece_owners()
     assert owners.get(watch_mod.UNREADABLE) == {str(hidden)}
 
 
@@ -895,6 +898,19 @@ def test_a_legacy_file_without_its_final_newline_is_read_once_it_stays_unchanged
     assert w.scan() == []
     clock.t += 1
     assert [i.step for i in w.scan()] == [1]
+
+
+def test_a_file_replaced_before_the_first_scan_is_an_arrival(tmp_path):
+    """--existing --idle: the producer replaces the one file there at the
+    start before the first scan. The new one came after the start: --idle
+    starts counting."""
+    write(tmp_path / "s_1.vti")
+    w = Watcher(str(tmp_path), r"s_(\d+)\.vti", existing=True)
+    os.remove(tmp_path / "s_1.vti")
+    write(tmp_path / "s_1.vti", "<VTKFile>new</VTKFile>")
+    items = w.scan(force=True)
+    assert [i.step for i in items] == [1] and not items[0].at_start
+    assert w.last_discovery is not None
 
 
 def test_files_there_at_the_start_are_handed_out_but_are_not_arrivals(tmp_path):

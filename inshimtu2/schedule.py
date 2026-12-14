@@ -292,7 +292,9 @@ class Schedule:
         # must not take a policy pick from a file that is there
         released = []
         for i, it in enumerate(out):
-            state = "same" if it.path in fresh else generation(it)
+            # a fresh hand-off too: one rewritten since the scan holds the
+            # steps after it, before the policy picks among them
+            state = generation(it)
             if state == "same":
                 released.append(it)
             elif state == "changed":

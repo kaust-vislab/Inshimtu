@@ -107,9 +107,10 @@ def parse_args(argv=None):
         re.compile(a.pattern)
     except re.error as e:
         p.error(f"--pattern: {e}")
-    if a.pid is not None and a.pid <= 0:
-        # 0 and negative numbers name process groups (ours included), not a process
-        p.error("--pid must be a process id (> 0)")
+    if a.pid is not None and not 0 < a.pid < 2 ** 31:
+        # 0 and negative numbers name process groups (ours included), not a
+        # process; kill() takes a C int, so a larger number is no process id
+        p.error("--pid must be a process id (1 to 2147483647)")
     if a.slurm_job and not shutil.which("squeue"):
         p.error("--slurm-job needs squeue on PATH")
     if not (a.replay or a.done or a.pid is not None or a.slurm_job or a.idle is not None):

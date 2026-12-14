@@ -1,5 +1,6 @@
 """Formats as they come: legacy .vtk files without a final newline or with
 64-bit arrays in FIELD blocks, the time a ParaView reader gives, NetCDF."""
+import json
 import os
 import struct
 import subprocess
@@ -7,7 +8,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from conftest import PIPELINES, ROOT, needs_catalyst, needs_vtk, pvbin
+from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvpython_or_skip
 
 
 # --- a legacy file VTK reads in full, without a final newline
@@ -196,10 +197,14 @@ def test_netcdf_end_to_end(tmp_path):
     w = tmp_path / "in"
     w.mkdir()
     write_cf_netcdf(str(w / "cf_3.nc"), 42.0, np.arange(20, dtype=float).reshape(4, 5))
-    p = subprocess.run([pvbin("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
+    p = subprocess.run([pvpython_or_skip(), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
                         "--pattern", r"cf_(\d+)\.nc", "--replay",
                         "--script", os.path.join(PIPELINES, "record.py"),
                         "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"]],
                        cwd=tmp_path, capture_output=True, text=True, timeout=120,
                        env=dict(os.environ, INSHIMTU_TEST_RECORD=str(tmp_path / "rec.jsonl")))
     assert p.returncode == 0, p.stdout + p.stderr
+    # (exit 0 alone would also be a replay that found no file)
+    got = [json.loads(line) for line in (tmp_path / "rec.jsonl").read_text().splitlines()]
+    assert [r["step"] for r in got] == [3], got
+    assert "T2" in got[0]["arrays"] + got[0]["cell_arrays"], got

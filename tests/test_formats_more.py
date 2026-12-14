@@ -9,7 +9,7 @@ import subprocess
 import numpy as np
 import pytest
 
-from conftest import PIPELINES, ROOT, needs_catalyst, needs_vtk, pvbin
+from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvpython_or_skip
 
 pytestmark = needs_vtk
 
@@ -223,7 +223,7 @@ def test_netcdf_with_two_sets_of_dimensions_end_to_end(tmp_path):
     w.mkdir()
     _write_netcdf_two_shapes(str(w / "s_1.nc"))
     rec = tmp_path / "rec.jsonl"
-    p = subprocess.run([pvbin("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
+    p = subprocess.run([pvpython_or_skip(), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
                         "--pattern", r"s_(\d+)\.nc", "--replay",
                         "--script", os.path.join(PIPELINES, "record.py"),
                         "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"]],

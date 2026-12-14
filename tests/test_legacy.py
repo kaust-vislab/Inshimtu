@@ -155,3 +155,20 @@ def test_what_it_does_not_follow_is_read_as_before(tmp_path):
     f.write_text("# vtk DataFile Version 3.0\nt\nASCII\nDATASET POLYDATA\nPOINTS 1 float\n0 0 0\n"
                  "POINT_DATA 1\nSCALARS names string\nLOOKUP_TABLE default\nabc\n")
     assert legacy.complete(str(f)) is None
+
+
+def test_a_section_line_is_not_taken_for_ascii_values(tmp_path):
+    """SCALARS u float 3 for one point, then (instead of its 3 values) the
+    next section's line: its 3 words are not 3 floats."""
+    from inshimtu2 import legacy
+    head = ("# vtk DataFile Version 4.2\nt\nASCII\nDATASET POLYDATA\nPOINTS 1 float\n0 0 0\n"
+            "POINT_DATA 1\nSCALARS u float 3\nLOOKUP_TABLE default\n")
+    cut = tmp_path / "cut.vtk"
+    cut.write_text(head + "FIELD FieldData 0\n")
+    assert legacy.complete(str(cut)) is not True
+    whole = tmp_path / "whole.vtk"
+    whole.write_text(head + "1 2 3\n")
+    assert legacy.complete(str(whole)) is True
+    last = tmp_path / "last.vtk"
+    last.write_text(head + "1 2 nan")             # no final newline: may be cut there
+    assert legacy.complete(str(last)) == legacy.UNTERMINATED

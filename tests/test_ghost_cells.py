@@ -14,7 +14,7 @@ import textwrap
 
 import pytest
 
-from conftest import ROOT, needs_catalyst, needs_vtk, pvbin
+from conftest import ROOT, needs_catalyst, needs_vtk, pvpython_or_skip
 
 
 def _grid(point_ghosts):
@@ -82,7 +82,7 @@ def test_catalyst_sees_the_ghost_cell(tmp_path, point_ghosts):
     script = tmp_path / "ghosts.py"
     script.write_text(SCRIPT)
     rec = tmp_path / "ghosts.json"
-    p = subprocess.run([pvbin("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
+    p = subprocess.run([pvpython_or_skip(), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
                         "--pattern", r"s_(\d+)\.vtu", "--replay", "--script", str(script),
                         "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"]],
                        cwd=tmp_path, capture_output=True, text=True, timeout=120,

@@ -294,7 +294,13 @@ def _seen(f, name, at, keep, real, moved=False):
     try:
         gen = file_generation(name, dir_fd=at.fd)
     except FileNotFoundError:
-        gen = None
+        try:
+            os.lstat(name, dir_fd=at.fd)     # a link whose target is not there:
+            gen = ()                         # there, but not the file handed out
+        except FileNotFoundError:
+            gen = None
+        except OSError:
+            gen = ()
     except OSError:
         gen = ()                             # there, but cannot tell which: never deleted
     if not moved:

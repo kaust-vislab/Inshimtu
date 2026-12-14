@@ -68,3 +68,51 @@ def test_degenerate_polyline_and_strip_keep_their_cell_data():
     except blueprint.UnsupportedData:
         return                                   # failing the step is fine
     assert set(n["fields/cid/values"]) == {1.0, 2.0, 3.0}
+
+
+@needs_vtk
+def test_bit_arrays_survive_merging_a_polyline_with_another_grid():
+    """Partitions of one block: poly data with a polyline (split, its cell
+    bits turned to bytes) and an unstructured triangle, both with the same
+    bit cell array. The merge keeps it, with every value."""
+    import numpy as np
+    import vtkmodules.vtkCommonCore as cc
+    from vtkmodules.vtkCommonDataModel import (vtkCellArray, vtkPartitionedDataSet, vtkPolyData,
+                                               vtkUnstructuredGrid)
+    from inshimtu2 import blueprint
+
+    def bits(values):
+        b = cc.vtkBitArray()
+        b.SetName("flag")
+        for v in values:
+            b.InsertNextValue(v)
+        return b
+    pts = cc.vtkPoints()
+    for i in range(3):
+        pts.InsertNextPoint(i, 0, 0)
+    lines = vtkCellArray()
+    lines.InsertNextCell(3)
+    for i in range(3):
+        lines.InsertCellPoint(i)
+    pd = vtkPolyData()
+    pd.SetPoints(pts)
+    pd.SetLines(lines)
+    pd.GetCellData().AddArray(bits([1]))
+    tri_pts = cc.vtkPoints()
+    for x, y in ((0, 1), (1, 1), (0, 2)):
+        tri_pts.InsertNextPoint(x, y, 0)
+    ug = vtkUnstructuredGrid()
+    ug.SetPoints(tri_pts)
+    ids = cc.vtkIdList()
+    for i in range(3):
+        ids.InsertNextId(i)
+    ug.InsertNextCell(5, ids)
+    ug.GetCellData().AddArray(bits([0]))
+    pds = vtkPartitionedDataSet()
+    pds.SetPartition(0, pd)
+    pds.SetPartition(1, ug)
+    out = blueprint._merge(pds)
+    flag = out.GetCellData().GetArray("flag")
+    assert flag is not None
+    assert list(np.asarray(blueprint.vtk_to_numpy(flag))) == [1, 1, 0]    # 2 segments, 1 triangle
+    assert pd.GetCellData().GetArray("flag").GetDataType() == 1           # the input is unchanged

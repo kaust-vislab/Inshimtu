@@ -8,7 +8,9 @@ Any one of these ends the watch; Inshimtu then processes what is still pending
 * ``slurm_job``: a Slurm job or step (``123``, ``123.4``) has ended (a state in
   ``SLURM_ENDED``, or no longer listed); a stopped, suspended or held job has not;
   a step not started yet has not either (it ends once squeue listed it and no
-  longer does, once sacct says it ended or new files arrived, or with its job);
+  longer does, once sacct says it ended or new files arrived, or with its job;
+  a new file is taken as the step's own, so the pattern must match only its
+  output);
 * ``idle``: no new matching file for this many seconds, once at least one arrived
   (one there at the start, with ``--existing``, is not new).
 """
@@ -50,7 +52,8 @@ class Ending:
         running steps: one not listed and never seen may not have started yet
         (the simulation's srun after Inshimtu's), or may have run between two
         looks. It has ended if accounting (sacct) says so, if new files arrived
-        (it ran), or when its job ends."""
+        (it ran: the pattern matches only its output, README), or when its job
+        ends."""
         job = str(self.slurm_job)
         state = _slurm_state(job)
         if "." in job and state == "" and not self._step_seen:

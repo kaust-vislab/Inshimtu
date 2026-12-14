@@ -12,7 +12,7 @@ import json
 import os
 import subprocess
 
-from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvbin
+from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvpython_or_skip
 
 
 def _write(path):
@@ -58,7 +58,7 @@ def test_catalyst_sees_the_block_name(tmp_path):
     w.mkdir()
     _write(str(w / "s_1.vtm"))
     rec = tmp_path / "rec.jsonl"
-    p = subprocess.run([pvbin("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
+    p = subprocess.run([pvpython_or_skip(), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
                         "--pattern", r"s_(\d+)\.vtm", "--replay",
                         "--script", os.path.join(PIPELINES, "record.py"),
                         "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"]],

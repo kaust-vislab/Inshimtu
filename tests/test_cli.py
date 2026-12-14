@@ -1271,7 +1271,7 @@ def test_replay_without_a_marker_is_allowed():
     assert a.replay and a.marker is None
 
 
-@pytest.mark.parametrize("pid", ["0", "-1"])
+@pytest.mark.parametrize("pid", ["0", "-1", "2147483648", str(10 ** 30)])
 def test_pid_must_name_a_process(pid):
     with pytest.raises(SystemExit):
         parse_args(BASE + ["--pid", pid])
@@ -2025,6 +2025,26 @@ def test_a_link_replaced_by_a_new_link_to_the_same_target_is_kept(tmp_path):
     os.replace(tmp_path / "new.lnk", link)
     assert deletion.delete(it, str(tmp_path)) is False
     assert link.is_symlink() and os.readlink(link) == "data.vti"
+
+
+def test_an_input_replaced_by_a_dangling_link_before_the_claim_is_put_back(tmp_path, monkeypatch):
+    """The producer replaces the input by a link to a file not there yet,
+    after the first check and before the claim's rename: the link is the
+    producer's, so it is put back under its name, not left as the claim."""
+    from inshimtu2.watch import stats
+    f = tmp_path / "s_1.vti"
+    f.write_text("A")
+    it = Item(path=str(f), step=1, stats=stats([str(f)]))
+    real_take = deletion._take
+
+    def take(src, claim, at=deletion.HERE):
+        os.remove(f)
+        os.symlink("not_yet.vti", f)                 # replaced in between
+        return real_take(src, claim, at)
+    monkeypatch.setattr(deletion, "_take", take)
+    assert deletion.delete(it, str(tmp_path)) is False
+    assert f.is_symlink() and os.readlink(f) == "not_yet.vti"
+    assert [p.name for p in tmp_path.iterdir()] == ["s_1.vti"]      # no claim left
 
 
 def test_an_unchanged_link_is_still_deleted(tmp_path):

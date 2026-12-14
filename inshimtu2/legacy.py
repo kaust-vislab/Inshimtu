@@ -110,7 +110,10 @@ class _File:
         if not self.binary:
             left = n
             while left > 0:
-                left -= len(self.line(data=True).split())
+                words = self.line(data=True).split()
+                if not _number(words[0]):
+                    raise _Short()               # the next section: values missing
+                left -= len(words)
             if left < 0:
                 raise _Unknown()             # a line holds more than this section
             return
@@ -154,6 +157,16 @@ class _File:
         # strings too: this one need not be one the check follows)
         return (len(words) == 4 and words[1].isdecimal() and words[2].isdecimal()
                 and words[3].lower() in ARRAY_TYPES)
+
+
+_NOT_FINITE = {"nan", "-nan", "+nan", "inf", "-inf", "+inf", "infinity", "-infinity",
+               "+infinity"}
+
+
+def _number(token):
+    """Whether a value line can start with ``token`` (a section line cannot:
+    its first word is a name)."""
+    return token[0] in "+-.0123456789" or token.lower() in _NOT_FINITE
 
 
 def _int(token):

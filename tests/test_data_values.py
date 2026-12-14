@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from conftest import ROOT, PIPELINES, needs_vtk, needs_catalyst, pvbin
+from conftest import ROOT, PIPELINES, needs_catalyst, needs_vtk, pvpython_or_skip
 
 
 def _image_with(array):
@@ -42,7 +42,7 @@ def test_a_vti_with_an_int64_array_is_processed(tmp_path):
     wr.SetInputData(_image_with(vtkTypeInt64Array()))
     wr.SetFileName(str(w / "s_1.vti"))
     wr.Write()
-    p = subprocess.run([pvbin("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
+    p = subprocess.run([pvpython_or_skip(), os.path.join(ROOT, "run_inshimtu2.py"), "--watch", str(w),
                         "--pattern", r"s_(\d+)\.vti", "--replay",
                         "--script", os.path.join(PIPELINES, "record.py"),
                         "--catalyst-lib", os.environ["INSHIMTU_CATALYST_LIB"]],

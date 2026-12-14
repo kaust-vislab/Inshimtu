@@ -35,3 +35,22 @@ def test_latest_picks_among_the_files_still_there():
                exists=lambda p: True, vanished=lambda: [])
     assert p.items == [s1] and p.skip == []
     assert s.failed == 1
+
+
+def test_replay_a_step_rewritten_since_the_scan_holds_the_later_ones():
+    """--replay --policy every:2: steps 1 and 2 are ready; step 1 is
+    rewritten before the plan. Step 2 must not take step 1's pick (step 1
+    would then be skipped when found again): it waits for step 1."""
+    s = Schedule(replay=True, policy=Policy("every", 2), drain_timeout=5, report=lambda m: None)
+    s1, s2 = Item(path="w/s_1.vti", step=1), Item(path="w/s_2.vti", step=2)
+    p = s.plan(now=lambda: 0, signal=None, scan=lambda: [s1, s2], waiting=lambda: [],
+               waiting_steps=lambda: [], last_discovery=lambda: None, ending=lambda last: None,
+               generation=lambda it: "changed" if it.step == 1 else "same",
+               exists=lambda p: True, vanished=lambda: [])
+    assert p.items == [] and p.skip == []
+    assert "w/s_1.vti" in s.deferred and [h.step for h in s.held] == [2]
+    s1b = Item(path="w/s_1.vti", step=1)                 # found again
+    p = s.plan(now=lambda: 1, signal=None, scan=lambda: [s1b], waiting=lambda: [],
+               waiting_steps=lambda: [], last_discovery=lambda: None, ending=lambda last: None,
+               generation=lambda it: "same", exists=lambda p: True, vanished=lambda: [])
+    assert [it.step for it in p.items] == [1] and [it.step for it in p.skip] == [2]
