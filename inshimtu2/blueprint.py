@@ -20,6 +20,13 @@ import numpy as np
 def vtk_to_numpy(array):
     # VTK is imported on first use, so the command line works without it.
     from vtkmodules.util.numpy_support import vtk_to_numpy as convert
+    if array.GetDataType() == 1:             # VTK_BIT
+        # numpy_support unpacks one bit per tuple, so it fails for several
+        # components: every stored bit, one byte each, in VTK's order (tuple
+        # by tuple, the most significant bit of each byte first)
+        tuples, comps = array.GetNumberOfTuples(), array.GetNumberOfComponents()
+        bits = np.unpackbits(np.frombuffer(array, dtype=np.uint8))[:tuples * comps]
+        return bits.reshape(tuples, comps) if comps > 1 else bits
     return convert(array)
 
 # VTK cell type -> Blueprint shape name. The ids double as the shape_map values,
@@ -114,8 +121,15 @@ def _merge(pds):
     """One data set from the non-empty partitions of a partitioned data set."""
     if pds is None:
         return None
-    parts = [p for p in (pds.GetPartition(i) for i in range(pds.GetNumberOfPartitions()))
-             if _non_empty(p) is not None]
+    parts = []
+    for i in range(pds.GetNumberOfPartitions()):
+        # GetPartition() casts to vtkDataSet: a hyper-tree grid (or any other
+        # data object) would come back as None and be sent as an empty block
+        p = pds.GetPartitionAsDataObject(i)
+        if p is not None and not p.IsA("vtkDataSet"):
+            raise UnsupportedData(f"a {p.GetClassName()} partition: only data sets can be sent")
+        if _non_empty(p) is not None:
+            parts.append(p)
     if not parts:
         return None
     if len(parts) == 1:
@@ -296,10 +310,25 @@ def _polydata_to_unstructured(pd, polygons=False):
     if 7 in types and (len(types) > 1 or polygons):
         # polygons beside other shapes: vtkTriangleFilter splits everything
         # (with polygons present it never takes its fast path, below)
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+        tagged = type(pd)()
+        tagged.ShallowCopy(pd)
+        # which input cell each output cell comes from: vtkTriangleFilter
+        # drops a polygon it cannot triangulate, with its cell data, silently
+        src = numpy_to_vtk(np.arange(pd.GetNumberOfCells(), dtype=np.int64), deep=1)
+        src.SetName(_SOURCE_CELL)
+        tagged.GetCellData().AddArray(src)
         tf = vtkTriangleFilter()
-        tf.SetInputData(pd)
+        tf.SetInputData(tagged)
         tf.Update()
-        ug = append(tf.GetOutput())
+        out = tf.GetOutput()
+        got = out.GetCellData().GetArray(_SOURCE_CELL)
+        made = np.unique(vtk_to_numpy(got)) if got is not None and got.GetNumberOfTuples() else []
+        if len(made) != pd.GetNumberOfCells():
+            lost = sorted(set(range(pd.GetNumberOfCells())) - set(int(c) for c in made))
+            raise UnsupportedData(f"cells {lost[:5]} cannot be triangulated")
+        out.GetCellData().RemoveArray(_SOURCE_CELL)
+        ug = append(out)
     elif types & {2, 4, 6}:
         # not vtkTriangleFilter: when every polygon is a triangle it splits a
         # polyline's cell data but hands the polyline back whole (VTK 9.7), so
@@ -307,6 +336,8 @@ def _polydata_to_unstructured(pd, polygons=False):
         ug = _split_cells(ug)
     return ug
 
+
+_SOURCE_CELL = "__inshimtu_source_cell"   # (a name a simulation's array will not have)
 
 # what each multi-cell becomes: VTK_POLY_VERTEX -> vertices, VTK_POLY_LINE ->
 # segments, VTK_TRIANGLE_STRIP -> triangles: (new type, points each, fewer cells)
@@ -358,7 +389,9 @@ def _triangulate_polygons(ug):
         cell = ug.GetCell(int(i))
         # TriangulateLocalIds: indices into the cell's own points (TriangulateIds
         # gives the grid's point ids)
-        cell.TriangulateLocalIds(0, local)
+        if not cell.TriangulateLocalIds(0, local) or local.GetNumberOfIds() == 0:
+            # (a degenerate polygon: dropping it would drop its cell data too)
+            raise UnsupportedData(f"polygon {int(i)} cannot be triangulated")
         own = conn[offsets[i]:offsets[i + 1]]
         tris.append(own[[local.GetId(j) for j in range(local.GetNumberOfIds())]])
     count = np.ones_like(types)

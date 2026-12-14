@@ -781,3 +781,19 @@ def test_a_fifo_never_blocks_the_scan(tmp_path, recursive):
     t.start()
     t.join(10)
     assert done and done[0][0] == [] and done[0][1] == []
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_a_fifo_named_as_a_piece_never_blocks(tmp_path, replay):
+    import threading
+    os.mkfifo(tmp_path / "p.vti")
+    write(tmp_path / "h.pvti", PVTI_OF.format('<Piece Source="p.vti"/>'))
+    w = Watcher(str(tmp_path), r"h\.pvti", existing=True, settle=0)
+    done = []
+
+    def go():
+        done.append(w.scan(force=True) if replay else (w.scan(), w.scan()))
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(10)
+    assert done and not any(done[0])

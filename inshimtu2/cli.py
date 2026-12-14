@@ -12,6 +12,7 @@ import re
 import shutil
 import select
 import signal
+import stat
 import sys
 import time
 import traceback
@@ -281,7 +282,7 @@ def _take(f, claim, at=_HERE):
     os.rename(f, claim, src_dir_fd=at.fd, dst_dir_fd=at.fd)   # this pid claims one at a time
 
 
-def _remove_if_unchanged(f, expected, still=None, at=_HERE):
+def _remove_if_unchanged(f, expected, still=None, at=_HERE, piece=False):
     """Remove ``f`` only if it is still the generation handed out (stats from
     when it was found ready): a newer one has not been visualized yet. There is
     no atomic compare-and-delete, so the file is first claimed by a rename. A
@@ -293,7 +294,9 @@ def _remove_if_unchanged(f, expected, still=None, at=_HERE):
     removed."""
     # (in the watched directory: a pattern such as '.*' may see it for the
     # moment it exists, and finds it gone at the next scan)
-    claim = f"{f}.inshimtu-deleting-{os.getpid()}"
+    # a piece's claim says so: a later run never puts a piece back as an
+    # input (its header went first), whatever its --pattern takes
+    claim = f"{f}.inshimtu-deleting-{'piece-' if piece else ''}{os.getpid()}"
     try:
         _take(f, claim, at)                  # FileNotFoundError: already gone
     except FileExistsError:
@@ -315,8 +318,17 @@ def _remove_if_unchanged(f, expected, still=None, at=_HERE):
         except OSError:
             same, why = False, "its directory moved"
         else:
-            os.remove(claim, dir_fd=at.fd)
-            return True
+            try:
+                os.remove(claim, dir_fd=at.fd)
+                return True
+            except FileNotFoundError:
+                return True
+            except OSError as e:
+                # visualized, but left under the claim name: deleting more
+                # could let a later run put an older generation back
+                _stop_deleting(f"cannot remove {at.show(claim)} ({e}): it is left under that "
+                               "name")
+                return False
     print(f"inshimtu2: not deleting {at.show(f)}: {why}", file=sys.stderr, flush=True)
     if _restore(claim, f, at) == "taken":
         # an even newer file has the name; the claimed one was never read
@@ -342,6 +354,7 @@ def _set_aside(claim, f, at=_HERE):
         except OSError:
             # no RENAME_NOREPLACE: a hard link never replaces either
             os.link(claim, aside, src_dir_fd=at.fd, dst_dir_fd=at.fd, follow_symlinks=False)
+            at.check()                       # (a change of its own: checked again)
             os.remove(claim, dir_fd=at.fd)
         return aside
     except OSError as e:
@@ -349,7 +362,7 @@ def _set_aside(claim, f, at=_HERE):
         return claim
 
 
-CLAIM = re.compile(r"(.+)\.inshimtu-deleting-(\d+)$")
+CLAIM = re.compile(r"(.+)\.inshimtu-deleting-(piece-)?(\d+)$")
 
 
 def _restore(claim, f, at=_HERE):
@@ -374,6 +387,7 @@ def _restore(claim, f, at=_HERE):
         pass                                 # no hard links on this file system
     else:
         try:
+            at.check()                       # (a change of its own: checked again)
             os.remove(claim, dir_fd=at.fd)
         except FileNotFoundError:
             pass
@@ -428,7 +442,7 @@ def _recover_claims(root, restore=True, takes=None):
             claim = os.path.join(d, name)
             if os.path.isdir(claim) and not os.path.islink(claim):
                 continue                     # only files are ever claimed
-            pid = int(m.group(2))
+            pid = int(m.group(3))
             if pid != os.getpid() and _maybe_inshimtu(pid):
                 print(f"inshimtu2: {claim} belongs to process {pid}, which may still be "
                       "running: left as it is", file=sys.stderr, flush=True)
@@ -438,17 +452,27 @@ def _recover_claims(root, restore=True, takes=None):
                     _stop_deleting(f"{claim} was left as it is")
                 continue
             f = os.path.join(d, m.group(1))
+            if m.group(2):
+                # a piece: its header was deleted first, so nothing names it;
+                # never put back, where a --pattern could take it as an input
+                print(f"inshimtu2: {claim} is a piece a run that was stopped was deleting (its "
+                      "header was deleted first): left for you to check", file=sys.stderr,
+                      flush=True)
+                continue
             if not restore:
                 print(f"inshimtu2: {claim} was left by a run that was stopped while deleting; "
                       f"rename it back to {os.path.basename(f)}, or run with --delete to have "
                       "it put back", file=sys.stderr, flush=True)
                 continue
             if takes is not None and not takes(d, m.group(1)):
-                # not a file this watch processes (a piece, whose header was
-                # deleted first): nothing would read it; not put back blindly
+                # not a file this watch processes: nothing would read it, so
+                # not put back; unresolved, so deleting stops (deleting a
+                # newer file under its name would let a run with another
+                # --pattern put this older one back later)
                 print(f"inshimtu2: {claim} was left by a run that was stopped while deleting "
                       f"(not a file --pattern takes): left for you to check", file=sys.stderr,
                       flush=True)
+                _stop_deleting(f"{claim} was left as it is")
                 continue
             # from the watched directory, without following links: a directory
             # swapped for a link since the walk cannot send this elsewhere
@@ -579,7 +603,7 @@ def _delete(item, root=None, keep=()):
         return False
     if not _delete_one(item, item.path, root, keep, still=pieces_unchanged, removed=True):
         return False
-    dirs = set()
+    dirs = {}                                # path -> (device, inode) of a directory a piece left
     for f in item.pieces:
         if _deletion_stopped is not None:
             # stopped by this cleanup (a piece put back whose claim name stays)
@@ -592,30 +616,38 @@ def _delete(item, root=None, keep=()):
             print(f"inshimtu2: not deleting the rest of {item.path}'s pieces: a new "
                   f"{os.path.basename(item.path)} appeared", file=sys.stderr, flush=True)
             break
-        if _delete_one(item, f, root, keep):
-            dirs.add(os.path.dirname(os.path.abspath(f)))
+        _delete_one(item, f, root, keep, emptied=dirs)
     base = os.path.dirname(os.path.abspath(item.path))
-    for d in sorted(dirs - {base}, key=len, reverse=True):
+    for d in sorted(set(dirs) - {base}, key=len, reverse=True):
         try:
-            if root is None:
-                os.rmdir(d)
-            else:
-                parent = _open_dir_in(root, os.path.dirname(d))
-                try:
-                    os.rmdir(os.path.basename(d), dir_fd=parent)   # only if empty
-                finally:
-                    os.close(parent)
+            up = os.path.dirname(d)
+            at = _At(_open_dir_in(root, up), up, root) if root is not None else _HERE
+        except OSError:
+            continue
+        try:
+            # the directory a piece left, not one made again under its name
+            # since (the simulation's next step may be about to write there)
+            name = os.path.basename(d) if root is not None else d
+            st = os.stat(name, dir_fd=at.fd, follow_symlinks=False)
+            if (st.st_dev, st.st_ino) == dirs[d] and stat.S_ISDIR(st.st_mode):
+                at.check()
+                os.rmdir(name, dir_fd=at.fd)  # only if empty
         except OSError:
             pass
+        finally:
+            if at.fd is not None:
+                os.close(at.fd)
     return True
 
 
-def _delete_one(item, f, root, keep, still=None, removed=False):
+def _delete_one(item, f, root, keep, still=None, removed=False, emptied=None):
     """Delete one file of a step; True if it is gone. With ``removed`` (the
     header), True only if this call removed it: a header that is not there
     may have moved (its directory renamed), and its pieces must stay. Under
     ``root``, the file's directory is reached from ``root`` without following
-    links, and every operation is made in it (see ``_open_dir_in``)."""
+    links, and every operation is made in it (see ``_open_dir_in``). A
+    directory this call removed a file from goes into ``emptied`` with its
+    identity (device, inode), under its path."""
     if os.path.realpath(f) in keep:          # another step needs it
         return False
     d, name = os.path.split(os.path.abspath(f))
@@ -639,11 +671,15 @@ def _delete_one(item, f, root, keep, still=None, removed=False):
         name = f
     try:
         if f in item.stats:
-            return _remove_if_unchanged(name, item.stats[f], still, at)
+            gone = _remove_if_unchanged(name, item.stats[f], still, at, piece=not removed)
+            if gone:
+                _note_left(emptied, d, at)
+            return gone
         if still is not None and not still():
             return False
         at.check()
         os.remove(name, dir_fd=at.fd)
+        _note_left(emptied, d, at)
         return True
     except FileNotFoundError:
         return not removed                   # gone already (not by this call)
@@ -653,6 +689,17 @@ def _delete_one(item, f, root, keep, still=None, removed=False):
     finally:
         if at.fd is not None:
             os.close(at.fd)
+
+
+def _note_left(emptied, d, at):
+    """Record the identity of the directory a file was just removed from."""
+    if emptied is None:
+        return
+    try:
+        st = os.fstat(at.fd) if at.fd is not None else os.stat(d)
+    except OSError:
+        return
+    emptied[d] = (st.st_dev, st.st_ino)
 
 
 class _NamedByOthers:
@@ -666,11 +713,16 @@ class _NamedByOthers:
         self.owners, self.gone, self.header = owners, gone, header
         # inputs found but not processed yet: a piece that is one is kept
         self.waiting = {os.path.realpath(p) for p in waiting}
+        self._fresh = True                   # the first look of this cleanup
 
     def __contains__(self, path):
         if path in self.waiting:
             return True
-        owners = self.owners() if callable(self.owners) else self.owners
+        owners = self.owners
+        if callable(owners):
+            # where names through links lead: looked up again when a cleanup
+            # starts (the tree's own changes are seen at every call)
+            owners, self._fresh = owners(fresh=self._fresh), False
         return any(h != self.header and h not in self.gone for h in owners.get(path, ()))
 
 
@@ -758,10 +810,13 @@ def _run(a, comm):
     def account_lost():
         """Rank 0: files found, or rewritten, that disappeared before they were
         read. They were never visualized: each counts as failed, once."""
-        nonlocal failed
+        nonlocal failed, held
         lost = set(watcher.vanished())
         lost.update(p for p in deferred if not os.path.lexists(p))
         lost -= rejected                     # counted at the deadline already
+        # replay: a hand-off still held under the name is the same loss (its
+        # replacement came and went); a later file there is a new arrival
+        held = [h for h in held if h.path not in lost]
         for p in sorted(lost):
             deferred.pop(p, None)
             chosen.discard(p)                # a later file under the name is a new pick
