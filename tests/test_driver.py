@@ -379,11 +379,19 @@ def test_a_missing_script_stops_the_start(tmp_path, real):
 
 
 @needs_catalyst
-@pytest.mark.parametrize("name", ["catalyst", "json", "signal"])
+@pytest.mark.parametrize("name", ["catalyst", "json"])         # the driver itself loads these
 def test_a_script_named_like_a_loaded_module_stops_the_start(tmp_path, real, name):
     """ParaView would run that module instead, and report success."""
     err, out = real(script(tmp_path / "a" / f"{name}.py"))
     assert "SetupError" in err and "rename the script" in err and out == []
+
+
+@needs_catalyst
+def test_a_script_named_like_a_module_that_is_not_loaded_runs(tmp_path, real):
+    """As in the C++ version. (Which modules are loaded depends on the Python:
+    signal is under one ParaView 6.2.1 and not under another.)"""
+    err, out = real(script(tmp_path / "a" / "colorsys.py"))
+    assert out == ["a/colorsys.py 3", "a/colorsys.py 4"], err
 
 
 @needs_catalyst

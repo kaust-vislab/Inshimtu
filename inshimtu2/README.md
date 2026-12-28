@@ -73,9 +73,10 @@ order. Each file is processed once. The exit status is 0 only if every file was 
 ## Limits
 
 - One process only: a run with several MPI ranks stops at the start. They come in a later step.
-- A script cannot have the name of a Python module that is loaded, such as `json.py`,
-  `signal.py` or `catalyst.py`: ParaView would run that module in its place. The run stops and
-  says so. The C++ version could run some of these, as it loaded fewer modules.
+- A script cannot have the name of a Python module that is loaded, such as `json.py` or
+  `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which
+  others are loaded (`signal`, say) depends on the Python. The C++ version could run some of
+  these, as it loaded fewer modules.
 - An array whose length does not fit the mesh is refused: ParaView would drop the whole mesh,
   and Catalyst still report success.
 - Point and cell arrays that are strings, and arrays without a name, are not passed.
