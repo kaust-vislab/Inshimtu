@@ -1,5 +1,6 @@
 """Read one step's file into VTK data, with VTK's own readers for its XML files."""
 import os
+import stat
 from contextlib import contextmanager
 
 READERS = ("vtkXMLImageDataReader", "vtkXMLPImageDataReader",               # .vti, .pvti
@@ -12,6 +13,8 @@ HARMLESS = "Error reading InformationKey element for vtkDataArray::L2_NORM_"
 def read(path):
     """The data set in ``path``; OSError if it cannot be read whole."""
     import vtkmodules.vtkIOXML as io
+    if not stat.S_ISREG(os.stat(path).st_mode):      # (opening a pipe would wait for ever)
+        raise OSError(f"{path} is not a regular file")
     with open(path, "rb"):                    # says why, if it cannot be opened
         pass
     name = os.fsencode(path)                  # (VTK's Python takes only UTF-8 as text)

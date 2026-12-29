@@ -66,6 +66,8 @@ order. Each file is processed once. The exit status is 0 only if every file was 
 - `.pvtr` files are read. The C++ version had no reader for them.
 - `--replay` with nothing in `--watch` that matches stops the run, also with `--initial`: it is
   most likely a typing error. A link to a file that is gone fails; it was passed over.
+- A pipe or a device in place of a step's file or a script is refused. The run could wait on it
+  for ever.
 - A file with several time steps in it is refused. Only its first was used, without a word.
 - The last step stays in memory until the scripts have run on the next one: allow for two steps.
   It was freed at once, and a script that used it in `catalyst_finalize` got garbage or crashed.

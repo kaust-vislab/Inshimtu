@@ -380,6 +380,16 @@ def test_a_missing_script_stops_the_start(tmp_path, real):
 
 
 @needs_catalyst
+@pytest.mark.parametrize("pipe, given", [("a/s.py", "a/s.py"), ("pkg/__init__.py", "pkg")])
+def test_a_script_that_is_a_pipe_stops_the_start(tmp_path, real, pipe, given):
+    """ParaView would wait for ever for someone to write into it."""
+    (tmp_path / pipe).parent.mkdir()
+    os.mkfifo(tmp_path / pipe)
+    err, out = real(given)
+    assert "SetupError" in err and f"{pipe} is not a regular file" in err and out == []
+
+
+@needs_catalyst
 @pytest.mark.parametrize("name", ["catalyst", "json"])         # the driver itself loads these
 def test_a_script_named_like_a_loaded_module_stops_the_start(tmp_path, real, name):
     """ParaView would run that module instead, and report success."""

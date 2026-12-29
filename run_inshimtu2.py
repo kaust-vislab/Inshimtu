@@ -1,6 +1,6 @@
 """Launcher for interpreters without ``-m``:
 
-    pvbatch --sym run_inshimtu2.py --watch out --files ... --scripts ...
+    pvbatch --sym run_inshimtu2.py --watch out --files ... --replay --scripts ...
 """
 import os
 import sys

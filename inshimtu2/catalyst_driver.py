@@ -166,6 +166,9 @@ class Driver:
                 raise ScriptNotLoaded(f"no such script: {script}")
             path = os.path.abspath(pipeline.GetFileName())
             pipeline.SetFileName(path)    # (from a relative PYTHONPATH entry it is relative)
+            code = os.path.join(path, "__init__.py") if os.path.isdir(path) else path
+            if os.path.exists(code) and not os.path.isfile(code):    # (ParaView would wait for ever on a pipe)
+                raise ScriptNotLoaded(f"ParaView cannot run {script}: {code} is not a regular file")
             module = os.path.splitext(os.path.basename(path))[0]
             if module in sys.modules and not _is_from(sys.modules[module], path):
                 raise ScriptNotLoaded(f"ParaView cannot run {script}: a Python module named {module!r} "

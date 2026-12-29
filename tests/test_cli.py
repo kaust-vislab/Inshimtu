@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 
 import pytest
@@ -124,6 +125,15 @@ def test_nothing_that_matches_is_an_error(tmp_path):
     for more in ([], ["-i", "s.vti"]):            # a typing error, with --initial too
         with pytest.raises(SystemExit, match="nothing to process"):
             cli.main(["-w", str(tmp_path), "-f", "x", "--replay", "-s", str(tmp_path / "s.py"), *more])
+
+
+@pytest.mark.parametrize("file, commands", [("run_inshimtu2.py", 1), ("inshimtu2/README.md", 2)])
+def test_the_documented_commands_are_taken(file, commands):
+    with open(os.path.join(ROOT, file), encoding="utf-8") as f:
+        found = re.findall(r"^ *pvbatch --sym run_inshimtu2\.py((?:\\\n|.)*)", f.read(), re.M)
+    assert len(found) == commands
+    for c in found:
+        cli.parse_args(shlex.split(c))
 
 
 # -- whole runs, with a real Catalyst ----------------------------------------
@@ -375,6 +385,17 @@ def test_a_bad_file_fails_and_the_rest_is_processed(tmp_path):
     assert [(s["step"], s["time"]) for s in seen[:-1]] == [(0, 0), (2, 0.2)]            # --dt before the file's time
     assert re.search(r"step 1 failed: .*s_1\.vti: no reader for", p.stderr)
     assert "processed 2, failed 1" in p.stdout
+
+
+@needs_catalyst
+def test_a_pipe_fails_and_the_rest_is_processed(tmp_path):
+    """Opening one that nobody writes to would wait for ever; a link to a file is read."""
+    os.mkfifo(tmp_path / "pipe.vti")
+    image(tmp_path / "a.vti", 7)
+    (tmp_path / "link.vti").symlink_to("a.vti")
+    p, seen = run(tmp_path, "-i", "pipe.vti", "link.vti")
+    assert p.returncode == 1 and "pipe.vti is not a regular file" in p.stderr
+    assert [s.get("u") for s in seen] == [7, None]
 
 
 @needs_catalyst
