@@ -82,7 +82,10 @@ class Ending:
                 if e.errno not in (errno.ENOENT, errno.ESRCH):
                     raise SetupError(f"--pid: cannot look at process {pid}: {e.strerror}") from e
                 self._stat = None
-            if self._stat is None or not _runs(self._stat):
+            if self._stat is not None and not _runs(self._stat):
+                os.close(self._stat)
+                self._stat = None
+            if self._stat is None:
                 raise SetupError(f"--pid: no process {pid} runs on this computer")
 
     def reason(self, watch, listed=True):

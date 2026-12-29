@@ -806,19 +806,71 @@ def test_no_ready_file_if_the_run_does_not_start(tmp_path, monkeypatch):
     assert cli.main(argv) == 1 and not ready.exists()
 
 
+@pytest.mark.parametrize("fails", [None, "no links", "made all the same"])
+def test_the_ready_file_is_there_once_it_is_written_and_replaces_no_other(tmp_path, monkeypatch, fails):
+    ready, link, seen = tmp_path / "ready", os.link, []
+
+    def linked(new, path):
+        seen.append((open(new).read(), os.path.lexists(path)))
+        if fails == "no links":
+            raise OSError(1, "Operation not permitted")
+        link(new, path)
+        if fails:                                            # (NFS, if the first answer is lost)
+            raise FileExistsError(17, "File exists")
+    monkeypatch.setattr(os, "link", linked)
+    cli._announce(str(ready))
+    assert seen == [(f"{os.getpid()}\n", False)] and ready.read_text() == seen[0][0]
+    assert os.listdir(tmp_path) == ["ready"]
+    monkeypatch.setattr(os.path, "lexists", lambda _: False)
+    for other in (lambda: ready.write_text("another"), lambda: ready.unlink() or ready.symlink_to("nowhere")):
+        other()                                              # (made by another run since this one looked)
+        was = os.lstat(ready)
+        with pytest.raises(cli.SetupError, match="cannot create .*ready: "):
+            cli._announce(str(ready))
+        assert os.path.samestat(os.lstat(ready), was) and os.listdir(tmp_path) == ["ready"]
+
+
+def test_a_left_over_of_the_ready_file_is_named(tmp_path):
+    """In a container each run may have the same number."""
+    (tmp_path / f"ready.{os.getpid()}").touch()
+    with pytest.raises(cli.SetupError, match=f"cannot create .*ready.{os.getpid()}: File exists"):
+        cli._announce(str(tmp_path / "ready"))
+
+
+def test_no_ready_file_and_no_look_at_it_is_an_error(tmp_path, monkeypatch):
+    """Else the job script waits for it for ever."""
+    def gone(new, _):
+        os.unlink(new)
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(os, "link", gone)
+    with pytest.raises(cli.SetupError, match="cannot create .*ready: Input/output error"):
+        cli._announce(str(tmp_path / "ready"))
+
+
+@pytest.mark.parametrize("links", [True, False])
 @pytest.mark.parametrize("when", ["write", "close"])         # (a network file system may say so at the end only)
-def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeypatch, when):
+def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeypatch, when, links):
     def fails(*_):
         raise OSError(28, "No space left on device")
     Full = type("Full", (io.StringIO,), {when: fails})
+    ready, opened = str(tmp_path / "ready"), []
 
     def full(path, mode):
-        open(path, mode).close()
+        opened.append(path)
+        f = open(path, mode)
+        if path != ready and not links:                      # (the first one can still be written)
+            return f
+        f.close()
         return Full()
+
+    def none(*_):
+        raise OSError(95, "Operation not supported")
+    if not links:
+        monkeypatch.setattr(os, "link", none)
     monkeypatch.setattr(cli, "open", full, raising=False)
-    with pytest.raises(cli.SetupError, match="cannot create .*ready: No space left"):
-        cli._announce(str(tmp_path / "ready"))
-    assert os.listdir(tmp_path) == []
+    with pytest.raises(cli.SetupError, match="cannot create .*ready.*: No space left"):
+        cli._announce(ready)
+    assert os.listdir(tmp_path) == [] and (ready in opened) == (not links)       # (or the simulation would start)
 
 
 @needs_catalyst

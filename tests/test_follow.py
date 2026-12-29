@@ -136,6 +136,15 @@ def test_the_process_is_watched_also_when_no_more_files_can_be_opened(monkeypatc
             assert e.reason(NEVER) == f"process {p.pid} has ended"
 
 
+def test_a_process_that_has_ended_leaves_no_file_open():
+    with subprocess.Popen(["true"]) as p:
+        os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)  # (a zombie: it is still in /proc)
+        before = os.listdir("/proc/self/fd")
+        with pytest.raises(SetupError, match=f"no process {p.pid} runs"):
+            Ending(pid=p.pid)
+        assert os.listdir("/proc/self/fd") == before
+
+
 def test_idle_counts_from_the_last_file_that_was_found():
     clock = Clock()
     e = Ending(idle=10, clock=clock)
@@ -159,14 +168,16 @@ def test_idle_is_not_judged_on_a_look_that_failed():
     assert e.reason(long_ago, listed=False) is None
 
 
-def test_a_signal_is_noted_and_ends_a_wait():
+def test_a_signal_is_noted_and_ends_a_wait(monkeypatch):
     before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
     start = time.monotonic()
     with Stop() as stop:
         stop.sleep(0.3)
         assert stop.by is None and time.monotonic() - start >= 0.3
-        signal.raise_signal(signal.SIGTERM)                  # (to this process only)
-        signal.raise_signal(signal.SIGINT)
+        with monkeypatch.context() as m:                     # (a second one a second later would end pytest)
+            m.setattr(time, "monotonic", Clock())
+            signal.raise_signal(signal.SIGTERM)              # (to this process only)
+            signal.raise_signal(signal.SIGINT)
         stop.sleep(100)
     assert stop.by == "SIGTERM" and time.monotonic() - start < 50
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
@@ -184,13 +195,15 @@ def test_a_signal_does_not_need_standard_error(monkeypatch):
 
 def test_a_second_signal_ends_the_run_at_once(monkeypatch):
     """A second later: one that came through the launcher, too, is still the first."""
-    sent = []
+    sent, clock = [], Clock()
+    monkeypatch.setattr(time, "monotonic", clock)
     with Stop() as stop:
         signal.raise_signal(signal.SIGINT)
         monkeypatch.setattr(signal, "raise_signal", sent.append)
+        clock.now += 0.9
         stop._note(signal.SIGINT, None)
         assert sent == []
-        stop._since -= 1
+        clock.now += 0.1
         stop._note(signal.SIGTERM, None)
         assert sent == [signal.SIGTERM] and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
 

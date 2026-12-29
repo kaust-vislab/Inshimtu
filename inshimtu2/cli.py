@@ -7,6 +7,7 @@ with Catalyst's Python bindings on PYTHONPATH.
 import argparse
 import atexit
 import contextlib
+import errno
 import gc
 import io
 import itertools
@@ -334,17 +335,37 @@ def _run(a, stop):
 
 
 def _announce(path):
-    """Makes the file that says that the simulation may start. Never over another."""
+    """Makes the file that says that the simulation may start. Never over another, and it is there
+    only once it is written: if the disk is full, this run ends, so nothing may start. (Without hard
+    links it is there a moment before that, when one like it has just been written.)"""
+    new = making = f"{path}.{os.getpid()}"
     try:
-        f = open(path, "x")
+        _write_number(new)
+        making = path
         try:
-            with f:
-                f.write(f"{os.getpid()}\n")
-        except OSError:                       # (a full disk: the run ends, so nothing may start)
-            os.unlink(path)
-            raise
+            os.link(new, path)                # (fails if there is one)
+        except OSError as e:
+            if e.errno in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS):
+                _write_number(path)           # a file system without hard links
+            elif not (made := identity(path)) or made != identity(new):       # (NFS can fail and have made it)
+                raise
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(new)
     except OSError as e:
-        raise SetupError(f"--ready-file: cannot create {path}: {e.strerror}") from e
+        raise SetupError(f"--ready-file: cannot create {making}: {e.strerror}") from e
+
+
+def _write_number(path):
+    """A new file with the number of this process; none if it cannot be written."""
+    f = open(path, "x")
+    try:
+        with f:
+            f.write(f"{os.getpid()}\n")
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
 
 
 class _Changed(Exception):

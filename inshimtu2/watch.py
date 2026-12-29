@@ -102,7 +102,8 @@ class Watch:
     def scan(self, *, last=False):
         """The Items that have become whole since the last scan, in step order.
         OSError if the directory cannot be listed: that is not "nothing new".
-        ``last``: from now on, no files but those that are there now, and those taken back."""
+        ``last``: from the first such scan that can list the directory on, no files but
+        those that are there then, and those taken back."""
         if not self._failed:
             self._now += self.clock() - self._looked
         self._failed = True

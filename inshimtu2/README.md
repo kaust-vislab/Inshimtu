@@ -50,11 +50,12 @@ file has come for `--idle` seconds, whichever is first. `--idle` counts from the
 simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops. Time in which
 the file system hangs or the directory cannot be listed does not count as time without a new file, but the run
 also stops if the directory cannot be listed for `--idle` seconds.
-Files that are there at the stop are still processed. The run waits for those that are not whole yet, and for
-those that were deleted when their turn came, until none has become whole for `--drain-timeout` seconds (60,
-without the time that a look at a slow file system takes); each one left then is named and the exit
-status is 1. A new file is run as soon as it is whole, so a step may come before an earlier one that took
-longer to write; only files found whole at the same time are in step order.
+Files that are there at the stop are still processed (if the directory cannot be listed then, those that are
+there once it can). The run waits for those that are not whole yet, and for those that were deleted when
+their turn came, until none has become whole for `--drain-timeout` seconds (60, without the time that a look
+at a slow file system takes); each one left then is named and the exit status is 1. A new file is run as
+soon as it is whole, so a step may come before an earlier one that took longer to write; only files found
+whole at the same time are in step order.
 
 SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is being processed, with
 Catalyst closed as usual: a script can still write its last output. The first file that was not processed
@@ -72,7 +73,7 @@ In a job script, start the simulation only when new files are noticed (`--ready-
 files count as old:
 
 ```
-rm -f ready finished
+mkdir -p out; rm -f ready finished
 pvbatch --sym run_inshimtu2.py --watch out --done finished --ready-file ready \
     --scripts pipeline.py --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst &
 until [ -e ready ]; do kill -0 $! || exit 1; sleep 1; done    # (it may have stopped with an error)
