@@ -2,4 +2,7 @@ CMakeLists.txt.user*
 *.creator.user
 build
 /build.*
-
+__pycache__/
+*.pyc
+tests/env.sh
+.pytest_cache/

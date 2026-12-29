@@ -1,0 +1,113 @@
+# Inshimtu 2
+
+The Python rewrite of Inshimtu, on Catalyst 2's own Python bindings: no C++ of its
+own to build, no Boost. It is added here in small steps. Until the last one the C++
+version in `source/` stays the one to use; its README is [the one at the top](../README.md).
+
+## What is here so far
+
+- `blueprint.py`: image data and rectilinear grids described as Conduit Mesh
+  Blueprint, which is what Catalyst 2 takes. Fields are not copied where VTK's
+  memory layout allows it. A script sees the values, names (accents and `/` too), active
+  scalars and vectors, ghosts and field data that the file has; see Limits for the rest.
+- `catalyst_driver.py`: starts Catalyst with the scripts and runs them on each step.
+  As in the C++ version, the channel is `mainGrid` and each script gets
+  `--channel-name=mainGrid` and one `--variable-N=` per set of variables
+  (`paraview.catalyst.get_args()`). Start Python with `pvbatch --sym`: ParaView then runs as
+  it did under the C++ version. With `pvpython` a script's render window opens on the screen.
+- `reader.py`: reads `.vti`, `.pvti`, `.vtr` and `.pvtr` files with VTK's own readers.
+- `cli.py`: the command line. It processes the files given and those already in a directory;
+  following a directory comes in the next steps.
+
+## Running it
+
+```
+source tests/env.sh
+pvbatch --sym run_inshimtu2.py --initial a.vti b.vti --scripts pipeline.py \
+    --variables u,v --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
+pvbatch --sym run_inshimtu2.py --watch out --files 's_(\d+)\.pvti' --replay --scripts pipeline.py \
+    --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
+```
+
+Options that the C++ version had keep their names; those not in `--help` come in later steps.
+The files of `--initial` come first, in the order given; those in `--watch` follow in step
+order. Each file is processed once. The exit status is 0 only if every file was processed.
+
+- **Step:** the number the group `step` of `--files` (or its first group without a name) finds
+  in the file's name. A file without one gets the next number that no file has in its name, so without such
+  a group the files are numbered 0, 1, 2 and so on, as in the C++ version.
+- **Time:** the pattern's group `time`, else step times `--dt`, else the time stored in the
+  file (field data `TimeValue`, `TIME` or `time`), else the step.
+
+## Different from the C++ version on purpose
+
+- One piece of a larger image is drawn at its own place, not at the origin.
+- A bit array, a string array, an array without a name or a `/` in a name does not cost the
+  whole mesh.
+- Rotated image data (a direction matrix other than the identity) is refused. It was drawn
+  unrotated, in the wrong place.
+- A `/` in the name of field data becomes `_`: `wind/u` and `wind/v` arrive as `wind_u` and
+  `wind_v`, not as one array `wind` (with a further `_` if there is an array of that name).
+- Two scripts with the same file name in different directories both run (only the last one
+  did). Several scripts or sets of variables could crash, depending on the data.
+- A script that is not there stops the run at the start, and one that fails ends it, for the
+  other scripts too: ParaView never runs a failed script again. The C++ version went on
+  without it, and said that a script was not there only in its log file.
+- A step number ParaView's 32-bit timestep cannot hold is refused, not wrapped.
+- A file that cannot be read whole (one piece missing, say) fails: it is not passed to the
+  scripts in part, and the exit status is 1. The rest is still processed.
+- The time stored in a file is used; the C++ version always gave the step's number.
+- The step can come from the file's name. A second file with the same step fails, as its output
+  would replace the first one's: check which group of an older `--files` pattern comes first.
+- The files of `--initial` are taken in the order given, not sorted by path, and all of them:
+  with `--watch` and `--files`, the C++ version skipped those in another directory and those
+  that did not match, without a word.
+- Without `--variables` the scripts get all the data; they got none.
+- `.pvtr` files are read. The C++ version had no reader for them.
+- `--replay` with nothing in `--watch` that matches stops the run, also with `--initial`: it is
+  most likely a typing error. A link to a file that is gone fails; it was passed over.
+- A pipe or a device given as a file to `--initial` or as a script is refused: the run could wait on
+  it for ever. In `--watch` it is passed over, as before.
+- A file with several time steps in it is refused. Only its first was used, without a word.
+- The last step stays in memory until the scripts have run on the next one: allow for two steps.
+  It was freed at once, and a script that used it in `catalyst_finalize` got garbage or crashed.
+
+## Limits
+
+- One process only: a run with several MPI ranks stops at the start. They come in a later step.
+- A script cannot have the name of a Python module that is loaded, such as `json.py` or
+  `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which
+  others are loaded (`signal`, say) depends on the Python. The C++ version could run some of
+  these, as it loaded fewer modules.
+- An array whose length does not fit the mesh is refused: ParaView would drop the whole mesh,
+  and Catalyst still report success.
+- Point and cell arrays that are strings, and arrays without a name, are not passed.
+- Field data (the file's time, for example) is passed, but only the first string of an array of
+  strings.
+- A script does not get the names of a vector's components, nor the start of the index range of
+  a piece (it starts at 0; its place is right). An array that is both the active scalars and the
+  active vectors is only the scalars.
+- A script that keeps a step's data for a later one needs a `DeepCopy`: the memory is used again.
+  Its `catalyst_finalize` can still use the last step's data, but not the `time`, `timestep` and
+  `cycle` that ParaView adds to it, and only if its `catalyst_execute` updated its filters in
+  that step: if not, ParaView can crash as it updates them there. The C++ version had this limit too.
+- Several time steps in one piece of a `.pvti` or `.pvtr` are not noticed: the first is used. Nor
+  is a piece that is a pipe: VTK's reader waits on it.
+- A damaged file ends the whole run, not only its step, if it asks for more memory than there is
+  or if VTK's reader crashes on it (as on an empty `.vtr` without coordinates).
+- Patterns are Python's. Boost's `[[:digit:]]`, `\<` and the like are translated or refused, and
+  a named group is written `(?P<time>...)`.
+- A script path or argument with an accent needs a UTF-8 locale (`LC_ALL=C.UTF-8`).
+
+## Tests
+
+They need ParaView's Python and Catalyst 2 built with its Python bindings
+(`CATALYST_WRAP_PYTHON=ON`); without them they skip. Copy `tests/env.sh.example` to
+`tests/env.sh`, edit it, then:
+
+```
+pip install --target ~/pytest-site pytest      # ParaView's Python has no pytest
+source tests/env.sh
+export PYTHONPATH=~/pytest-site:$PYTHONPATH
+pvpython -m pytest tests
+```
