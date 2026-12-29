@@ -12,10 +12,13 @@ permissions:
   contents: read
 
 jobs:
-  # The whole history of every branch and tag, merges and commit messages too, as all of
-  # it is public. (Not the commits that only a closed pull request has: those up to #8 were
-  # scanned by hand.) If this finds a real secret, replace the secret first: taking it out
-  # of the code does not help. A false alarm goes into .gitleaksignore, as file:rule:line.
+  # The history of every branch and tag, merges and commit messages too, as all of it is
+  # public. (Not the commits that only a closed pull request has: those up to #8 were
+  # scanned by hand. And gitleaks passes over some files by their name, such as .svg, .png,
+  # .bin and package-lock.json.)
+  # If this finds a real secret, replace the secret first: taking it out of the code does not
+  # help. A false alarm in a file goes into .gitleaksignore, as file:rule:line. (Not one in a
+  # commit message: its line there changes with each commit.)
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -33,7 +36,7 @@ jobs:
           curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf gitleaks.tar.gz gitleaks
-      # (--redact: this log is public. -m: what a merge itself changed)
+      # (--redact: this log is public. -m: what a merge itself changed. --text: files that git takes for binary, too)
       - name: Scan
         shell: bash
         run: |
@@ -44,8 +47,8 @@ jobs:
           printf '#!/bin/sh\n"%s" "$@" || { rc=$?; echo "git failed: $rc" | tee -a "%s" >&2; exit $rc; }\n' \
             "$(command -v git)" "$failed" > "$RUNNER_TEMP/bin/git"
           chmod +x "$RUNNER_TEMP/bin/git"
-          PATH="$RUNNER_TEMP/bin:$PATH" "$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --no-color --log-opts="--full-history --all -m" . 2>&1 | tee "$log"
-          git log --all --format=%B | "$RUNNER_TEMP/gitleaks" stdin --redact --verbose --no-banner --no-color 2>&1 | tee -a "$log"
+          PATH="$RUNNER_TEMP/bin:$PATH" "$RUNNER_TEMP/gitleaks" git --redact --ignore-gitleaks-allow --verbose --no-banner --no-color --log-opts="--full-history --all -m --text" . 2>&1 | tee "$log"
+          git log --all --format=%B | "$RUNNER_TEMP/gitleaks" stdin --redact --ignore-gitleaks-allow --verbose --no-banner --no-color 2>&1 | tee -a "$log"
           if [ -e "$failed" ] || grep -E ' ERR | INF 0 commits scanned' "$log"; then exit 1; fi
 
   # Unsafe patterns in the Python code, and known holes in the packages.
@@ -63,10 +66,19 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -c .github/constraints.txt bandit pip-audit
-      - run: bandit -q -r . -x ./tests
+      # bandit reports success even if it could not read a file: then the last line fails
+      - name: bandit
+        shell: bash
+        run: |
+          bandit -r . -x ./tests 2>&1 | tee "$RUNNER_TEMP/bandit.log"
+          grep -F 'Files skipped (0)' "$RUNNER_TEMP/bandit.log"
       # (the tests assert and start programs, which are its low-level warnings)
-      - run: bandit -q -ll -r tests
+      - name: bandit, tests
         if: always()
+        shell: bash
+        run: |
+          bandit -ll -r tests 2>&1 | tee "$RUNNER_TEMP/bandit-tests.log"
+          grep -F 'Files skipped (0)' "$RUNNER_TEMP/bandit-tests.log"
       # One without a fixed release is accepted here: --ignore-vuln <id>, with the reason.
       - run: pip-audit -r .github/constraints.txt
         if: always()
