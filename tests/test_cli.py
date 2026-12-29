@@ -185,12 +185,12 @@ def catalyst_finalize():
 """
 
 
-def run(tmp_path, *argv, extra="", script=SCRIPT, python=("pvpython",)):
+def run(tmp_path, *argv, extra="", script=SCRIPT, python=("pvpython",), scripts=("-s", "s.py")):
     (tmp_path / "s.py").write_text(script.replace("EXTRA", repr(extra)))
     # render without a display, as on a compute node
     env = {"VTK_DEFAULT_OPENGL_WINDOW": "vtkEGLRenderWindow", **os.environ}
     env.pop("DISPLAY", None)
-    p = subprocess.run([pvpython_or_skip(python[0]), *python[1:], os.path.join(ROOT, "run_inshimtu2.py"), "-s", "s.py",
+    p = subprocess.run([pvpython_or_skip(python[0]), *python[1:], os.path.join(ROOT, "run_inshimtu2.py"), *scripts,
                         "--catalyst_lib", os.environ["INSHIMTU_CATALYST_LIB"], *map(str, argv)],
                        cwd=tmp_path, capture_output=True, text=True, timeout=120, env=env)
     out = tmp_path / "out.jsonl"

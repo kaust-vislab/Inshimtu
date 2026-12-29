@@ -20,6 +20,7 @@ version in `source/` stays the one to use; its README is [the one at the top](..
 - `watch.py`: finds the new files in a directory, each once it is whole: its content lacks nothing,
   and it has stayed the same for a second.
 - `follow.py`: follows a directory with that until the simulation is done.
+- `config.py`: reads the C++ version's JSON configuration files.
 - `cli.py`: the command line. It processes the files given and those already in a directory, or
   follows the directory.
 
@@ -70,8 +71,14 @@ until [ -e ready ]; do kill -0 $! || exit 1; sleep 1; done    # (it may have sto
 wait $! && exit $rc
 ```
 
+`--config FILE` reads the options from a JSON file of the C++ version (`testing/configs/` has examples).
+An option on the command line replaces the one in the file, a list as a whole. Relative paths count from
+the directory where the run is started. `pipelines`, `pipeline.commands`, `input.output_ready_signal` and
+`control.delete_processed_input_files` come in later steps: a file that uses them is refused.
+
 `--pause 30` waits before the first step, for ParaView to connect. Exit status: 0 if every file was
-processed, 1 if not or if the run could not start, 2 for a mistake on the command line.
+processed, 1 if not or if the run could not start, 2 for a mistake on the command line
+or in the `--config` file.
 
 - **Step:** the number the group `step` of `--files` (or its first group without a name) finds
   in the file's name. A file without one gets the next number that no file has in its name, so without such
@@ -89,6 +96,9 @@ processed, 1 if not or if the run could not start, 2 for a mistake on the comman
 - The done file need not be there at the start; without it the C++ version ended at once.
 - A new file is one that was not there at the start or has changed since, whatever its time stamp says: one
   that is moved or copied in with an old time counts, too.
+- In a `--config` file a value of the wrong kind is an error; the C++ version passed over most of them. So
+  is a key that is there twice; it took the first one. A key that is not known has no effect, as before,
+  but is named.
 - A directory that cannot be listed ends the run at the start; later it is tried again.
 - One piece of a larger image is drawn at its own place, not at the origin.
 - A bit array, a string array, an array without a name or a `/` in a name does not cost the

@@ -17,7 +17,7 @@ import signal
 import string
 import sys
 
-from . import __version__
+from . import __version__, config
 from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError, SetupError, data_time
 from .follow import Ending, Stop, follow
 from .reader import read
@@ -30,6 +30,8 @@ def parse_args(argv=None):
     argv = [re.sub(r"\A--(i|p)(?==|\Z)", lambda m: {"i": "--initial", "p": "--pause"}[m[1]], a) for a in argv]
     p = argparse.ArgumentParser(prog="inshimtu2", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version=f"inshimtu2 {__version__}")
+    p.add_argument("-c", "--config", metavar="FILE",
+                   help="JSON file of the C++ version with such options; one given here replaces that in the file")
     # (the C++ version's names; the others leave its short forms, such as --cat, unambiguous)
     many = {"nargs": "+", "action": "extend", "default": []}
     g = p.add_argument_group("files")
@@ -56,7 +58,7 @@ def parse_args(argv=None):
                    help="then wait for the files found but not whole yet, until none of them has "
                         "become whole for so long (default 60)")
     g = p.add_argument_group("Catalyst")
-    g.add_argument("-s", "--scripts", metavar="SCRIPT", required=True, **many,
+    g.add_argument("-s", "--scripts", metavar="SCRIPT", **many,
                    help="Catalyst scripts: files, packages (a directory or .zip), or names in PYTHONPATH")
     g.add_argument("--variables", metavar="SET", **many,
                    help="sets of variables (u,v w): the scripts get --variable-0=u,v --variable-1=w")
@@ -66,13 +68,28 @@ def parse_args(argv=None):
     g.add_argument("--catalyst_lib", metavar="DIR",
                    help="directory with ParaView's Catalyst library, <ParaView>/lib/catalyst "
                         "(else CATALYST_IMPLEMENTATION_PATHS)")
-    g.add_argument("-p", "--pause", type=float, default=0.0, metavar="SECONDS",
+    g.add_argument("-p", "--pause", type=float, metavar="SECONDS",
                    help="wait before the first step, for ParaView to connect")
     g = p.add_argument_group("run")
     g.add_argument("--ready-file", metavar="FILE",
                    help="create this file once new files in --watch are noticed: start the simulation then")
     g.add_argument("--quiet", action="store_true", help="no line per processed file")
     a = p.parse_args(argv)
+    if a.config:
+        try:
+            options, remarks = config.load(a.config)
+        except ValueError as e:
+            p.error(f"--config: {e}")
+        for remark in remarks:                # (now: it may be why something else is missing)
+            _say(remark, sys.stderr)
+        if a.replay:                          # (that one is only for following)
+            options.pop("done", None)
+        for name, value in options.items():
+            if getattr(a, name) in (None, [], ""):       # ("": a shell variable that is not set)
+                setattr(a, name, value)
+    a.pause = a.pause or 0.0
+    if not a.scripts:
+        p.error("say what to run: --scripts is required")
     if not (a.initial or a.watch):
         p.error("say what to process: --initial or --watch")
     stops = [n for n in ("done", "pid", "idle") if getattr(a, n) is not None]
