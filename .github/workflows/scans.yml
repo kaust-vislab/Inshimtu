@@ -37,23 +37,31 @@ jobs:
       - name: Scan
         shell: bash
         run: |
-          log="$RUNNER_TEMP/gitleaks.log"
-          "$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --no-color --log-opts="--full-history --all -m" . 2>&1 | tee "$log"
+          log="$RUNNER_TEMP/gitleaks.log" failed="$RUNNER_TEMP/git-failed"
+          # gitleaks reports success even if its git failed or was cut short, and may say nothing:
+          # it gets a git that leaves a file behind then
+          mkdir "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\n"%s" "$@" || { rc=$?; echo "git failed: $rc" | tee -a "%s" >&2; exit $rc; }\n' \
+            "$(command -v git)" "$failed" > "$RUNNER_TEMP/bin/git"
+          chmod +x "$RUNNER_TEMP/bin/git"
+          PATH="$RUNNER_TEMP/bin:$PATH" "$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --no-color --log-opts="--full-history --all -m" . 2>&1 | tee "$log"
           git log --all --format=%B | "$RUNNER_TEMP/gitleaks" stdin --redact --verbose --no-banner --no-color 2>&1 | tee -a "$log"
-          # gitleaks reports success even if git failed or was cut short
-          if grep -E ' ERR | INF 0 commits scanned' "$log"; then exit 1; fi
+          if [ -e "$failed" ] || grep -E ' ERR | INF 0 commits scanned' "$log"; then exit 1; fi
 
   # Unsafe patterns in the Python code, and known holes in the packages.
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]   # as in tests.yml: pytest needs more packages on 3.10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
       - run: pip install -c .github/constraints.txt bandit pip-audit
       - run: bandit -q -r . -x ./tests
       # (the tests assert and start programs, which are its low-level warnings)
