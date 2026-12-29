@@ -5,7 +5,7 @@ import re
 import pytest
 
 from conftest import needs_vtk
-from inshimtu2.watch import Watch
+from inshimtu2.watch import Watch, identity
 
 pytestmark = needs_vtk
 
@@ -24,9 +24,9 @@ def follow(tmp_path):
         clock = Clock()
         w = Watch(str(tmp_path), re.compile(pattern), settle=1.0, clock=clock)
 
-        def look(seconds=1.0):
+        def look(seconds=1.0, **how):
             clock.now += seconds
-            return [os.path.basename(i.path) for i in w.scan()]
+            return [os.path.basename(i.path) for i in w.scan(**how)]
         return w, look
     return go
 
@@ -81,6 +81,86 @@ def test_a_file_that_was_processed_before_is_not_new(tmp_path):
     assert [os.path.basename(i.path) for i in w.scan()] == ["b"]
 
 
+def test_a_file_that_was_processed_before_is_known_by_another_path_too(tmp_path):
+    (tmp_path / "out").mkdir()
+    (tmp_path / "link").symlink_to("out")
+    for n in "ab":
+        text(tmp_path / "out" / n)
+    w = Watch(str(tmp_path / "out"), re.compile(".*"), given=[str(tmp_path / "link" / "a"), str(tmp_path / "b")],
+              settle=0)
+    assert w.skipped == [str(tmp_path / "out" / "b")]        # (another b)
+    for n in "ab":
+        text(tmp_path / "out" / n, "written again\n")
+    w.scan()
+    assert [i.path for i in w.scan()] == w.skipped
+
+
+def test_what_a_look_takes_is_not_idle_time(tmp_path, follow, monkeypatch):
+    """A file system that hangs holds up the simulation, too."""
+    from inshimtu2 import watch
+    w, look = follow()
+    text(tmp_path / "s_1.txt")
+    look()
+    there = watch.there
+
+    def hangs(*a):
+        w.clock.now += 1000
+        return there(*a)
+    with monkeypatch.context() as m:
+        m.setattr(watch, "there", hangs)
+        look()
+    look()
+    assert w.listed_at - w.found_at == 2
+
+
+def test_a_file_that_goes_away_before_it_is_whole_is_told_once(tmp_path, follow):
+    w, look = follow()
+    text(tmp_path / "s_1.txt")
+    assert look() == [] and w.gone == []
+    (tmp_path / "s_1.txt").unlink()
+    assert look() == [] and w.gone == [str(tmp_path / "s_1.txt")]
+    assert look() == w.gone == []
+
+
+def test_a_file_can_be_waited_for_again(tmp_path, follow):
+    w, look = follow()
+    f = str(text(tmp_path / "s_1.txt"))
+    assert [look(), look()] == [[], ["s_1.txt"]]
+    w.again(f)
+    assert w.waiting == {f: "it has changed"} and w.owed == {f}
+    assert [look(), look(), look()] == [[], ["s_1.txt"], []] and w.owed == set()
+    w.again(f)
+    os.unlink(f)
+    assert look() == [] and w.gone == [f] and w.owed == {f}
+    text(tmp_path / "s_1.txt")                               # (replaced, and not in one step)
+    assert [look(), look()] == [[], ["s_1.txt"]] and w.owed == set()
+
+
+def test_a_file_that_was_taken_back_counts_at_the_end_too_if_it_returns(tmp_path, follow):
+    w, look = follow()
+    f = str(text(tmp_path / "s_1.txt"))
+    assert [look(), look()] == [[], ["s_1.txt"]]
+    os.unlink(f)
+    w.again(f)
+    assert w.waiting == {f: "it went away"}
+    assert look(last=True) == []
+    text(tmp_path / "s_1.txt")
+    text(tmp_path / "s_2.txt")                               # (this one comes too late)
+    assert [look(last=True), look(last=True)] == [[], ["s_1.txt"]] and w.waiting == {}
+
+
+def test_mounting_again_makes_no_file_new(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from inshimtu2 import watch
+    f = str(text(tmp_path / "s_1.txt"))
+    before, s = identity(f), os.stat(f)
+    other = SimpleNamespace(**{n: getattr(s, n) for n in dir(s) if n.startswith("st_")})
+    other.st_dev += 1
+    monkeypatch.setattr(watch.os, "stat", lambda _: other)
+    assert identity(f) == before
+
+
 def test_a_file_there_at_the_start_that_cannot_be_looked_at_for_a_moment_is_not_new(tmp_path, follow, monkeypatch):
     from inshimtu2 import watch
     text(tmp_path / "s_1.txt")
@@ -128,7 +208,10 @@ def test_a_vtk_file_waits_for_its_last_tag_and_its_pieces(tmp_path, follow):
         why, = w.waiting.values()
         assert "does not end with </VTKFile>" in why and (name == "s.pvti" or name in why)
         (tmp_path / name).write_bytes(whole[name])
-    assert [look(), look(0.5), look(0.6)] == [[], [], ["s.pvti"]]
+    assert [look(), look(0.5)] == [[], []]
+    w.clock.now += 0.6
+    item, = w.scan()
+    assert item.found == {str(tmp_path / n): identity(str(tmp_path / n)) for n in whole}
 
 
 def test_a_piece_written_over_in_place_starts_the_wait_again(tmp_path, follow):

@@ -557,6 +557,137 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     assert (code, ran) == (0, [(0, 7), (5, 5), (0, 0), (2, 2)])
     assert "stopping: the done file" in log and "done: processed 4, failed 0" in log
     assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in err
+    assert f"there already and not processed, unless written again (--replay is for those): {out / 's_1.vti'}\n" in err
+    assert f"{tmp_path / 'done'} is there already: the run stops when it is touched" in log
+
+
+@needs_catalyst
+def test_a_run_that_finds_no_new_file_fails(tmp_path, following):
+    """A wrong pattern, say: that is no success."""
+    for n in (1, 2, 10):
+        image(tmp_path / "out" / f"s_{n}.vti", n)
+    said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done")
+    image(tmp_path / "out" / "other.vti", 3)
+    (tmp_path / "done").write_text("")
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, []) and "s_1.vti to " in err and "s_10.vti, 3 files" in err
+    assert f"no new file in {tmp_path / 'out'} that matches 's_" in err
+
+
+@needs_catalyst
+def test_a_file_that_goes_away_before_it_is_whole_is_named(tmp_path, following):
+    said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done", "--verbosity", "debug")
+    (tmp_path / "out" / "s_1.vti").write_text("<VTKFile ")
+    said("waiting for ")
+    os.unlink(tmp_path / "out" / "s_1.vti")
+    end = time.monotonic() + 40
+    while "went away" not in (tmp_path / "err").read_text() and time.monotonic() < end:
+        time.sleep(0.05)
+    (tmp_path / "done").write_text("")
+    code, _, err, ran = ended()
+    assert (code, ran) == (1, []) and err.count("s_1.vti was there, and went away before it was whole") == 1
+    assert "that matches 's_" in err                         # (nothing at all was processed)
+
+
+@pytest.fixture
+def queued(tmp_path, following):
+    """A run whose script has step 1 for 3 seconds, while s_2.vti waits for its turn."""
+    script = (tmp_path / "s.py").read_text()
+    (tmp_path / "s.py").write_text(script.replace("    write(step", "    import time; time.sleep(3)\n    write(step"))
+    for n in (1, 2):
+        image(tmp_path / f"s_{n}.vti", n)
+    said, ended = following("-f", "s_[12].vti", "--done", "done", "--drain-timeout", 5)          # (steps are counted)
+    os.link(tmp_path / "s_2.vti", tmp_path / "out" / "s_2.vti")        # (both found in one look)
+    os.link(tmp_path / "s_1.vti", tmp_path / "out" / "s_1.vti")
+    said("script has 0")
+    return tmp_path / "out" / "s_2.vti", ended
+
+
+def wait_for_err(tmp_path, what):
+    end = time.monotonic() + 40
+    while what not in (tmp_path / "err").read_text() and time.monotonic() < end:
+        time.sleep(0.05)
+
+
+@needs_catalyst
+def test_a_file_that_changes_and_is_deleted_before_its_turn_fails_the_run(tmp_path, queued):
+    """It was there whole, and nobody has seen it: that is no success."""
+    f, ended = queued
+    os.utime(f, (5, 5))
+    wait_for_err(tmp_path, "s_2.vti has changed since")
+    f.unlink()
+    wait_for_err(tmp_path, "s_2.vti went away before its turn came (it is processed if it comes back)")
+    (tmp_path / "done").write_text("")
+    code, _, err, ran = ended()
+    assert (code, ran) == (1, [(0, 1)]) and f"not processed: {f}: it was deleted before its turn came" in err
+
+
+@needs_catalyst
+def test_a_file_that_is_replaced_while_it_waits_for_its_turn_is_processed(tmp_path, queued):
+    f, ended = queued
+    f.unlink()                                               # (not in one step, as mv does it)
+    wait_for_err(tmp_path, "s_2.vti went away since it was found to be whole")
+    image(f, 7)
+    (tmp_path / "done").write_text("")
+    code, _, err, ran = ended()
+    assert (code, ran) == (0, [(0, 1), (1, 7)]), err
+
+
+@needs_catalyst
+def test_a_file_that_changes_while_it_waits_for_its_turn_is_waited_for_again(tmp_path, queued):
+    f, ended = queued
+    os.utime(f, (5, 5))
+    (tmp_path / "done").write_text("")
+    code, _, err, ran = ended()
+    assert (code, ran) == (0, [(0, 1), (1, 2)]) and "s_2.vti has changed since it was found to be whole" in err
+
+
+@needs_catalyst
+def test_a_file_that_is_cut_when_its_turn_comes_is_waited_for_again(tmp_path, monkeypatch):
+    """Reading it fails: that is not its last word."""
+    f, again = str(image(tmp_path / "s_1.vti", 1)), []
+    item = cli.Item(f, 1, found={f: cli.identity(f)})
+    steps = cli._Steps(None, None, cli.Stop())
+    steps.watch = type("W", (), {"again": again.append})
+    os.truncate(f, 300)
+    steps.process([item])
+    assert (again, steps.good, steps.failed, steps.last) == ([f], 0, 0, -1)
+    os.unlink(f)                                             # (it may be about to be replaced)
+    steps.process([item])
+    assert (again, steps.failed, steps.last) == ([f, f], 0, -1)
+    image(tmp_path / "s_1.vti", 1)
+    os.utime(f, (5, 5))
+
+    def broken(path):
+        raise RuntimeError("the reader's own")
+    with monkeypatch.context() as m:                         # (another error is not hidden)
+        m.setattr(cli, "read", broken)
+        with pytest.raises(RuntimeError, match="the reader's own"):
+            steps.process([item])
+    os.truncate(f, 300)
+    item.found = {}                                          # (a file of --initial: there is no other look)
+    steps.process([item])
+    assert (len(again), steps.failed) == (2, 1)
+
+
+def test_what_a_terminal_would_obey_is_escaped(tmp_path, capsys, monkeypatch):
+    cli._say("a\x1b]0;b\x07\nc\udcff \u00e9")
+    assert capsys.readouterr().out == "inshimtu2: a\\x1b]0;b\\x07\\nc\\udcff \u00e9\n"
+    monkeypatch.setattr(cli.sys, "argv", ["x", "-w", str(tmp_path / "\x1b]0;b"), "--replay", "-s", "s.py"])
+    monkeypatch.setattr(cli.sys, "excepthook", None)
+    with pytest.raises(cli._Failed):
+        cli.launch()
+    assert "\\x1b]0;b" in (err := capsys.readouterr().err) and "\x1b" not in err
+
+
+@needs_catalyst
+def test_a_file_given_by_two_paths_is_run_once(tmp_path):
+    (tmp_path / "d").mkdir()
+    (tmp_path / "link").symlink_to("d")
+    image(tmp_path / "d" / "s_1.vti", 1)
+    (tmp_path / "d" / "s_2.vti").symlink_to("s_1.vti")       # (another name is another step)
+    p, out = run(tmp_path, "-w", "d", "--replay", "-i", "link/s_1.vti", "-f", r"s_(\d+)\.vti")
+    assert p.returncode == 0 and [x["step"] for x in out if "step" in x] == [1, 2]
 
 
 @needs_catalyst
@@ -637,7 +768,7 @@ def test_no_ready_file_if_the_run_does_not_start(tmp_path, monkeypatch):
         def finalize(self):
             pass
     monkeypatch.setattr(cli, "Driver", Driver)
-    assert cli.main(argv) == 0 and not ready.exists()
+    assert cli.main(argv) == 1 and not ready.exists()
 
 
 def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeypatch):
@@ -723,7 +854,7 @@ def test_a_log_that_cannot_be_written_does_not_end_the_run(tmp_path, reader):
 
 @needs_catalyst
 def test_a_file_that_is_never_whole_fails(tmp_path, following):
-    _, ended = following("-f", r"s_(\d+)\.vti", "--idle", 1, "--drain-timeout", 2)
+    _, ended = following("-f", r"s_(\d+)\.vti", "--idle", 5, "--drain-timeout", 2)
     image(tmp_path / "whole.vti", 2)
     data = (tmp_path / "whole.vti").read_bytes()
     (tmp_path / "out" / "s_1.vti").write_bytes(data[:300])

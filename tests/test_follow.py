@@ -134,6 +134,16 @@ def test_a_signal_is_noted_and_ends_a_wait():
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
 
 
+def test_a_signal_does_not_need_standard_error(monkeypatch):
+    """With `2>&1 | tee log`, Ctrl-C ends tee, too: the step must not get the error of that."""
+    def gone(*_):
+        raise BrokenPipeError(32, "Broken pipe")
+    with Stop() as stop:
+        monkeypatch.setattr(os, "write", gone)
+        signal.raise_signal(signal.SIGINT)
+    assert stop.by == "SIGINT"
+
+
 def test_a_second_signal_ends_the_run_at_once(monkeypatch):
     """A second later: one that came through the launcher, too, is still the first."""
     sent = []
@@ -164,7 +174,8 @@ class Script:
     directory = "/out"
 
     def __init__(self, *looks):
-        self.looks, self.waiting, self.lasts = list(looks), {}, []
+        self.looks, self.waiting, self.gone, self.lasts = list(looks), {}, [], []
+        self.owed = set()
 
     def scan(self, *, last=False):
         self.lasts.append(last)
@@ -225,11 +236,61 @@ def test_the_wait_ends_and_names_what_is_not_whole():
     assert processed == [] and left == {"c": "it is cut"}
 
 
+def test_a_file_that_was_whole_and_is_gone_is_waited_for_too():
+    """It may be about to be replaced; if it does not come back, it is named."""
+    w = Script(([], {}))
+    w.owed = {"b", "c"}
+    assert go(w, 1)[2] == dict.fromkeys("bc", "it was deleted before its turn came") and len(w.lasts) == 7
+    w = Script(([], {}))
+    w.owed = {"b"}
+    assert list(go(w, 9, signal_after=1)[2]) == ["b"] and w.lasts == [False, True]       # (not after a signal)
+    w = Script(([], {}), ([], {}), ([], {}), ([Item("b")], {}))
+    w.owed = {"b"}
+    scan = w.scan
+
+    def back(**k):
+        items = scan(**k)
+        w.owed -= {i.path for i in items}
+        return items
+    w.scan = back
+    assert go(w, 1) == (["b"], ["stopping: enough"], {}) and len(w.lasts) == 4
+    w = Script(([], {"c": "cut"}))
+    w.owed = {"c"}
+    assert go(w, 1)[2] == {"c": "cut"}                       # (still there: why it is not whole)
+
+
 def test_what_the_scripts_take_does_not_use_up_the_wait():
     cut = {"c": "cut"}
     looks = [([], {})] + [([Item(str(n))], cut) for n in range(5)] + [([], cut)] * 3 + [([Item("c")], {})]
     processed, _, left = go(Script(*looks), 1, took=100.0)
     assert processed[-1] == "c" and left == {}
+
+
+def test_a_file_that_changes_each_time_does_not_keep_the_wait_going():
+    w, clock, reads = Script(([Item("c")], {})), Clock(), []
+
+    def process(items):
+        clock.now += 1
+        reads.append(1)
+        assert len(reads) < 100
+        w.waiting = w.looks[0][1]
+        w.waiting["c"] = "it has changed"                    # (Watch.again)
+    ending = SimpleNamespace(reason=lambda *_, **__: "enough")
+    assert follow(w, ending, process, lambda *_: None, clock, drain=5.0, clock=clock) == {"c": "it has changed"}
+
+
+def test_a_look_that_takes_long_does_not_use_up_the_wait():
+    """On a file system that hangs, say."""
+    w, clock = Script(([], {"c": "cut"}), ([], {"c": "cut"}), ([Item("c")], {})), Clock()
+    scan, processed = w.scan, []
+
+    def slow(**k):
+        clock.now += 100
+        return scan(**k)
+    w.scan = slow
+    ending = SimpleNamespace(reason=lambda *_, **__: "enough")
+    left = follow(w, ending, processed.extend, lambda *_: None, clock, drain=5.0, clock=clock)
+    assert (left, processed) == ({}, [Item("c")])
 
 
 def test_a_directory_that_cannot_be_listed():

@@ -2,7 +2,7 @@
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .reader import lacks, pieces
 
@@ -12,6 +12,7 @@ class Item:
     path: str
     step: int | None = None         # None: the name has none
     time: float | None = None
+    found: dict = field(default_factory=dict)       # its files, as they were when found to be whole
 
 
 def match(path, pattern):
@@ -54,12 +55,13 @@ def there(directory, pattern):
 
 
 def identity(path):
-    """Which file, and which writing of it, is at ``path``; None if that cannot be told."""
+    """Which file, and which writing of it, is at ``path``; None if that cannot be told.
+    (Not st_dev: a network file system may get another one when it is mounted again.)"""
     try:
         s = os.stat(path)
     except OSError:
         return None
-    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
+    return s.st_ino, s.st_size, s.st_mtime_ns
 
 
 class Watch:
@@ -73,22 +75,36 @@ class Watch:
         self.directory, self.pattern = directory, pattern
         self.settle, self.clock = settle, clock
         self._old = {i.path: identity(i.path) for i in there(directory, pattern)}
-        self._given = {*given}
+        # (by the path that the listing gives: that of ``given`` may go through a link)
+        real = os.path.realpath(directory)
+        self._given = {os.path.join(directory, os.path.basename(f)) for f in given
+                       if os.path.realpath(os.path.dirname(f)) == real}
+        self.skipped = [p for p in self._old if p not in self._given]      # there already, in step order
         self._last = None             # after scan(last=True): the only files that count
         self.listed_at = self.found_at = None     # by the clock: the last look, the last new file
         self._new = set()             # paths found so far, whole or not
         self._seen = {}               # path -> the identities of its files, and since when
         self.waiting = {}             # path of a new file not given yet -> why
+        self.gone = []                # those that waited at the look before and are no longer there
+        self.owed = set()             # paths taken back (again) and not given since
 
     def scan(self, *, last=False):
         """The Items that have become whole since the last scan, in step order.
         OSError if the directory cannot be listed: that is not "nothing new".
-        ``last``: from now on, no files but those that are there now."""
+        ``last``: from now on, no files but those that are there now, and those taken back."""
         now = self.clock()
+        try:
+            return self._scan(now, last)
+        finally:                              # (what a look takes, if the file system hangs, say, is not idle time)
+            if self.found_at is not None:
+                self.found_at += self.clock() - now
+
+    def _scan(self, now, last):
         listed = there(self.directory, self.pattern)
         self.listed_at = now
         if last and self._last is None:
-            self._last = {i.path for i in listed}
+            self._last = {i.path for i in listed} | self.owed
+        self.gone = sorted(self.waiting.keys() - {i.path for i in listed})
         found, self.waiting = [], {}
         for item in listed:
             if item.path in self._given or self._is_old(item.path):
@@ -105,8 +121,15 @@ class Watch:
                 found.append(item)
         for item in found:                    # (here: an error above loses none of them)
             self._given.add(item.path)
-            del self._seen[item.path]
+            self.owed.discard(item.path)
+            item.found = self._seen.pop(item.path)[0]
         return found
+
+    def again(self, path):
+        """Take back a file that was given and has changed, or gone, before it was read: wait for it anew."""
+        self._given.discard(path)
+        self.owed.add(path)
+        self.waiting[path] = "it has changed" if os.path.lexists(path) else "it went away"
 
     def _is_old(self, path):
         if path not in self._old:
@@ -124,18 +147,18 @@ class Watch:
         why = lacks(path)
         if why is None:
             try:
-                now = [identity(f) for f in (path, *pieces(path))]
+                now = {f: identity(f) for f in (path, *pieces(path))}
             except OSError as e:
                 why = str(e)
         if why:
             self._seen.pop(path, None)
             return why
         before, since = self._seen.get(path, (None, None))
-        if now != before or None in now:
+        if now != before or None in now.values():
             self._seen[path] = now, self.clock()
         else:
             # (time stamps in whole seconds, as on Lustre, do not show a second write in the same one)
-            coarse = all(mtime % 10**9 == 0 for *_, mtime in now)
+            coarse = all(mtime % 10**9 == 0 for *_, mtime in now.values())
             if looked - since >= self.settle + coarse:
                 return None
         return "it may still be written to"

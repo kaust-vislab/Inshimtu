@@ -22,7 +22,7 @@ from . import __version__, config
 from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError, SetupError, data_time
 from .follow import Ending, Stop, follow
 from .reader import read
-from .watch import Item, Watch, match, there
+from .watch import Item, Watch, identity, match, there
 
 
 # (as in the C++ version)
@@ -56,13 +56,15 @@ def parse_args(argv=None):
                         "the file, else the step)")
     g = p.add_argument_group("when to stop following --watch (the first that happens)")
     g.add_argument("-d", "--done", metavar="FILE",
-                   help="this file, not in --watch, appears or is touched: the simulation is done")
+                   help="this file appears or is touched: the simulation is done (in --watch, its name "
+                        "must not match --files)")
     g.add_argument("--pid", type=int, help="this process, on this computer, has ended")
     g.add_argument("--idle", type=float, metavar="SECONDS",
-                   help="no new file for so long (counted from the first one)")
+                   help="no new file for so long (counted from the first one, without the time that the "
+                        "looks at --watch take)")
     g.add_argument("--drain-timeout", type=float, default=60.0, metavar="SECONDS",
-                   help="then wait for the files found but not whole yet, until none of them has "
-                        "become whole for so long (default 60)")
+                   help="then wait for the files found but not whole yet, or deleted when their turn came, until "
+                        "none of them has become whole for so long (default 60; less than 3 may lose the last file)")
     g = p.add_argument_group("Catalyst")
     g.add_argument("-s", "--scripts", metavar="SCRIPT", **many,
                    help="Catalyst scripts: files, packages (a directory or .zip), or names in PYTHONPATH")
@@ -237,7 +239,7 @@ def launch():
             return
         if not isinstance(e.code, str):       # argparse: before ParaView has started
             raise
-        print(e.code, file=sys.stderr, flush=True)
+        print("\n".join(map(_printable, e.code.split("\n"))), file=sys.stderr, flush=True)
         rc = 1
     # No sys.exit: under pvbatch it skips MPI_Finalize (mpirun then reports an
     # abnormal exit) and, once a script has rendered, crashes, with the crash's
@@ -247,14 +249,18 @@ def launch():
         raise _Failed
 
 
+def _printable(text):
+    """A file name may hold what the output cannot, or what a terminal obeys: escaped."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def _say(msg, level=None):
     """``level``: one of LEVELS, or None for the progress of the run."""
     if LEVELS.index(level or "warning") < LEVELS.index(_shown["level"]) or level is None and _shown["quiet"]:
         return
     file = sys.stderr if level in ("warning", "error", "fatal") else sys.stdout
-    # (a file name may hold what the output cannot: escaped)
     enc = getattr(file, "encoding", None) or "utf-8"
-    print(f"inshimtu2: {msg}".encode(enc, "backslashreplace").decode(enc), file=file, flush=True)
+    print(f"inshimtu2: {_printable(msg)}".encode(enc, "backslashreplace").decode(enc), file=file, flush=True)
 
 
 def _ranks():
@@ -284,13 +290,19 @@ def _run(a, stop):
                 ending = Ending(done=a.done, pid=a.pid, idle=a.idle)
                 if a.ready_file and os.path.lexists(a.ready_file):
                     raise SetupError(f"--ready-file: {a.ready_file} is there already (from an earlier run?)")
-                _say(f"following {a.watch}")
         except OSError as e:
             raise SetupError(f"--watch: cannot list {a.watch}: {e.strerror}") from e
         if a.replay:
             if not watched:
                 raise SetupError(f"no file in {a.watch} matches {a.files.pattern!r}: nothing to process")
             items += watched
+        else:
+            _say(f"following {a.watch}")
+            if old := watch.skipped:
+                _say(f"there already and not processed, unless written again (--replay is for those): {old[0]}"
+                     + (f" to {old[-1]}, {len(old)} files" if len(old) > 1 else ""), "warning")
+            if a.done and ending.done_is_there:
+                _say(f"{a.done} is there already: the run stops when it is touched again")
     driver = Driver(a.scripts, channel=a.channel, variables=a.variables,
                     search_path=a.catalyst_lib, script_args=a.arg)
     steps = _Steps(driver, a.dt, stop)
@@ -300,13 +312,17 @@ def _run(a, stop):
         if a.pause and not stop.by:
             _say(f"connect ParaView now: the first step comes in {a.pause:g} s")
             stop.sleep(a.pause)
-        once = {}                             # each file once
+        once = {}                             # each file once, also if a link leads to its directory
+        real = {d: os.path.realpath(d) for d in {os.path.dirname(i.path) for i in items}}
         for i in items:
-            once.setdefault(i.path, i)
+            once.setdefault((real[os.path.dirname(i.path)], os.path.basename(i.path)), i)
         steps.process(list(once.values()))
         if watch:
+            steps.watch, before = watch, steps.good + steps.failed
             for path, why in follow(watch, ending, steps.process, _say, stop, drain=a.drain_timeout).items():
                 steps.fail(f"not processed: {path}: {why}")
+            if steps.good + steps.failed == before and not (stop.by and before):
+                steps.fail(f"no new file in {a.watch} that matches {a.files.pattern!r} was processed")
     except CatalystFailed as e:
         raise SetupError(f"stopped: {e}") from e
     finally:
@@ -329,6 +345,10 @@ def _announce(path):
         raise SetupError(f"--ready-file: cannot create {path}: {e.strerror}") from e
 
 
+class _Changed(Exception):
+    """A file is not as it was when it was found to be whole."""
+
+
 class _Steps:
     """Runs the scripts on files, and counts."""
 
@@ -338,6 +358,7 @@ class _Steps:
         self.ran = {}                         # step -> its file, and whether that has it in its name
         self.taken = set()                    # the steps in the names seen so far, and those given
         self.last = -1
+        self.watch = None                     # what the items come from, if it can give one again
 
     def fail(self, message, count=1):
         self.failed += count
@@ -350,7 +371,7 @@ class _Steps:
                 rest = len(items) - n
                 return self.fail(f"not processed after signal {self.stop.by}: {item.path}"
                                  + (f" and {rest - 1} more" if rest > 1 else ""), rest)
-            named = item.step is not None
+            named, last = item.step is not None, self.last
             if not named:                     # the next number that no name has
                 item.step = next(n for n in itertools.count(self.last + 1) if n not in self.taken)
                 self.taken.add(item.step)
@@ -366,6 +387,13 @@ class _Steps:
                          "warning")
                 details = _process(self.driver, item, self.dt)
                 self.ran[item.step] = item.path, named
+            except _Changed:                  # (it may have been half the old and half the new)
+                what = "has changed" if os.path.lexists(item.path) else "went away"
+                _say(f"{item.path} {what} since it was found to be whole: waiting for it again", "warning")
+                if not named:
+                    self.taken.discard(item.step)
+                self.last = last
+                self.watch.again(item.path)
             except (OSError, ExecuteError) as e:       # one bad file does not stop the run
                 self.fail(f"step {item.step} failed: {item.path}: {e}")
             else:
@@ -377,7 +405,15 @@ class _Steps:
 def _process(driver, item, dt):
     """Runs the scripts on the file. What it holds and the time it took, as text."""
     start = clock.monotonic()
-    data = read(item.path)
+    failed = data = None
+    try:
+        data = read(item.path)
+    except OSError as e:
+        failed = e
+    if any(identity(path) != state for path, state in item.found.items()):
+        raise _Changed
+    if failed:
+        raise failed
     was_read = clock.monotonic()
     time = item.time
     try:

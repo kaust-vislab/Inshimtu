@@ -40,16 +40,19 @@ The last one follows a simulation: start it first, and `touch finished` when the
 
 Options that the C++ version had keep their names; those not in `--help` come in later steps.
 The files of `--initial` come first, in the order given; those in `--watch` follow in step
-order. Each file is processed once. The exit status is 0 only if every file was processed.
+order. Each file is processed once.
 
 With `--replay` the files that are in `--watch` already are processed, and no others. Without it only new
-ones are: those there at the start count once they are written again. The run stops when the `--done`
+ones are: those there at the start count once they are written again. A warning names them, so start
+the run before the simulation writes, or give them with `--initial`. The run stops when the `--done`
 file appears or is touched, when the process `--pid` (on the same computer) has ended, or when no new
 file has come for `--idle` seconds, whichever is first. `--idle` counts from the first new file: if the
 simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops.
-Files that are there at the stop are still processed. The run waits for those that are not whole yet,
-until none has become whole for `--drain-timeout` seconds (60); each one left then is named and the
-exit status is 1.
+Files that are there at the stop are still processed. The run waits for those that are not whole yet, and
+for those that were deleted when their turn came, until none has become whole for `--drain-timeout` seconds
+(60); each one left then is named and the exit status is 1. A new file is run as soon as it is whole, so a
+step may come before an earlier one that took longer to write; only files found whole at the same time are
+in step order.
 
 SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is being processed, with
 Catalyst closed as usual: a script can still write its last output. The first file that was not processed
@@ -82,8 +85,9 @@ run the scripts, `debug` why a file is still waited for. The lines on the progre
 `warning`, too, unless `--quiet` is given. Warnings and errors go to standard error.
 
 `--pause 30` waits before the first step, for ParaView to connect. Exit status: 0 if every file was
-processed, 1 if not or if the run could not start, 2 for a mistake on the command line
-or in the `--config` file.
+processed that the run was to process, 1 if not, if it followed a directory without a new file (unless a
+signal ended it after files of `--initial`) or if the run could not start, 2 for a mistake on the command
+line or in the `--config` file.
 
 - **Step:** the number the group `step` of `--files` (or its first group without a name) finds
   in the file's name. A file without one gets the next number that no file has in its name, so without such
@@ -98,7 +102,8 @@ or in the `--config` file.
 - A new file is processed as soon as it is whole. The C++ version did not look whether it was: it could
   read one that was half written, and kept the first one back until there was a second.
 - The files written just before the done file are processed. They could be lost.
-- The done file need not be there at the start; without it the C++ version ended at once.
+- The done file need not be there at the start; without it the C++ version ended at once. It counts as soon as
+  it is written or touched after the start; before the C++ version's first look that was lost.
 - A new file is one that was not there at the start or has changed since, whatever its time stamp says: one
   that is moved or copied in with an old time counts, too.
 - In a `--config` file a value of the wrong kind is an error; the C++ version passed over most of them. So
@@ -108,6 +113,15 @@ or in the `--config` file.
   messages go to standard error; they went only to `everything.log`, which grew with each run, and
   `latest_readable.log`. A `--verbosity` that does not exist is an error; it meant
   everything, and so did leaving the option out.
+- A file that is written again while it waits for its turn, or deleted and written anew, is waited for again,
+  until it is whole.
+- Without `--files` every file in `--watch` counts; the C++ version then followed nothing.
+- Files found at the same time come in the order of their numbers, `s_9` before `s_10`; it was the order of
+  the text.
+- The done file may be in the directory that is followed, if its name does not match `--files`. The C++ version
+  then did not follow that directory.
+- A run that follows a directory and processes no new file ends with status 1: the pattern or the directory
+  is probably wrong, or the simulation failed. It was 0.
 - A directory that cannot be listed ends the run at the start; later it is tried again.
 - One piece of a larger image is drawn at its own place, not at the origin.
 - A bit array, a string array, an array without a name or a `/` in a name does not cost the
@@ -142,6 +156,15 @@ or in the `--config` file.
 
 ## Limits
 
+- A file that is deleted before it is whole, or before its turn comes, and does not come back, is not processed.
+  In the first case a warning names it, in the second the run ends with status 1. A file that comes and goes
+  between two looks, or while a script runs, is not noticed.
+- Give each run of a simulation an empty directory. If it writes over the files of an earlier run, and a `.pvti`
+  file more than a second before one of its pieces, the old piece is taken: it is whole and does not change.
+- The simulation may run on another node if the directory is on Lustre or NFS. On Lustre, a run on one compute
+  node followed a writer on another: each file was processed once, whole, 2 to 5 seconds after it was closed.
+  On NFS (version 3, between two nodes) only the look for new files was tested: it saw what was written
+  before. That is not so if it is mounted with `nocto` or a long `actimeo`.
 - One process only: a run with several MPI ranks stops at the start. They come in a later step.
 - A script cannot have the name of a Python module that is loaded, such as `json.py`,
   `signal.py` or `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which

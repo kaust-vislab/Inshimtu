@@ -1,4 +1,5 @@
 """Follow a directory until the simulation that writes into it is done."""
+import contextlib
 import errno
 import os
 import signal
@@ -34,7 +35,8 @@ class Stop:
         if not self.by:
             self.by, self._since = signal.Signals(number).name, now
             # (not print: the signal may have come in the middle of one)
-            os.write(2, f"inshimtu2: {self.by}: ending after this step (once more: at once)\n".encode())
+            with contextlib.suppress(OSError):          # (a reader that has gone, a full disk)
+                os.write(2, f"inshimtu2: {self.by}: ending after this step (once more: at once)\n".encode())
         elif now - self._since >= 1:          # (a launcher may pass one on twice)
             signal.signal(number, signal.SIG_DFL)
             signal.raise_signal(number)
@@ -61,7 +63,8 @@ class Ending:
             except OSError as e:              # (or it would be taken for a new one later)
                 if e.errno not in (errno.ENOENT, errno.ENOTDIR):
                     raise SetupError(f"--done: cannot look at {done}: {e.strerror}") from e
-            self._done = identity(done)
+            self._done = identity(done)       # (None: not there yet)
+            self.done_is_there = self._done is not None
         if pid:
             # the time it started: a later process may get the same number
             self._started = _started(pid)
@@ -104,7 +107,8 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
     """Give ``process`` the new files, as lists of Items, until ``ending`` says
     stop; then those that are there by then, for which it waits until ``drain``
     seconds pass without one that has become whole. After a signal (``stop``) it
-    does not wait. Returns what was not processed: path -> why."""
+    does not wait. Returns what was not processed: path -> why. (A file that went away
+    before it was whole is only said; one that was found whole counts.)"""
     failure = None
     reason = None
     said = {}                                 # why a file is waited for, as last said
@@ -115,7 +119,15 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
         for path, why in watch.waiting.items():
             if said.get(path) != why:
                 say(f"waiting for {path}: {why}", "debug")
-        said = watch.waiting
+        for path in watch.gone:
+            if path in watch.owed:
+                say(f"{path} went away before its turn came (it is processed if it comes back)", "warning")
+            else:
+                say(f"not processed: {path} was there, and went away before it was whole", "warning")
+        said = dict(watch.waiting)
+
+    def left_over():                          # (one that was taken back and is gone may come back, too)
+        return {**dict.fromkeys(sorted(watch.owed), "it was deleted before its turn came"), **watch.waiting}
     while reason is None:
         try:
             items = watch.scan()
@@ -133,15 +145,18 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
     say(f"stopping: {reason}")
     since = clock()
     while True:
+        start = clock()
         try:
             items = watch.scan(last=True)
         except OSError as e:
-            left = {**watch.waiting, watch.directory: f"cannot be listed: {e.strerror}"}
+            left = {**left_over(), watch.directory: f"cannot be listed: {e.strerror}"}
         else:
+            since += clock() - start          # (a look that takes long, too, does not count)
             looked(items)
             process(items)
-            left = watch.waiting
-            if items:                         # (what the scripts took does not count)
+            left = left_over()
+            # (what the scripts took does not count, unless all files have changed since: it would never end)
+            if any(i.path not in left for i in items):
                 since = clock()
         if left and stop.by and not reason.endswith(stop.by):
             say(f"signal {stop.by}: not waiting any longer")
