@@ -88,10 +88,10 @@ def _from_boost(pattern):
     def one(m):
         if m[0][0] != "[":
             return words.get(m[0], m[0])
-        if re.search(r"\[[.=]", re.sub(r"\\.", "x", m[0][1:])):      # [[.hyphen.]], [[=a=]]
-            raise re.error(f"{m[0]} is not supported")
-        # within the outer brackets: [:digit:] alone is these characters, to Boost too
-        return "[" + re.sub(r"\[:(\^?\w+):\]", named, m[0][1:-1]) + "]"
+        inside = m[0][1:-1]                   # ([:digit:] alone is these characters, to Boost too)
+        if re.search(r"\[[.:=]", re.sub(r"\\.|\[:\^?\w+:\]", "x", inside)):       # [[.hyphen.]], [[=a=]], [[:digit:]
+            raise re.error(f"{m[0]}: what [. [= or [: starts there is not supported, or lacks a bracket")
+        return "[" + re.sub(r"\[:(\^?\w+):\]", named, inside) + "]"
     # a whole [...], or an escaped character
     return re.sub(r"\[\^?\]?(?:\[:\^?\w+:\]|\\.|[^]\\])*\]|\\.", one, pattern, flags=re.S)
 

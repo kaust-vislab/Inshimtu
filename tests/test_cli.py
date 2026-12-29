@@ -87,6 +87,13 @@ def test_the_cpp_versions_patterns(pattern, name, other):
     assert files.fullmatch(name) and not files.fullmatch(other)
 
 
+@pytest.mark.parametrize("pattern", [r"s_[[:digit:]\.vti", r"s_[^a[:digit:]+\.vti", "[[:step:]]", "[[.a.]]"])
+def test_a_pattern_boost_refuses_or_python_cannot_do_is_an_error(pattern):
+    """The first two lack a "]": Python would take them for a set of characters."""
+    with pytest.raises(SystemExit):
+        cli.parse_args(["-w", "x", "--replay", "-s", "s.py", "-f", pattern])
+
+
 def test_replay_order(tmp_path):
     for n in ("s_10.vti", "s_9.vti", "s_100.vti", "other"):
         (tmp_path / n).write_text("")
