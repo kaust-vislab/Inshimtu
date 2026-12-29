@@ -16,6 +16,7 @@ version in `source/` stays the one to use; its README is [the one at the top](..
   (`paraview.catalyst.get_args()`). Start Python with `pvbatch --sym`: ParaView then runs as
   it did under the C++ version. With `pvpython` a script's render window opens on the screen.
 - `reader.py`: reads `.vti`, `.pvti`, `.vtr` and `.pvtr` files with VTK's own readers.
+  It also tells what a file that is still being written lacks: its last tag, or a piece.
 - `cli.py`: the command line. It processes the files given and those already in a directory;
   following a directory comes in the next steps.
 

@@ -1,5 +1,7 @@
-"""Read one step's file into VTK data, with VTK's own readers for its XML files."""
+"""Read one step's file into VTK data, with VTK's own readers for its XML files;
+and say what a file that is still being written lacks."""
 import os
+import re
 import stat
 from contextlib import contextmanager
 
@@ -12,18 +14,12 @@ HARMLESS = "Error reading InformationKey element for vtkDataArray::L2_NORM_"
 
 def read(path):
     """The data set in ``path``; OSError if it cannot be read whole."""
-    import vtkmodules.vtkIOXML as io
-    if not stat.S_ISREG(os.stat(path).st_mode):      # (opening a pipe would wait for ever)
-        raise OSError(f"{path} is not a regular file")
-    with open(path, "rb"):                    # says why, if it cannot be opened
+    with _open(path):                         # says why, if it cannot be opened
         pass
-    name = os.fsencode(path)                  # (VTK's Python takes only UTF-8 as text)
-    # by content, as in the C++ version: a name may end in anything
-    readers = (getattr(io, r)() for r in READERS)
-    r = next((r for r in readers if r.CanReadFile(name)), None)
+    r = _reader(path)
     if r is None:
         raise OSError(f"no reader for {path}: it is not a .vti, .pvti, .vtr or .pvtr file, or not a whole one")
-    r.SetFileName(name)
+    r.SetFileName(os.fsencode(path))
     # VTK only prints its errors (a missing or cut piece, say) and returns less data
     with _errors(r) as errors:
         r.Update()
@@ -32,6 +28,86 @@ def read(path):
     if r.GetNumberOfTimeSteps() > 1:          # VTK would give the first
         raise OSError(f"{path} holds {r.GetNumberOfTimeSteps()} time steps: only files with one are supported")
     return r.GetOutput()
+
+
+def _open(path):
+    if not stat.S_ISREG(os.stat(path).st_mode):      # (opening a pipe would wait for ever)
+        raise OSError(f"{path} is not a regular file")
+    return open(path, "rb")
+
+
+def _reader(path):
+    """VTK's reader for the file, by its content as in the C++ version (a name
+    may end in anything), or None."""
+    import vtkmodules.vtkIOXML as io
+    readers = (getattr(io, r)() for r in READERS)
+    # (bytes: VTK's Python takes only UTF-8 as text)
+    return next((r for r in readers if r.CanReadFile(os.fsencode(path))), None)
+
+
+def lacks(path):
+    """What the file still lacks to be whole, as text; None if nothing that its
+    content tells. VTK's XML files end with </VTKFile>, and a parallel one names
+    its pieces, which have to be whole too. Other formats do not tell, nor does
+    a file that is written over an older one: that one's end is still there."""
+    try:
+        return _cut(path) or next((f"its piece {p}: {why}" for p in pieces(path) if (why := _cut(p))), None)
+    except OSError as e:
+        return str(e)
+
+
+def _cut(path):
+    """What this one file lacks, or None."""
+    try:
+        with _open(path) as f:
+            start = f.read(4096).removeprefix(b"\xef\xbb\xbf")
+            if not start.strip(b"\0"):        # (a writer may reserve the space first)
+                return "it has no content yet"
+            if start.lstrip()[:1] not in (b"", b"<"):
+                return None                   # not XML
+            # the first tag; if it is not there, only the end can tell
+            tags = re.sub(rb"<!--.*?(-->|\Z)|<\?.*?(\?>|\Z)", b"", start, flags=re.S)
+            root = re.search(rb"<([A-Za-z][\w.:-]*)[\s/>]", tags)
+            if root and root[1] != b"VTKFile":
+                return None
+            end, tail = f.seek(0, os.SEEK_END), b""
+            while end and len(tail) < 100:
+                block = max(0, end - 4096)
+                f.seek(block)
+                tail = (f.read(end - block) + tail).rstrip(b" \t\r\n\0")
+                end = block
+    except OSError as e:
+        return e.strerror or "it is not a regular file"
+    whole = re.search(rb"</VTKFile\s*>(\s|<!--.*?-->)*\Z", tail, re.S)
+    return None if whole else "it does not end with </VTKFile>"
+
+
+def pieces(path):
+    """The paths of the files that VTK reads for a parallel one (.pvti, .pvtr),
+    in its order; none for another file. OSError if they cannot be told."""
+    from vtkmodules.vtkIOXML import vtkXMLPDataReader
+    from vtkmodules.vtkIOXMLParser import vtkXMLDataParser
+    with _open(path):                         # (the reader does not say so)
+        pass
+    if not isinstance(_reader(path), vtkXMLPDataReader):
+        return []
+    # with the parser that the reader uses, so what it finds is what will be read
+    p = vtkXMLDataParser()
+    p.SetFileName(os.fsencode(path))
+    with _errors(p) as errors:
+        whole = p.Parse()
+    if errors or not whole:
+        raise OSError(f"its XML cannot be read: {'; '.join(errors)[:2000]}")
+    root = p.GetRootElement()
+    grid = root.FindNestedElementWithName(root.GetAttribute("type"))
+    found = []
+    for e in [grid.GetNestedElement(i) for i in range(grid.GetNumberOfNestedElements())] if grid else []:
+        name, x = e.GetAttribute("Source"), [0] * 6
+        # (a piece without points, 0 -1 in a direction, is not read)
+        empty = e.GetVectorAttribute("Extent", 6, x) == 6 and any(x[i + 1] < x[i] for i in (0, 2, 4))
+        if e.GetName() == "Piece" and name and not empty:
+            found.append(os.path.join(os.path.dirname(path), name))
+    return found
 
 
 @contextmanager
