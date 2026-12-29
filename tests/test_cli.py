@@ -9,7 +9,6 @@ import pytest
 
 from conftest import ROOT, needs_catalyst, pvpython_or_skip
 from inshimtu2 import cli
-from inshimtu2.catalyst_driver import SetupError
 
 SAMPLES = os.path.join(ROOT, "testing", "data", "gray-scott", "pvti")
 
@@ -116,8 +115,8 @@ def test_a_link_to_a_file_that_is_gone_is_not_passed_over(tmp_path):
 
 
 def test_a_directory_that_cannot_be_listed_is_an_error(tmp_path):
-    with pytest.raises(SetupError, match="cannot list"):
-        cli.there(str(tmp_path / "typo"), re.compile(".*"))
+    with pytest.raises(SystemExit, match="cannot list .*typo: No such file"):
+        cli.main(["-w", str(tmp_path / "typo"), "--replay", "-s", "s.py"])
 
 
 def test_nothing_that_matches_is_an_error(tmp_path):

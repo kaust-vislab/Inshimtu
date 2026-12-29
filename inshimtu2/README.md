@@ -17,6 +17,8 @@ version in `source/` stays the one to use; its README is [the one at the top](..
   it did under the C++ version. With `pvpython` a script's render window opens on the screen.
 - `reader.py`: reads `.vti`, `.pvti`, `.vtr` and `.pvtr` files with VTK's own readers.
   It also tells what a file that is still being written lacks: its last tag, or a piece.
+- `watch.py`: finds the new files in a directory, each once it is whole: its content lacks nothing,
+  and it has stayed the same for a second. The command line does not use this yet.
 - `cli.py`: the command line. It processes the files given and those already in a directory;
   following a directory comes in the next steps.
 

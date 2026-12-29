@@ -1,0 +1,128 @@
+"""The files that a simulation writes into a directory."""
+import os
+import re
+import time
+from dataclasses import dataclass
+
+from .reader import lacks, pieces
+
+
+@dataclass
+class Item:
+    path: str
+    step: int | None = None         # None: the name has none
+    time: float | None = None
+
+
+def match(path, pattern):
+    """The Item for a file whose whole name matches, else None."""
+    m = pattern.fullmatch(os.path.basename(path))
+    if m is None:
+        return None
+    named = m.groupdict()
+    # (a group with another name, such as time or case, is not the step)
+    unnamed = set(range(1, pattern.groups + 1)) - set(pattern.groupindex.values())
+    step = named["step"] if "step" in named else m.group(min(unnamed)) if unnamed else None
+    try:
+        time = float((named.get("time") or "").replace("_", "?"))    # (float() takes 0_25 as 25)
+    except ValueError:
+        time = None
+    # (isdecimal, not isdigit: int() refuses a "²")
+    return Item(path, int(step) if step and step.isdecimal() else None, time)
+
+
+def _natural(name):
+    """Sorts s_9 before s_10."""
+    return [(0, int(t), "") if t.isdecimal() else (1, 0, t) for t in re.split(r"(\d+)", name)]
+
+
+def _file(entry):
+    """A file, or a link to one that is not there: that fails, with its reason."""
+    try:
+        return entry.is_file() or entry.is_symlink() and not os.path.exists(entry.path)
+    except OSError:                           # a link to itself, say
+        return True
+
+
+def there(directory, pattern):
+    """The matching files in ``directory``, in step order, then in name order.
+    OSError if it cannot be listed."""
+    with os.scandir(directory) as entries:
+        found = [match(e.path, pattern) for e in entries if _file(e)]
+    return sorted((i for i in found if i),
+                  key=lambda i: (i.step is None, i.step or 0, _natural(os.path.basename(i.path))))
+
+
+def _identity(path):
+    """Which file, and which writing of it, is at ``path``; None if that cannot be told."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
+
+
+class Watch:
+    """The new files in ``directory``, each once, as soon as it is whole. As in the
+    C++ version those there at the start are not new, unless they are written again;
+    a file that was given is not given again, whatever is written to it.
+    A parallel file whose header is there at the start is not new when only its pieces
+    are written after that."""
+
+    def __init__(self, directory, pattern, *, settle=1.0, clock=time.monotonic):
+        self.directory, self.pattern = directory, pattern
+        self.settle, self.clock = settle, clock
+        self._old = {i.path: _identity(i.path) for i in there(directory, pattern)}
+        self._given = set()
+        self._seen = {}               # path -> the identities of its files, and since when
+        self.waiting = {}             # path of a new file not given yet -> why
+
+    def scan(self):
+        """The Items that have become whole since the last scan, in step order.
+        OSError if the directory cannot be listed: that is not "nothing new"."""
+        listed = there(self.directory, self.pattern)
+        found, self.waiting = [], {}
+        for item in listed:
+            if item.path in self._given or self._is_old(item.path):
+                continue
+            why = self._not_yet(item.path)
+            if why:
+                self.waiting[item.path] = why
+            else:
+                found.append(item)
+        for item in found:                    # (here: an error above loses none of them)
+            self._given.add(item.path)
+            del self._seen[item.path]
+        return found
+
+    def _is_old(self, path):
+        if path not in self._old:
+            return False
+        if _identity(path) in (self._old[path], None):       # (None: not to be told now)
+            return True
+        del self._old[path]
+        return False
+
+    def _not_yet(self, path):
+        """Why the file is not whole, as text, or None. Its content is not enough:
+        most formats do not tell, and an old file may be written over in place.
+        So it also has to stay the same for ``settle`` seconds, between two looks."""
+        looked = self.clock()
+        why = lacks(path)
+        if why is None:
+            try:
+                now = [_identity(f) for f in (path, *pieces(path))]
+            except OSError as e:
+                why = str(e)
+        if why:
+            self._seen.pop(path, None)
+            return why
+        before, since = self._seen.get(path, (None, None))
+        if now != before or None in now:
+            self._seen[path] = now, self.clock()
+        else:
+            # (time stamps in whole seconds, as on Lustre, do not show a second write in the same one)
+            coarse = all(mtime % 10**9 == 0 for *_, mtime in now)
+            if looked - since >= self.settle + coarse:
+                return None
+        return "it may still be written to"

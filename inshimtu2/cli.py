@@ -15,11 +15,11 @@ import os
 import re
 import string
 import sys
-from dataclasses import dataclass
 
 from . import __version__
 from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError, SetupError, data_time
 from .reader import read
+from .watch import Item, match, there
 
 
 def parse_args(argv=None):
@@ -101,54 +101,6 @@ def _from_boost(pattern):
     return re.sub(r"\[\^?\]?(?:\[:\^?\w+:\]|\\.|[^]\\])*\]|\\.", one, pattern, flags=re.S)
 
 
-@dataclass
-class Item:
-    path: str
-    step: int | None = None         # None: the name has none
-    time: float | None = None
-
-
-def match(path, pattern):
-    """The Item for a file whose whole name matches, else None."""
-    m = pattern.fullmatch(os.path.basename(path))
-    if m is None:
-        return None
-    named = m.groupdict()
-    # (a group with another name, such as time or case, is not the step)
-    unnamed = set(range(1, pattern.groups + 1)) - set(pattern.groupindex.values())
-    step = named["step"] if "step" in named else m.group(min(unnamed)) if unnamed else None
-    try:
-        time = float((named.get("time") or "").replace("_", "?"))    # (float() takes 0_25 as 25)
-    except ValueError:
-        time = None
-    # (isdecimal, not isdigit: int() refuses a "²")
-    return Item(path, int(step) if step and step.isdecimal() else None, time)
-
-
-def _natural(name):
-    """Sorts s_9 before s_10."""
-    return [(0, int(t), "") if t.isdecimal() else (1, 0, t) for t in re.split(r"(\d+)", name)]
-
-
-def _file(entry):
-    """A file, or a link to one that is not there: that fails, with its reason."""
-    try:
-        return entry.is_file() or entry.is_symlink() and not os.path.exists(entry.path)
-    except OSError:                           # a link to itself, say
-        return True
-
-
-def there(watch, pattern):
-    """The matching files in ``watch``, in step order, then in name order."""
-    try:
-        with os.scandir(watch) as entries:
-            found = [match(e.path, pattern) for e in entries if _file(e)]
-    except OSError as e:
-        raise SetupError(f"--watch: cannot list {watch}: {e.strerror}") from e
-    return sorted((i for i in found if i),
-                  key=lambda i: (i.step is None, i.step or 0, _natural(os.path.basename(i.path))))
-
-
 def main(argv=None):
     a = parse_args(argv)
 
@@ -219,7 +171,10 @@ def _run(a):
     """Process every file; the exit status: 1 if one failed."""
     found = [match(f, a.files) or Item(f) for f in a.initial]
     if a.watch:
-        watched = there(a.watch, a.files)
+        try:
+            watched = there(a.watch, a.files)
+        except OSError as e:
+            raise SetupError(f"--watch: cannot list {a.watch}: {e.strerror}") from e
         if not watched:
             raise SetupError(f"no file in {a.watch} matches {a.files.pattern!r}: nothing to process")
         found += watched
