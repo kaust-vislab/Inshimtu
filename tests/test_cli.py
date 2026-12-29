@@ -512,7 +512,8 @@ def following(tmp_path):
         with open(log, "w") as o, open(err, "w") as e:
             p = subprocess.Popen([pvpython_or_skip("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "-s", "s.py",
                                   "--catalyst_lib", os.environ["INSHIMTU_CATALYST_LIB"], "-w", "out", *map(str, argv)],
-                                 cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env=env)
+                                 cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env=env,
+                                 start_new_session=True)
         started.append(p)
 
         def said(text):
@@ -529,12 +530,19 @@ def following(tmp_path):
             return code, log.read_text(), err.read_text(), [(x["step"], x["u"]) for x in lines if "step" in x]
         said("following ")
         return said, ended
-    start.runs = started
     yield start
     for p in started:
-        if p.poll() is None:
-            p.kill()
+        if p.poll() is None:                                 # (with the process that it may have started)
+            os.killpg(p.pid, signal.SIGKILL)
             p.wait()
+
+
+def send(tmp_path, number):
+    """To the run, not to what was started: Kitware's pvpython starts another process, and does not pass it on."""
+    pid = int((tmp_path / "ready").read_text())
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        assert pid > 1 and b"run_inshimtu2.py" in f.read()
+    os.kill(pid, number)
 
 
 @needs_catalyst
@@ -709,9 +717,10 @@ def test_a_signal_ends_the_run_after_the_step(tmp_path, following):
         image(tmp_path / f"s_{n}.vti", n)
     script = (tmp_path / "s.py").read_text()
     (tmp_path / "s.py").write_text(script.replace("    write(step", "    import time; time.sleep(2)\n    write(step"))
-    said, ended = following("-f", r"s_(\d+)\.vti", "--idle", 1000, "-i", "s_1.vti", "s_2.vti", "s_3.vti")
+    said, ended = following("-f", r"s_(\d+)\.vti", "--idle", 1000, "--ready-file", "ready",
+                            "-i", "s_1.vti", "s_2.vti", "s_3.vti")
     said("script has 1")
-    following.runs[-1].send_signal(signal.SIGTERM)
+    send(tmp_path, signal.SIGTERM)
     code, log, err, ran = ended()
     assert (code, ran) == (1, [(1, 1)]) and "step 1 <- " in log and "stopping: signal SIGTERM" in log
     assert f"not processed after signal SIGTERM: {tmp_path / 's_2.vti'} and 1 more" in err
@@ -720,10 +729,10 @@ def test_a_signal_ends_the_run_after_the_step(tmp_path, following):
 
 @needs_catalyst
 def test_a_signal_with_nothing_left_to_do_is_a_good_end(tmp_path, following):
-    said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done")
+    said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done", "--ready-file", "ready")
     image(tmp_path / "out" / "s_1.vti", 1)
     said("step 1 <- ")
-    following.runs[-1].send_signal(signal.SIGINT)
+    send(tmp_path, signal.SIGINT)
     code, log, _, ran = ended()
     assert (code, ran) == (0, [(1, 1)]) and "stopping: signal SIGINT" in log
 
@@ -733,8 +742,7 @@ def test_the_ready_file_and_the_pause(tmp_path, following):
     image(tmp_path / "first.vti", 7)
     said, ended = following("--idle", 1000, "--ready-file", "ready", "--pause", 1000, "-i", "first.vti")
     said("connect ParaView now: the first step comes in 1000 s")
-    assert (tmp_path / "ready").read_text() == f"{following.runs[-1].pid}\n"      # (a file made from now on is new)
-    following.runs[-1].send_signal(signal.SIGTERM)           # it ends the pause
+    send(tmp_path, signal.SIGTERM)                           # it ends the pause
     code, _, err, ran = ended()
     assert (code, ran) == (1, []) and "not processed after signal SIGTERM: " in err
 

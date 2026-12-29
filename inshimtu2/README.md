@@ -58,7 +58,11 @@ SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is b
 Catalyst closed as usual: a script can still write its last output. The first file that was not processed
 is named, with the number of the others, and the exit status is then 1. A second signal, a second or more
 later, ends the run at once; a step that hangs inside VTK or ParaView needs `kill -9`. A script that sets
-its own handler for these signals takes them away. All this works if the signal goes to `pvbatch` itself.
+its own handler for these signals takes them away. The signal has to reach the process that runs the script.
+In the ParaView that Kitware offers for download, `pvbatch` only starts that one, `pvbatch-real`: a `kill` of
+`pvbatch` does not end the run, and spoils its exit status. Use `kill $(cat ready)` on the same computer, as the
+`--ready-file` holds the right number; without that file, signal `pvbatch-real`. Ctrl-C reaches both: the run
+ends well, but the exit status there is that of the signal (130).
 Open MPI's `mpirun` does not wait for the step: it kills the run about 2 seconds after it gets a signal.
 There, touch the `--done` file to end a run well.
 
