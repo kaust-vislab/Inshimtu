@@ -89,7 +89,9 @@ def _ends(f):
             if ended >= begins + len(extra[0]):       # an end without its beginning (<!--> is only one)
                 return False
             if begins >= 0:
-                tail, space = tail[:begins], b" \t\r\n"         # (zeros: only at the very end)
+                keep = max(0, begins - 4096)          # (the rest is read again: copying it for each of many
+                start += keep                         # comments would take long)
+                tail, space = tail[keep:begins], b" \t\r\n"     # (zeros: only at the very end)
                 continue
         elif tail and not tail.endswith(b">"):
             return False

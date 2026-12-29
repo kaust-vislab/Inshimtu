@@ -3,6 +3,7 @@ import io
 import os
 import re
 import struct
+import time
 
 import numpy as np
 import pytest
@@ -195,6 +196,12 @@ def test_the_end_of_a_large_file_is_told_from_a_few_reads():
     reads = []
     f.seek, seek = lambda *a: reads.append(a) or seek(*a), f.seek
     assert _ends(f) and f.taken == len(f.getvalue()) and len(reads) < 16
+    # (each short one copied what is before it. Not another n: the long one has to be a little longer
+    # than a block that is read, or few short ones are in the one that holds its beginning)
+    n = 2**19
+    f = File(b"</VTKFile>" + b"<!--x-->" * n + b"<!--" + b"x" * 8 * n + b"-->")
+    start = time.process_time()
+    assert _ends(f) and f.taken < 3 * len(f.getvalue()) and time.process_time() - start < 4
 
 
 @pytest.mark.parametrize("before", [
