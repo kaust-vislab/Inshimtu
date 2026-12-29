@@ -79,9 +79,9 @@ def _forget_user_settings():
 
 def _is_from(module, path):
     """Whether a loaded module is the script ``path`` (a file, a package's
-    directory or a .zip)."""
-    f = os.path.abspath(getattr(module, "__file__", None) or "")
-    return f == path or f.startswith(path + os.sep)
+    directory or a .zip). One built into Python has no file."""
+    f = getattr(module, "__file__", None)
+    return bool(f) and (os.path.abspath(f) + os.sep).startswith(path + os.sep)
 
 
 def _imported():

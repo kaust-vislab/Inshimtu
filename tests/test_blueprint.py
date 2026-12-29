@@ -371,6 +371,7 @@ def test_an_empty_rectilinear_grid_is_described():
     from vtkmodules.vtkCommonDataModel import vtkRectilinearGrid
     n, _ = describe(vtkRectilinearGrid())
     assert n["topologies/mesh/type"] == "rectilinear"
+    assert [np.size(n[f"coordsets/coords/values/{axis}"]) for axis in "xyz"] == [0, 0, 0]
 
 
 @pytest.mark.parametrize("names, want", [(("a/b", "a_b", ".."), {"a_b_": 0, "a_b": 1, "__": 2}),

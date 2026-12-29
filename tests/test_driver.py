@@ -3,6 +3,7 @@ in the nodes it passes, and how it reports a step that cannot run."""
 
 import os
 import subprocess
+import sys
 
 import pytest
 
@@ -384,6 +385,14 @@ def test_a_script_named_like_a_loaded_module_stops_the_start(tmp_path, real, nam
     """ParaView would run that module instead, and report success."""
     err, out = real(script(tmp_path / "a" / f"{name}.py"))
     assert "SetupError" in err and "rename the script" in err and out == []
+
+
+def test_a_built_in_module_is_not_the_script_in_the_current_directory(tmp_path, monkeypatch):
+    """It has no file: a package named time, run with --scripts . in it, was
+    taken for Python's own, and refused only after the first step."""
+    from inshimtu2.catalyst_driver import _is_from
+    monkeypatch.chdir(tmp_path)
+    assert not _is_from(sys.modules["time"], os.getcwd())
 
 
 @needs_catalyst

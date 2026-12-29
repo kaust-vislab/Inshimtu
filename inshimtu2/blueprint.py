@@ -114,9 +114,9 @@ def _rectilinear(ds, mesh):
     cs["type"] = "rectilinear"
     for axis, arr, n in zip("xyz", (ds.GetXCoordinates(), ds.GetYCoordinates(), ds.GetZCoordinates()),
                             ds.GetDimensions()):
-        if n and arr.GetNumberOfTuples() != n:      # (VTK keeps one for an empty grid)
+        if n and arr.GetNumberOfTuples() != n:
             raise UnsupportedData(f"{arr.GetNumberOfTuples()} {axis} coordinates for {n} points along {axis}")
-        values = vtk_to_numpy(arr)
+        values = vtk_to_numpy(arr)[:n]              # (a new, empty grid has one: ParaView would make a point of it)
         keep.append(values)
         cs[f"values/{axis}"].set_external(values)
     topo = mesh["topologies/mesh"]

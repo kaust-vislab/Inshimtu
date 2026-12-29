@@ -90,7 +90,8 @@ order. Each file is processed once. The exit status is 0 only if every file was 
   `cycle` that ParaView adds to it, and only if its `catalyst_execute` updated its filters in
   that step: if not, ParaView can crash as it updates them there. The C++ version had this limit too.
 - Several time steps in one piece of a `.pvti` or `.pvtr` are not noticed: the first is used.
-- A damaged file that asks for more memory than there is ends the whole run, not only its step.
+- A damaged file ends the whole run, not only its step, if it asks for more memory than there is
+  or if VTK's reader crashes on it (as on an empty `.vtr` without coordinates).
 - Patterns are Python's. Boost's `[[:digit:]]`, `\<` and the like are translated or refused, and
   a named group is written `(?P<time>...)`.
 - A script path or argument with an accent needs a UTF-8 locale (`LC_ALL=C.UTF-8`).

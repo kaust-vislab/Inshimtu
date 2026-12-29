@@ -77,6 +77,9 @@ def test_the_whole_name_has_to_match():
     (r"s[[\d.]vti", "s[vti", "s_vti"),
     (r"[\<a]+", "<a", "b"),
     (r"\\<s", "\\<s", "s"),                                 # an escaped backslash, then "<"
+    (r"s_[:digit:]\.vti", "s_d.vti", "s_0.vti"),            # one bracket: these characters, to Boost too
+    (r"s_[:step:]\.vti", "s_:.vti", "s_0.vti"),
+    (r"s_[\[:digit:]\.vti", "s_[.vti", "s_0.vti"),
 ])
 def test_the_cpp_versions_patterns(pattern, name, other):
     """Python reads these in another way, without an error."""
