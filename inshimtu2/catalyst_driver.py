@@ -1,4 +1,5 @@
 """Hand data to ParaView Catalyst 2 through its Python bindings."""
+import contextlib
 import json
 import os
 import sys
@@ -146,10 +147,8 @@ class Driver:
             if implementation == "paraview":
                 self._check_scripts()
         except ScriptNotLoaded:
-            try:
+            with contextlib.suppress(Exception):       # the run ends with the setup error either way
                 self.catalyst.finalize(self.conduit.Node())
-            except Exception:  # the run ends with the setup error either way
-                pass
             raise
 
     def _check_scripts(self):
