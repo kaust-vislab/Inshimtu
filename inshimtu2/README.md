@@ -46,9 +46,32 @@ ones are: those there at the start count once they are written again. The run st
 file appears or is touched, when the process `--pid` (on the same computer) has ended, or when no new
 file has come for `--idle` seconds, whichever is first. `--idle` counts from the first new file: if the
 simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops.
-Files that are there at the stop are still processed.
-It waits for those that are not whole yet, until none has become whole for `--drain-timeout`
-seconds (60); each one left then is named and the exit status is 1.
+Files that are there at the stop are still processed. The run waits for those that are not whole yet,
+until none has become whole for `--drain-timeout` seconds (60); each one left then is named and the
+exit status is 1.
+
+SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is being processed, with
+Catalyst closed as usual: a script can still write its last output. The first file that was not processed
+is named, with the number of the others, and the exit status is then 1. A second signal, a second or more
+later, ends the run at once; a step that hangs inside VTK or ParaView needs `kill -9`. A script that sets
+its own handler for these signals takes them away. All this works if the signal goes to `pvbatch` itself.
+Open MPI's `mpirun` does not wait for the step: it kills the run about 2 seconds after it gets a signal.
+There, touch the `--done` file to end a run well.
+
+In a job script, start the simulation only when new files are noticed (`--ready-file`), or its first
+files count as old:
+
+```
+rm -f ready finished
+pvbatch --sym run_inshimtu2.py --watch out --done finished --ready-file ready \
+    --scripts pipeline.py --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst &
+until [ -e ready ]; do kill -0 $! || exit 1; sleep 1; done    # (it may have stopped with an error)
+./simulation; rc=$?; touch finished
+wait $! && exit $rc
+```
+
+`--pause 30` waits before the first step, for ParaView to connect. Exit status: 0 if every file was
+processed, 1 if not or if the run could not start, 2 for a mistake on the command line.
 
 - **Step:** the number the group `step` of `--files` (or its first group without a name) finds
   in the file's name. A file without one gets the next number that no file has in its name, so without such
@@ -101,9 +124,9 @@ seconds (60); each one left then is named and the exit status is 1.
 ## Limits
 
 - One process only: a run with several MPI ranks stops at the start. They come in a later step.
-- A script cannot have the name of a Python module that is loaded, such as `json.py` or
-  `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which
-  others are loaded (`signal`, say) depends on the Python. The C++ version could run some of
+- A script cannot have the name of a Python module that is loaded, such as `json.py`,
+  `signal.py` or `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which
+  others are loaded (`queue`, say) depends on the Python. The C++ version could run some of
   these, as it loaded fewer modules.
 - An array whose length does not fit the mesh is refused: ParaView would drop the whole mesh,
   and Catalyst still report success.

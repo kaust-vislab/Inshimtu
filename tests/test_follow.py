@@ -1,5 +1,6 @@
 """When following a directory stops, and what is still processed then."""
 import os
+import signal
 import subprocess
 import time
 from types import SimpleNamespace
@@ -7,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from inshimtu2.catalyst_driver import SetupError
-from inshimtu2.follow import Ending, follow
+from inshimtu2.follow import Ending, Stop, follow
 from inshimtu2.watch import Item
 
 
@@ -16,6 +17,8 @@ class Clock:
 
     def __call__(self):
         return self.now
+
+    by = None                                                # (as a Stop, too)
 
     def sleep(self, seconds):
         self.now += seconds
@@ -118,6 +121,44 @@ def test_idle_is_not_judged_on_a_look_that_failed():
     assert e.reason(long_ago, listed=False) is None
 
 
+def test_a_signal_is_noted_and_ends_a_wait():
+    before = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    start = time.monotonic()
+    with Stop() as stop:
+        stop.sleep(0.3)
+        assert stop.by is None and time.monotonic() - start >= 0.3
+        signal.raise_signal(signal.SIGTERM)                  # (to this process only)
+        signal.raise_signal(signal.SIGINT)
+        stop.sleep(100)
+    assert stop.by == "SIGTERM" and time.monotonic() - start < 50
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_a_second_signal_ends_the_run_at_once(monkeypatch):
+    """A second later: one that came through the launcher, too, is still the first."""
+    sent = []
+    with Stop() as stop:
+        signal.raise_signal(signal.SIGINT)
+        monkeypatch.setattr(signal, "raise_signal", sent.append)
+        stop._note(signal.SIGINT, None)
+        assert sent == []
+        stop._since -= 1
+        stop._note(signal.SIGTERM, None)
+        assert sent == [signal.SIGTERM] and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+
+def test_what_a_signal_does_afterwards():
+    before = signal.getsignal(signal.SIGTERM)
+    try:
+        with Stop(signal.SIG_IGN):
+            pass
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+    finally:
+        with Stop(before):
+            pass
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 class Script:
     """A Watch whose looks give what ``looks`` says: (Items, waiting) or an error."""
     directory = "/out"
@@ -134,15 +175,17 @@ class Script:
         return items
 
 
-def go(watch, stop_after, took=0.0, drain=5.0):
+def go(watch, stop_after, took=0.0, drain=5.0, signal_after=None):
     """What follow() processed, said, and returned; stopped after so many looks."""
     clock, processed, said = Clock(), [], []
 
     def process(items):
         processed.extend(i.path for i in items)
+        if len(watch.lasts) == signal_after:
+            clock.by = "SIGTERM"
         clock.now += took * len(items)
     ending = SimpleNamespace(reason=lambda w, listed: "enough" if len(w.lasts) >= stop_after else None)
-    left = follow(watch, ending, process, said.append, drain=drain, clock=clock, sleep=clock.sleep)
+    left = follow(watch, ending, process, said.append, clock, drain=drain, clock=clock)
     return processed, said, left
 
 
@@ -152,6 +195,16 @@ def test_what_is_there_at_the_stop_is_still_processed():
                ([Item("d")], {}))
     assert go(w, 1) == (["a", "b", "c", "d"], ["stopping: enough"], {})
     assert w.lasts == [False, True, True, True]
+
+
+def test_after_a_signal_there_is_one_last_look_and_no_wait():
+    """The last look names what is there; ``process`` runs none of it (test_cli.py)."""
+    cut = ([], {"c": "cut"})
+    processed, said, left = go(Script(([Item("a")], {}), ([Item("b")], {"c": "cut"}), cut), 99, signal_after=1)
+    assert (processed, said, left) == (["a", "b"], ["stopping: signal SIGTERM"], {"c": "cut"})
+    w = Script(*[cut] * 9)                                   # during the wait after another stop: it is over
+    said = ["stopping: enough", "signal SIGTERM: not waiting any longer"]
+    assert go(w, 1, signal_after=3) == ([], said, {"c": "cut"}) and len(w.lasts) == 3
 
 
 def test_the_wait_ends_and_names_what_is_not_whole():

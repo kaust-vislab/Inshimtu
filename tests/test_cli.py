@@ -1,8 +1,10 @@
 """The command line: which files, in which order, as which step and time."""
+import io
 import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import time
 
@@ -31,6 +33,8 @@ def test_the_cpp_versions_names_are_taken(tmp_path, monkeypatch):
     b = cli.parse_args(["--w", "out", "--fi", "x", "--s", "a.py", "--sc", "b.py", "--cat", "/l", "--replay"])
     assert (b.scripts, b.files.pattern, b.catalyst_lib) == (["a.py", "b.py"], "x", "/l")       # its short forms too
     assert b.initial == [] and b.variables == []             # nothing kept from the call before
+    c = cli.parse_args(["--p", "3", "-i", "x", "-s", "a.py"])
+    assert c.pause == cli.parse_args(["-p3", "-i", "x", "-s", "a.py"]).pause == 3
     c = cli.parse_args(["--i", "x", "--i=y", "-w", "out", "-d", "stop", "-s", "a.py"])
     assert c.initial == [str(tmp_path / "x"), str(tmp_path / "y")] and c.done == str(tmp_path / "stop")
     assert cli.parse_args(["--in", "x", "-s", "a.py", "--arg=--i"]).arg == ["--i"]
@@ -42,12 +46,17 @@ def test_what_does_not_go_together_is_refused(tmp_path, capsys):
     assert "say when to stop" in error(capsys, "-w", tmp_path, *s)
     assert "stops by itself: without --idle" in error(capsys, "-w", tmp_path, "--replay", "--idle", 3, *s)
     for bad in (["--pid", 0],
-                ["--pid", -1], ["--idle", -1], ["--idle", "nan"], ["--idle", 3, "--drain-timeout", "inf"]):
+                ["--pid", -1], ["--idle", -1], ["--idle", "nan"], ["--idle", 3, "--drain-timeout", "inf"],
+                ["--idle", 3, "--pause", -1]):
         assert "must be" in error(capsys, "-w", tmp_path, *bad, *s)
     assert "need --watch" in error(capsys, "-i", "x", "--done", "d", *s)
     assert "must not be in --watch" in error(capsys, "-w", tmp_path, "-d", tmp_path / "done", *s)
     (tmp_path / "link").symlink_to(tmp_path)
     assert "must not be in --watch" in error(capsys, "-w", tmp_path, "-d", tmp_path / "link" / "done", *s)
+    assert "must not be in --watch" in error(capsys, "-w", tmp_path, "-d", "x", "--ready-file", tmp_path / "r", *s)
+    assert "must be two files" in error(capsys, "-w", tmp_path, "-d", "x", "--ready-file", "./x", *s)
+    for other in (["-i", "x"], ["-w", tmp_path, "--replay"]):
+        assert "--ready-file is for following" in error(capsys, *other, "--ready-file", "r", *s)
     assert "needs the name of a file" in error(capsys, "-w", tmp_path, "--done=", *s)
     cli.parse_args(["-w", str(tmp_path), "-f", "s_.*", "-d", str(tmp_path / "done"), *s])       # (not one to process)
     assert "need --watch" in error(capsys, "-i", "x", "-f", "y", *s)
@@ -140,13 +149,13 @@ def test_nothing_that_matches_is_an_error(tmp_path):
             cli.main(["-w", str(tmp_path), "-f", "x", "--replay", "-s", str(tmp_path / "s.py"), *more])
 
 
-@pytest.mark.parametrize("file, commands", [("run_inshimtu2.py", 1), ("inshimtu2/README.md", 3)])
+@pytest.mark.parametrize("file, commands", [("run_inshimtu2.py", 1), ("inshimtu2/README.md", 4)])
 def test_the_documented_commands_are_taken(file, commands):
     with open(os.path.join(ROOT, file), encoding="utf-8") as f:
         found = re.findall(r"^ *pvbatch --sym run_inshimtu2\.py((?:\\\n|.)*)", f.read(), re.M)
     assert len(found) == commands
     for c in found:
-        cli.parse_args(shlex.split(c))
+        cli.parse_args(shlex.split(c.replace("\\\n", " ").removesuffix("&")))
 
 
 # -- whole runs, with a real Catalyst ----------------------------------------
@@ -514,6 +523,7 @@ def following(tmp_path):
             return code, log.read_text(), err.read_text(), [(x["step"], x["u"]) for x in lines if "step" in x]
         said("following ")
         return said, ended
+    start.runs = started
     yield start
     for p in started:
         if p.poll() is None:
@@ -555,11 +565,94 @@ def test_a_simulation_is_followed_until_its_process_has_ended(tmp_path, followin
     assert (code, ran) == (0, [(3, 3), (4, 4)]) and f"stopping: process {simulation.pid} has ended" in log
 
 
+@needs_catalyst
+def test_a_signal_ends_the_run_after_the_step(tmp_path, following):
+    """Catalyst is finalized, and what was not processed is named."""
+    for n in (1, 2, 3):
+        image(tmp_path / f"s_{n}.vti", n)
+    script = (tmp_path / "s.py").read_text()
+    (tmp_path / "s.py").write_text(script.replace("    write(step", "    import time; time.sleep(2)\n    write(step"))
+    said, ended = following("-f", r"s_(\d+)\.vti", "--idle", 1000, "-i", "s_1.vti", "s_2.vti", "s_3.vti")
+    said("script has 1")
+    following.runs[-1].send_signal(signal.SIGTERM)
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, [(1, 1)]) and "step 1 <- " in log and "stopping: signal SIGTERM" in log
+    assert f"not processed after signal SIGTERM: {tmp_path / 's_2.vti'} and 1 more" in err
+    assert "processed 1, failed 2" in log and "finalized" in (tmp_path / "out.jsonl").read_text()
+
+
+@needs_catalyst
+def test_a_signal_with_nothing_left_to_do_is_a_good_end(tmp_path, following):
+    said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done")
+    image(tmp_path / "out" / "s_1.vti", 1)
+    said("step 1 <- ")
+    following.runs[-1].send_signal(signal.SIGINT)
+    code, log, _, ran = ended()
+    assert (code, ran) == (0, [(1, 1)]) and "stopping: signal SIGINT" in log
+
+
+@needs_catalyst
+def test_the_ready_file_and_the_pause(tmp_path, following):
+    image(tmp_path / "first.vti", 7)
+    said, ended = following("--idle", 1000, "--ready-file", "ready", "--pause", 1000, "-i", "first.vti")
+    said("connect ParaView now: the first step comes in 1000 s")
+    assert (tmp_path / "ready").read_text() == f"{following.runs[-1].pid}\n"      # (a file made from now on is new)
+    following.runs[-1].send_signal(signal.SIGTERM)           # it ends the pause
+    code, _, err, ran = ended()
+    assert (code, ran) == (1, []) and "not processed after signal SIGTERM: " in err
+
+
+@needs_catalyst
+def test_a_ready_file_from_an_earlier_run_is_refused(tmp_path):
+    """The simulation would start too early."""
+    (tmp_path / "ready").write_text("old")
+    (tmp_path / "out").mkdir()
+    p, _ = run(tmp_path, "-w", "out", "--done", "d", "--ready-file", "ready")
+    assert p.returncode == 1 and "ready is there already" in p.stderr and (tmp_path / "ready").read_text() == "old"
+    (tmp_path / "ready").unlink()
+    (tmp_path / "ready").symlink_to("nowhere")
+    p, _ = run(tmp_path, "-w", "out", "--done", "d", "--ready-file", "ready")
+    assert p.returncode == 1 and "ready is there already" in p.stderr
+
+
+@needs_catalyst
+def test_no_ready_file_if_the_run_does_not_start(tmp_path, monkeypatch):
+    """Else the simulation runs with nobody watching."""
+    (tmp_path / "out").mkdir()
+    ready = tmp_path / "ready"
+    argv = ["-w", str(tmp_path / "out"), "--done", str(tmp_path / "d"), "--ready-file", str(ready), "-s", "no_such.py"]
+    p, _ = run(tmp_path, *argv)
+    assert p.returncode == 1 and "no such script" in p.stderr and not ready.exists()
+
+    class Driver:                                            # a signal comes while Catalyst starts
+        def __init__(self, *_, **__):
+            signal.raise_signal(signal.SIGTERM)
+
+        def finalize(self):
+            pass
+    monkeypatch.setattr(cli, "Driver", Driver)
+    assert cli.main(argv) == 0 and not ready.exists()
+
+
+def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeypatch):
+    class Full(io.StringIO):
+        def flush(self):
+            raise OSError(28, "No space left on device")
+
+    def full(path, mode):
+        open(path, mode).close()
+        return Full()
+    monkeypatch.setattr(cli, "open", full, raising=False)
+    with pytest.raises(cli.SetupError, match="cannot create .*ready: No space left"):
+        cli._announce(str(tmp_path / "ready"))
+    assert not (tmp_path / "ready").exists()
+
+
 LAUNCH = """
 import sys, time
 sys.path.insert(0, ROOT)
 from inshimtu2 import cli
-def main():
+def main(after):
     print("first \\udcff")                 # (what a script prints)
     time.sleep(SECONDS)
     for n in range(3):
@@ -569,6 +662,14 @@ def main():
 cli.main = main
 cli.launch()
 """
+
+
+def test_a_signal_after_the_end_changes_nothing(tmp_path):
+    (tmp_path / "l.py").write_text(LAUNCH.replace("ROOT", repr(ROOT)).replace("SECONDS", "0").replace(
+        "    return 0", "    with cli.Stop(after):\n        pass\n    import signal\n"
+        "    signal.raise_signal(signal.SIGTERM)\n    signal.raise_signal(signal.SIGINT)\n    return 0"))
+    p = subprocess.run([pvpython_or_skip("pvpython"), str(tmp_path / "l.py")], stdin=subprocess.DEVNULL, timeout=60)
+    assert p.returncode == 0
 
 
 @pytest.mark.parametrize("python", [("pvpython",), ("pvbatch", "--sym")])

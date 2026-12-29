@@ -1,6 +1,7 @@
 """Follow a directory until the simulation that writes into it is done."""
 import errno
 import os
+import signal
 import stat
 import time
 
@@ -8,6 +9,41 @@ from .catalyst_driver import SetupError
 from .watch import identity
 
 POLL = 1.0                                    # seconds between two looks
+
+
+class Stop:
+    """Takes SIGTERM and SIGINT (Ctrl-C) while it is entered: ``by`` is then the
+    name of the first one. The run ends at the next good moment, between two steps;
+    another one a second later ends it at once. ``after``: the handler from then on
+    (default: the one before)."""
+    by = None
+
+    def __init__(self, after=None):
+        self._after = after
+
+    def __enter__(self):
+        self._before = {s: signal.signal(s, self._note) for s in (signal.SIGTERM, signal.SIGINT)}
+        return self
+
+    def __exit__(self, *_):
+        for s, handler in self._before.items():       # (None: one that Python does not know)
+            signal.signal(s, self._after or handler or signal.SIG_DFL)
+
+    def _note(self, number, frame):
+        now = time.monotonic()
+        if not self.by:
+            self.by, self._since = signal.Signals(number).name, now
+            # (not print: the signal may have come in the middle of one)
+            os.write(2, f"inshimtu2: {self.by}: ending after this step (once more: at once)\n".encode())
+        elif now - self._since >= 1:          # (a launcher may pass one on twice)
+            signal.signal(number, signal.SIG_DFL)
+            signal.raise_signal(number)
+
+    def sleep(self, seconds):
+        """Until the time is over or a signal came."""
+        end = time.monotonic() + seconds
+        while not self.by and (left := end - time.monotonic()) > 0:
+            time.sleep(min(left, 0.1))
 
 
 class Ending:
@@ -64,11 +100,11 @@ def _started(pid):
     return None if fields[0] in (b"Z", b"X") and int(fields[17]) <= 1 else fields[19]
 
 
-def follow(watch, ending, process, say, *, drain=60.0, clock=time.monotonic, sleep=time.sleep):
+def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotonic):
     """Give ``process`` the new files, as lists of Items, until ``ending`` says
     stop; then those that are there by then, for which it waits until ``drain``
-    seconds pass without one that has become whole. Returns what was not
-    processed: path -> why."""
+    seconds pass without one that has become whole. After a signal (``stop``) it
+    does not wait. Returns what was not processed: path -> why."""
     failure = None
     reason = None
     while reason is None:
@@ -81,9 +117,9 @@ def follow(watch, ending, process, say, *, drain=60.0, clock=time.monotonic, sle
         else:
             failure = None
             process(items)
-        reason = ending.reason(watch, listed=failure is None)
+        reason = f"signal {stop.by}" if stop.by else ending.reason(watch, listed=failure is None)
         if reason is None:
-            sleep(POLL)
+            stop.sleep(POLL)
     say(f"stopping: {reason}")
     since = clock()
     while True:
@@ -96,6 +132,8 @@ def follow(watch, ending, process, say, *, drain=60.0, clock=time.monotonic, sle
             left = watch.waiting
             if items:                         # (what the scripts took does not count)
                 since = clock()
-        if not left or clock() - since >= drain:
+        if left and stop.by and not reason.endswith(stop.by):
+            say(f"signal {stop.by}: not waiting any longer")
+        if not left or stop.by or clock() - since >= drain:
             return left
-        sleep(POLL)
+        stop.sleep(POLL)

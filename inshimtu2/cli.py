@@ -13,19 +13,21 @@ import itertools
 import math
 import os
 import re
+import signal
 import string
 import sys
 
 from . import __version__
 from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError, SetupError, data_time
-from .follow import Ending, follow
+from .follow import Ending, Stop, follow
 from .reader import read
 from .watch import Item, Watch, match, there
 
 
 def parse_args(argv=None):
-    # the C++ version's short form of --initial, which --idle has too
-    argv = [re.sub(r"\A--i(?==|\Z)", "--initial", a) for a in (sys.argv[1:] if argv is None else argv)]
+    # the C++ version's short forms of --initial and --pause, which --idle and --pid have too
+    argv = sys.argv[1:] if argv is None else argv
+    argv = [re.sub(r"\A--(i|p)(?==|\Z)", lambda m: {"i": "--initial", "p": "--pause"}[m[1]], a) for a in argv]
     p = argparse.ArgumentParser(prog="inshimtu2", description=__doc__.splitlines()[0])
     p.add_argument("--version", action="version", version=f"inshimtu2 {__version__}")
     # (the C++ version's names; the others leave its short forms, such as --cat, unambiguous)
@@ -64,11 +66,18 @@ def parse_args(argv=None):
     g.add_argument("--catalyst_lib", metavar="DIR",
                    help="directory with ParaView's Catalyst library, <ParaView>/lib/catalyst "
                         "(else CATALYST_IMPLEMENTATION_PATHS)")
-    p.add_argument("--quiet", action="store_true", help="no line per processed file")
+    g.add_argument("-p", "--pause", type=float, default=0.0, metavar="SECONDS",
+                   help="wait before the first step, for ParaView to connect")
+    g = p.add_argument_group("run")
+    g.add_argument("--ready-file", metavar="FILE",
+                   help="create this file once new files in --watch are noticed: start the simulation then")
+    g.add_argument("--quiet", action="store_true", help="no line per processed file")
     a = p.parse_args(argv)
     if not (a.initial or a.watch):
         p.error("say what to process: --initial or --watch")
     stops = [n for n in ("done", "pid", "idle") if getattr(a, n) is not None]
+    if a.ready_file is not None and not stops:
+        p.error("--ready-file is for following a directory: with --watch and --done, --pid or --idle")
     if (a.files or a.replay or stops) and not a.watch:
         p.error("--files, --replay, --done, --pid and --idle need --watch")
     if a.watch and not (a.replay or stops):
@@ -77,7 +86,7 @@ def parse_args(argv=None):
         p.error(f"--replay stops by itself: without --{stops[0]}")
     if a.pid is not None and a.pid < 1:
         p.error("--pid must be the number of a process")
-    for n in ("idle", "drain_timeout"):
+    for n in ("idle", "drain_timeout", "pause"):
         if getattr(a, n) is not None and not 0 <= getattr(a, n) < math.inf:
             p.error(f"--{n.replace('_', '-')} must be a number of seconds")
     try:
@@ -89,12 +98,16 @@ def parse_args(argv=None):
     # a script that changes directory must not move them
     a.initial = [os.path.abspath(f) for f in a.initial]
     a.watch = os.path.abspath(a.watch) if a.watch else None
-    if a.done == "":                          # (a shell variable that is not set)
-        p.error("--done needs the name of a file")
-    if a.done is not None:
-        a.done = os.path.abspath(a.done)
-        if match(a.done, a.files) and os.path.realpath(os.path.dirname(a.done)) == os.path.realpath(a.watch):
-            p.error("--done: this file would be taken as one to process: it must not be in --watch")
+    for n in ("done", "ready_file"):
+        f, option = getattr(a, n), f"--{n.replace('_', '-')}"
+        if f == "":                           # (a shell variable that is not set)
+            p.error(f"{option} needs the name of a file")
+        if f is not None:
+            setattr(a, n, f := os.path.abspath(f))
+            if match(f, a.files) and os.path.realpath(os.path.dirname(f)) == os.path.realpath(a.watch):
+                p.error(f"{option}: this file would be taken as one to process: it must not be in --watch")
+    if a.done and a.ready_file and os.path.realpath(a.done) == os.path.realpath(a.ready_file):
+        p.error("--done and --ready-file must be two files")
     return a
 
 
@@ -127,7 +140,8 @@ def _from_boost(pattern):
     return re.sub(r"\[\^?\]?(?:\[:\^?\w+:\]|\\.|[^]\\])*\]|\\.", one, pattern, flags=re.S)
 
 
-def main(argv=None):
+def main(argv=None, after=None):
+    """The exit status. ``after``: what SIGTERM and SIGINT do from the end of the run on."""
     a = parse_args(argv)
 
     def cut_off():
@@ -144,7 +158,8 @@ def main(argv=None):
             os._exit(1)
     atexit.register(cut_off)
     try:
-        return _run(a)
+        with Stop(after) as stop:                  # (to the last line: a signal does not cut that off)
+            return _run(a, stop)
     except SetupError as e:
         raise SystemExit(f"inshimtu2: {e}") from e      # what is wrong, not a traceback
     finally:
@@ -187,7 +202,8 @@ def launch():
         sys.stdout = _Log(sys.__stdout__.buffer, encoding=sys.__stdout__.encoding,
                           errors="backslashreplace", line_buffering=True)
     try:
-        rc = main()
+        # (all is done and said then: a signal must not make a failure of it)
+        rc = main(after=signal.SIG_IGN)
     except SystemExit as e:
         if not e.code:                        # --help, --version
             return
@@ -222,7 +238,7 @@ def _ranks():
     return max([c.GetNumberOfProcesses() if c else 1] + [int(n) for n in said if n.isdecimal()])
 
 
-def _run(a):
+def _run(a, stop):
     """Process every file; the exit status: 1 if one failed."""
     items = [match(f, a.files) or Item(f) for f in a.initial]
     if _ranks() > 1:                          # each would hand over the whole of every file
@@ -235,6 +251,8 @@ def _run(a):
             else:                             # (what comes while --initial is processed is new)
                 watch = Watch(a.watch, a.files, given=a.initial)
                 ending = Ending(done=a.done, pid=a.pid, idle=a.idle)
+                if a.ready_file and os.path.lexists(a.ready_file):
+                    raise SetupError(f"--ready-file: {a.ready_file} is there already (from an earlier run?)")
                 if not a.quiet:
                     _say(f"following {a.watch}")
         except OSError as e:
@@ -245,14 +263,19 @@ def _run(a):
             items += watched
     driver = Driver(a.scripts, channel=a.channel, variables=a.variables,
                     search_path=a.catalyst_lib, script_args=a.arg)
-    steps = _Steps(driver, a.dt, a.quiet)
+    steps = _Steps(driver, a.dt, a.quiet, stop)
     try:
+        if a.ready_file and not stop.by:
+            _announce(a.ready_file)
+        if a.pause and not stop.by:
+            _say(f"connect ParaView now: the first step comes in {a.pause:g} s")
+            stop.sleep(a.pause)
         once = {}                             # each file once
         for i in items:
             once.setdefault(i.path, i)
         steps.process(list(once.values()))
         if watch:
-            for path, why in follow(watch, ending, steps.process, _say, drain=a.drain_timeout).items():
+            for path, why in follow(watch, ending, steps.process, _say, stop, drain=a.drain_timeout).items():
                 steps.fail(f"not processed: {path}: {why}")
     except CatalystFailed as e:
         raise SetupError(f"stopped: {e}") from e
@@ -263,23 +286,41 @@ def _run(a):
     return 1 if steps.failed else 0
 
 
+def _announce(path):
+    """Makes the file that says that the simulation may start. Never over another."""
+    try:
+        with open(path, "x") as f:
+            try:
+                f.write(f"{os.getpid()}\n")
+                f.flush()
+            except OSError:                   # (a full disk: the run ends, so nothing may start)
+                os.unlink(path)
+                raise
+    except OSError as e:
+        raise SetupError(f"--ready-file: cannot create {path}: {e.strerror}") from e
+
+
 class _Steps:
     """Runs the scripts on files, and counts."""
 
-    def __init__(self, driver, dt, quiet):
-        self.driver, self.dt, self.quiet = driver, dt, quiet
+    def __init__(self, driver, dt, quiet, stop):
+        self.driver, self.dt, self.quiet, self.stop = driver, dt, quiet, stop
         self.good = self.failed = 0
         self.ran = {}                         # step -> its file, and whether that has it in its name
         self.taken = set()                    # the steps in the names seen so far, and those given
         self.last = -1
 
-    def fail(self, message):
-        self.failed += 1
+    def fail(self, message, count=1):
+        self.failed += count
         _say(message, sys.stderr)
 
     def process(self, items):
         self.taken |= {i.step for i in items}
-        for item in items:
+        for n, item in enumerate(items):
+            if self.stop.by:
+                rest = len(items) - n
+                return self.fail(f"not processed after signal {self.stop.by}: {item.path}"
+                                 + (f" and {rest - 1} more" if rest > 1 else ""), rest)
             named = item.step is not None
             if not named:                     # the next number that no name has
                 item.step = next(n for n in itertools.count(self.last + 1) if n not in self.taken)
