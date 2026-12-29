@@ -48,8 +48,9 @@ def _reader(path):
 def lacks(path):
     """What the file still lacks to be whole, as text; None if nothing that its
     content tells. VTK's XML files end with </VTKFile>, and a parallel one names
-    its pieces, which have to be whole too. Other formats do not tell, nor does
-    a file that is written over an older one: that one's end is still there."""
+    its pieces, which have to be whole too. Other formats do not tell (but none that
+    can be read starts with a zero byte), nor does a file that is written over an
+    older one: that one's end is still there."""
     try:
         return _cut(path) or next((f"its piece {p}: {why}" for p in pieces(path) if (why := _cut(p))), None)
     except OSError as e:
@@ -63,6 +64,8 @@ def _cut(path):
             start = f.read(4096).removeprefix(b"\xef\xbb\xbf")
             if not start.strip(b"\0"):        # (a writer may reserve the space first)
                 return "it has no content yet"
+            if start.startswith(b"\0"):
+                return "it starts with a zero byte: its beginning may not be written yet"
             if start.lstrip()[:1] not in (b"", b"<"):
                 return None                   # not XML
             # the first tag; if it is not there, only the end can tell
@@ -70,16 +73,34 @@ def _cut(path):
             root = re.search(rb"<([A-Za-z][\w.:-]*)[\s/>]", tags)
             if root and root[1] != b"VTKFile":
                 return None
-            end, tail = f.seek(0, os.SEEK_END), b""
-            while end and len(tail) < 100:
-                block = max(0, end - 4096)
-                f.seek(block)
-                tail = (f.read(end - block) + tail).rstrip(b" \t\r\n\0")
-                end = block
+            return None if _ends(f) else "it does not end with </VTKFile>"
     except OSError as e:
         return e.strerror or "it is not a regular file"
-    whole = re.search(rb"</VTKFile\s*>(\s|<!--.*?-->)*\Z", tail, re.S)
-    return None if whole else "it does not end with </VTKFile>"
+
+
+def _ends(f):
+    """Whether the last tag is </VTKFile>, with only white space, comments and <?..?>
+    after it. From the end back, as far as it takes: a comment may be of any length."""
+    start, tail, space = f.seek(0, os.SEEK_END), b"", b" \t\r\n\0"
+    while True:
+        tail = tail.rstrip(space)
+        if extra := next((e for e in ((b"<!--", b"-->"), (b"<?", b"?>")) if tail.endswith(e[1])), None):
+            begins, ended = (tail.rfind(mark, 0, -len(extra[1])) for mark in extra)
+            if ended >= begins + len(extra[0]):       # an end without its beginning (<!--> is only one)
+                return False
+            if begins >= 0:
+                tail, space = tail[:begins], b" \t\r\n"         # (zeros: only at the very end)
+                continue
+        elif tail and not tail.endswith(b">"):
+            return False
+        # (not back to the next "<": cut raw data may end with a ">", and hold no "<" at all)
+        elif len(name := tail[:-1].rstrip(b" \t\r\n")) >= len(b"</VTKFile"):
+            return name.endswith(b"</VTKFile")
+        if not start:
+            return False
+        end, start = start, max(0, start - max(4096, len(tail)))     # (growing: else a long comment takes long)
+        f.seek(start)
+        tail = f.read(end - start) + tail
 
 
 def pieces(path):

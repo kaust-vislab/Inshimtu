@@ -1,6 +1,8 @@
 """Files are read whole or refused, never in part."""
+import io
 import os
 import re
+import struct
 
 import numpy as np
 import pytest
@@ -162,13 +164,37 @@ def test_a_file_is_whole_at_its_last_tag_only(tmp_path, kind, suffix):
     for n in range(len(data)):
         path.write_bytes(data[:n])
         assert lacks(str(path)) in ("it has no content yet", "it does not end with </VTKFile>"), n
-    for after in (b"", b"\n", b" \r\n" * 5000, b"\0" * 5000, b"\n<!-- by a > b -->\n"):
+    for after in (b"", b"\n", b" \r\n" * 5000, b"\0" * 5000, b"\n<!-- by a > b -->\n", b"<!---->", b"<!-->-->",
+                  *(b"<!--" + b"x" * n + b"-->" for n in (5000, *range(65520, 65540), 10**6)),
+                  b"<!-- a > b --> \n" * 20000, b"<!-- </VTKFile -->\0\0", b"<!-- a -- b -->", b"<?a b?>\n<!-- c -->"):
         path.write_bytes(data + after)
-        assert lacks(str(path)) is None
+        assert lacks(str(path)) is None, (after[:20], len(after))
+    for after in (b"<", b"<!--", b"<!-- a --", b"<!-- a -->" * 30 + b"<!--", b"-->", b"a -->", b"<!-- a --> b -->",
+                  b"<!-->", b"<a/>", b"\0<!-- a -->", b"a ?>", b"<?a?> b ?>", b"<?>"):
+        path.write_bytes(data + after)
+        assert lacks(str(path)) == "it does not end with </VTKFile>", after[:20]
     path.write_bytes(data[:-1] + b" \n>")
     assert lacks(str(path)) is None
     path.write_bytes(data[:-10] + b" " * 9000)
     assert lacks(str(path)) == "it does not end with </VTKFile>"
+
+
+def test_the_end_of_a_large_file_is_told_from_a_few_reads():
+    """Raw data that is cut may end with a ">": each float from 0.125 to 0.5 does."""
+    from inshimtu2.reader import _ends
+
+    class File(io.BytesIO):
+        taken = 0
+
+        def read(self, n):
+            self.taken += n
+            return super().read(n)
+    f = File(struct.pack("<f", 0.3) * 10**6)
+    assert not _ends(f) and f.taken <= 4096
+    f = File(b"</VTKFile><!--" + b"x" * 10**7 + b"-->")
+    reads = []
+    f.seek, seek = lambda *a: reads.append(a) or seek(*a), f.seek
+    assert _ends(f) and f.taken == len(f.getvalue()) and len(reads) < 16
 
 
 @pytest.mark.parametrize("before", [
@@ -193,6 +219,9 @@ def test_space_reserved_for_a_file_is_not_its_content(tmp_path):
     for start in (0, 10, len(data)):
         path.write_bytes(b"\0" * 5000 + data[start:])
         assert lacks(str(path)) == "it has no content yet"
+    for start in (1, 100, 300):                              # (its first part is short)
+        path.write_bytes(b"\0" * start + data[start:])
+        assert lacks(str(path)) == "it starts with a zero byte: its beginning may not be written yet"
 
 
 @pytest.mark.parametrize("damage, why", [
