@@ -47,12 +47,14 @@ ones are: those there at the start count once they are written again. A warning 
 the run before the simulation writes, or give them with `--initial`. The run stops when the `--done`
 file appears or is touched, when the process `--pid` (on the same computer) has ended, or when no new
 file has come for `--idle` seconds, whichever is first. `--idle` counts from the first new file: if the
-simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops.
-Files that are there at the stop are still processed. The run waits for those that are not whole yet, and
-for those that were deleted when their turn came, until none has become whole for `--drain-timeout` seconds
-(60); each one left then is named and the exit status is 1. A new file is run as soon as it is whole, so a
-step may come before an earlier one that took longer to write; only files found whole at the same time are
-in step order.
+simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops. Time in which
+the file system hangs or the directory cannot be listed does not count as time without a new file, but the run
+also stops if the directory cannot be listed for `--idle` seconds.
+Files that are there at the stop are still processed. The run waits for those that are not whole yet, and for
+those that were deleted when their turn came, until none has become whole for `--drain-timeout` seconds (60,
+without the time that a look at a slow file system takes); each one left then is named and the exit
+status is 1. A new file is run as soon as it is whole, so a step may come before an earlier one that took
+longer to write; only files found whole at the same time are in step order.
 
 SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is being processed, with
 Catalyst closed as usual: a script can still write its last output. The first file that was not processed
@@ -128,7 +130,8 @@ line or in the `--config` file.
   then did not follow that directory.
 - A run that follows a directory and processes no new file ends with status 1: the pattern or the directory
   is probably wrong, or the simulation failed. It was 0.
-- A directory that cannot be listed ends the run at the start; later it is tried again.
+- A directory that cannot be listed ends the run at the start, and so does a file in it that matches but
+  cannot be looked at; later both are tried again.
 - One piece of a larger image is drawn at its own place, not at the origin.
 - A bit array, a string array, an array without a name or a `/` in a name does not cost the
   whole mesh.

@@ -61,7 +61,7 @@ def parse_args(argv=None):
     g.add_argument("--pid", type=int, help="this process, on this computer, has ended")
     g.add_argument("--idle", type=float, metavar="SECONDS",
                    help="no new file for so long (counted from the first one, without the time that the "
-                        "looks at --watch take)")
+                        "looks at --watch take), or --watch cannot be listed for so long")
     g.add_argument("--drain-timeout", type=float, default=60.0, metavar="SECONDS",
                    help="then wait for the files found but not whole yet, or deleted when their turn came, until "
                         "none of them has become whole for so long (default 60; less than 3 may lose the last file)")
@@ -286,12 +286,14 @@ def _run(a, stop):
             if a.replay:
                 watched = there(a.watch, a.files)
             else:                             # (what comes while --initial is processed is new)
-                watch = Watch(a.watch, a.files, given=a.initial)
+                # (the done file first: one that is written while the directory is listed is new)
                 ending = Ending(done=a.done, pid=a.pid, idle=a.idle)
+                watch = Watch(a.watch, a.files, given=a.initial)
                 if a.ready_file and os.path.lexists(a.ready_file):
                     raise SetupError(f"--ready-file: {a.ready_file} is there already (from an earlier run?)")
         except OSError as e:
-            raise SetupError(f"--watch: cannot list {a.watch}: {e.strerror}") from e
+            what = f"list {a.watch}" if e.filename in (None, a.watch) else f"look at {e.filename}"
+            raise SetupError(f"--watch: cannot {what}: {e.strerror}") from e
         if a.replay:
             if not watched:
                 raise SetupError(f"no file in {a.watch} matches {a.files.pattern!r}: nothing to process")
@@ -302,7 +304,7 @@ def _run(a, stop):
                 _say(f"there already and not processed, unless written again (--replay is for those): {old[0]}"
                      + (f" to {old[-1]}, {len(old)} files" if len(old) > 1 else ""), "warning")
             if a.done and ending.done_is_there:
-                _say(f"{a.done} is there already: the run stops when it is touched again")
+                _say(f"{a.done} is there already: the run stops when it is touched again", "warning")
     driver = Driver(a.scripts, channel=a.channel, variables=a.variables,
                     search_path=a.catalyst_lib, script_args=a.arg)
     steps = _Steps(driver, a.dt, stop)
@@ -334,13 +336,13 @@ def _run(a, stop):
 def _announce(path):
     """Makes the file that says that the simulation may start. Never over another."""
     try:
-        with open(path, "x") as f:
-            try:
+        f = open(path, "x")
+        try:
+            with f:
                 f.write(f"{os.getpid()}\n")
-                f.flush()
-            except OSError:                   # (a full disk: the run ends, so nothing may start)
-                os.unlink(path)
-                raise
+        except OSError:                       # (a full disk: the run ends, so nothing may start)
+            os.unlink(path)
+            raise
     except OSError as e:
         raise SetupError(f"--ready-file: cannot create {path}: {e.strerror}") from e
 

@@ -1,4 +1,5 @@
 """Following a directory: each new file once, and only when it is whole."""
+import errno
 import os
 import re
 import time
@@ -114,6 +115,41 @@ def test_what_a_look_takes_is_not_idle_time(tmp_path, follow, monkeypatch):
     assert w.listed_at - w.found_at == 2
 
 
+def test_time_without_a_look_that_works_is_not_idle_time(tmp_path, follow, monkeypatch):
+    """Nor one in which a file stayed the same: its writer was held up, too."""
+    from inshimtu2 import watch
+    w, look = follow()
+    text(tmp_path / "s_1.txt")
+    assert look() == []
+
+    def fails(*a):
+        w.clock.now += 5
+        raise OSError(116, "Stale file handle")
+    there = watch.there
+
+    def hangs(*a):
+        w.clock.now += 100
+        return there(*a)
+    with monkeypatch.context() as m:
+        m.setattr(watch, "there", fails)
+        for _ in range(9):
+            with pytest.raises(OSError, match="Stale"):
+                look(0.5)
+    assert look(0.25) == [] and w.listed_at - w.found_at == 0.5
+    with monkeypatch.context() as m:                         # (nor one that takes long and works)
+        m.setattr(watch, "there", hangs)
+        assert look(0.25) == [] and w.listed_at - w.found_at == 0.75
+    assert look(0.25) == ["s_1.txt"] and w.listed_at - w.found_at == 1
+    text(tmp_path / "s_2.txt")                               # each second look fails: it is given all the same
+    given = look(0.5)
+    for _ in range(3):
+        with monkeypatch.context() as m, pytest.raises(OSError, match="Stale"):
+            m.setattr(watch, "there", fails)
+            look(0.5)
+        given += look(0.5)
+    assert given == ["s_2.txt"]
+
+
 def test_a_file_that_goes_away_before_it_is_whole_is_told_once(tmp_path, follow):
     w, look = follow()
     text(tmp_path / "s_1.txt")
@@ -170,6 +206,33 @@ def test_a_file_there_at_the_start_that_cannot_be_looked_at_for_a_moment_is_not_
         m.setattr(watch, "identity", lambda path: None)
         assert look() == []
     assert [look(), look()] == [[], []]
+
+
+def test_a_file_that_cannot_be_looked_at_at_the_start_is_an_error(tmp_path, monkeypatch):
+    """Else it would be taken for a new one later, and its next writing be passed over."""
+    text(tmp_path / "s_1.txt")
+    stat = os.stat
+
+    def fails(number):
+        def look(path, **how):
+            if str(path).endswith("s_1.txt"):
+                raise OSError(number, os.strerror(number), path)
+            return stat(path, **how)
+        return look
+    for number in (errno.EIO, errno.EACCES, errno.ESTALE):
+        with monkeypatch.context() as m, pytest.raises(OSError, match="s_1.txt"):
+            m.setattr(os, "stat", fails(number))
+            Watch(str(tmp_path), re.compile(".*"))
+    with monkeypatch.context() as m:                         # (its state does not matter if it is processed anyway)
+        m.setattr(os, "stat", fails(errno.EIO))
+        assert Watch(str(tmp_path), re.compile(".*"), given=[str(tmp_path / "s_1.txt")]).skipped == []
+    with monkeypatch.context() as m:                         # deleted since it was listed: one that comes is new
+        m.setattr(os, "stat", fails(errno.ENOENT))
+        clock = Clock()
+        w = Watch(str(tmp_path), re.compile(".*"), clock=clock)
+    w.scan()
+    clock.now += 1
+    assert [os.path.basename(i.path) for i in w.scan()] == ["s_1.txt"]
 
 
 def test_a_file_there_at_the_start_is_new_only_once_it_changes(tmp_path, follow):
@@ -297,6 +360,7 @@ def test_a_directory_that_cannot_be_listed_is_not_an_empty_one(tmp_path, follow)
     text(out / "a")
     assert w.scan() == []
     os.rename(out, tmp_path / "away")
+    clock.now += 1
     with pytest.raises(FileNotFoundError):
         w.scan()
     assert list(w.waiting) == [str(out / "a")]
@@ -310,6 +374,8 @@ def test_an_entry_that_cannot_be_looked_at_holds_up_only_itself(tmp_path, follow
     (tmp_path / "other").symlink_to("other")
     (tmp_path / "s_1.txt").symlink_to("s_1.txt")
     (tmp_path / "s_2.txt").symlink_to("gone")
+    (tmp_path / "s_5.txt").symlink_to(300 * "x")
+    assert len(Watch(str(tmp_path), re.compile(r"s_(\d+)\..*")).skipped) == 3             # (no error at the start)
     text(tmp_path / "s_3.txt")
     os.chmod(text(tmp_path / "s_4.txt"), 0)
     look()

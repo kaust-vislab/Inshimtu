@@ -71,6 +71,21 @@ def test_a_done_file_that_cannot_be_looked_at_is_refused(tmp_path):
     Ending(done=str(tmp_path / "not_there_yet" / "done"))
 
 
+def test_a_done_file_that_cannot_be_looked_at_for_a_moment_is_refused(tmp_path, monkeypatch):
+    """Else it would be taken for a new one at the next look, and stop the run."""
+    (tmp_path / "done").touch()
+    stat, calls = os.stat, []
+
+    def once(path, **how):
+        calls.append(path)
+        if len(calls) == 2:
+            raise OSError(5, "Input/output error", path)
+        return stat(path, **how)
+    monkeypatch.setattr(os, "stat", once)
+    with pytest.raises(SetupError, match="cannot look at .*done: Input/output error"):
+        Ending(done=str(tmp_path / "done"))
+
+
 def test_the_process_has_ended():
     """Also while the one that started it has not taken note of that."""
     with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as p:
@@ -104,11 +119,21 @@ def test_a_process_whose_first_thread_has_ended_goes_on():
         assert e.reason(NEVER) is None
 
 
-def test_another_process_with_its_number_is_not_the_process():
-    e = Ending(pid=os.getpid())
-    assert e.reason(NEVER) is None
-    e._started = b"1"
-    assert "has ended" in e.reason(NEVER)
+def test_the_process_is_watched_also_when_no_more_files_can_be_opened(monkeypatch):
+    """After a script that leaks open files, say: it has not ended for that, and its end is still seen."""
+    def fails(*_, **__):
+        raise OSError(24, "Too many open files")
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as p:
+        e = Ending(pid=p.pid)
+        with monkeypatch.context() as m:
+            m.setattr(os, "open", fails)
+            m.setattr("builtins.open", fails)
+            assert e.reason(NEVER) is None
+            with pytest.raises(SetupError, match="cannot look at process .*: Too many open files"):
+                Ending(pid=p.pid)
+            p.stdin.close()
+            p.wait()
+            assert e.reason(NEVER) == f"process {p.pid} has ended"
 
 
 def test_idle_counts_from_the_last_file_that_was_found():
@@ -171,15 +196,17 @@ def test_a_second_signal_ends_the_run_at_once(monkeypatch):
 
 
 def test_what_a_signal_does_afterwards():
-    before = signal.getsignal(signal.SIGTERM)
+    both = signal.SIGTERM, signal.SIGINT
+    before = [signal.getsignal(s) for s in both]
     try:
-        with Stop(signal.SIG_IGN):
-            pass
-        assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+        for after, then in ((signal.SIG_IGN, signal.SIG_IGN), (None, signal.SIG_IGN),
+                            (signal.SIG_DFL, signal.SIG_DFL), (None, signal.SIG_DFL)):
+            with Stop(after):
+                pass
+            assert [signal.getsignal(s) for s in both] == [then, then], (after, then)
     finally:
-        with Stop(before):
-            pass
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+        for s, handler in zip(both, before, strict=True):
+            signal.signal(s, handler)
 
 
 class Script:
@@ -292,9 +319,10 @@ def test_a_file_that_changes_each_time_does_not_keep_the_wait_going():
     assert follow(w, ending, process, lambda *_: None, clock, drain=5.0, clock=clock) == {"c": "it has changed"}
 
 
-def test_a_look_that_takes_long_does_not_use_up_the_wait():
-    """On a file system that hangs, say."""
-    w, clock = Script(([], {"c": "cut"}), ([], {"c": "cut"}), ([Item("c")], {})), Clock()
+@pytest.mark.parametrize("second", [([], {"c": "cut"}), OSError(5, "Input/output error")])
+def test_a_look_that_takes_long_does_not_use_up_the_wait(second):
+    """On a file system that hangs, say; whether the look then works or not."""
+    w, clock = Script(([], {"c": "cut"}), second, ([Item("c")], {})), Clock()
     scan, processed = w.scan, []
 
     def slow(**k):
@@ -304,6 +332,36 @@ def test_a_look_that_takes_long_does_not_use_up_the_wait():
     ending = SimpleNamespace(reason=lambda *_, **__: "enough")
     left = follow(w, ending, processed.extend, lambda *_: None, clock, drain=5.0, clock=clock)
     assert (left, processed) == ({}, [Item("c")])
+
+
+@pytest.mark.parametrize("between", [[], [([], {"c": "cut"})]])
+def test_slow_looks_that_fail_again_do_use_up_the_wait(between):
+    """A file system that is gone would hold the job for hours."""
+    fails = OSError(110, "Connection timed out")
+    w, clock = Script(fails, fails, *between, fails), Clock()
+    scan = w.scan
+
+    def slow(**k):
+        clock.now += 100
+        return scan(**k)
+    w.scan = slow
+    ending = SimpleNamespace(reason=lambda *_, **__: "enough")
+    left = follow(w, ending, lambda _: None, lambda *_: None, clock, drain=60.0, clock=clock)
+    assert left["/out"] == "cannot be listed: Connection timed out" and len(w.lasts) == 3 + len(between)
+
+
+def test_a_slow_look_that_fails_counts_anew_after_a_file_became_whole():
+    cut, fails = {"c": "cut"}, OSError(110, "Connection timed out")
+    w, clock, processed = Script(([], cut), fails, ([Item("b")], cut), fails, ([Item("c")], {})), Clock(), []
+    scan = w.scan
+
+    def slow(**k):
+        clock.now += 100
+        return scan(**k)
+    w.scan = slow
+    ending = SimpleNamespace(reason=lambda *_, **__: "enough")
+    left = follow(w, ending, processed.extend, lambda *_: None, clock, drain=60.0, clock=clock)
+    assert (left, processed) == ({}, [Item("b"), Item("c")])
 
 
 def test_a_directory_that_cannot_be_listed():

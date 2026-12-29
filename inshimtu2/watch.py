@@ -1,4 +1,5 @@
 """The files that a simulation writes into a directory."""
+import errno
 import os
 import re
 import time
@@ -54,13 +55,16 @@ def there(directory, pattern):
                   key=lambda i: (i.step is None, i.step or 0, _natural(os.path.basename(i.path))))
 
 
-def identity(path):
-    """Which file, and which writing of it, is at ``path``; None if that cannot be told.
+def identity(path, *, strict=False):
+    """Which file, and which writing of it, is at ``path``; None if that cannot be told
+    (``strict``: only if there is none; OSError if there may be one).
     (st_ctime: a writing that keeps the size and sets the old time again changes it, too.
     Not st_dev: a network file system may get another one when it is mounted again.)"""
     try:
         s = os.stat(path)
-    except OSError:
+    except OSError as e:
+        if strict and e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+            raise
         return None
     return s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
@@ -70,19 +74,25 @@ class Watch:
     C++ version those there at the start are not new, unless they are written again;
     a file that was given (or is in ``given``) is not given again, whatever is written to it.
     A parallel file whose header is there at the start is not new when only its pieces
-    are written after that."""
+    are written after that. OSError if one there at the start cannot be looked at:
+    later it could not be told whether it is new."""
 
     def __init__(self, directory, pattern, *, given=(), settle=1.0, clock=time.monotonic):
         self.directory, self.pattern = directory, pattern
         self.settle, self.clock = settle, clock
-        self._old = {i.path: identity(i.path) for i in there(directory, pattern)}
         # (by the path that the listing gives: that of ``given`` may go through a link)
         real = os.path.realpath(directory)
         self._given = {os.path.join(directory, os.path.basename(f)) for f in given
                        if os.path.realpath(os.path.dirname(f)) == real}
-        self.skipped = [p for p in self._old if p not in self._given]      # there already, in step order
+        self._old = {i.path: identity(i.path, strict=True) for i in there(directory, pattern)
+                     if i.path not in self._given}
+        self.skipped = list(self._old)        # there already, in step order
         self._last = None             # after scan(last=True): the only files that count
-        self.listed_at = self.found_at = None     # by the clock: the last look, the last new file
+        # The time that counts, for --idle and for a file that stays the same, is that between the looks. What
+        # holds up a look, or the listing for longer (a file system that hangs), holds up the writers, too.
+        self._now = self._looked = clock()        # (_looked: the end of the last look, by the clock)
+        self._failed = False          # the last look
+        self.listed_at = self.found_at = None     # in that time: the last look, the last new file
         self._new = set()             # paths found so far, whole or not
         self._seen = {}               # path -> the identities of its files, and since when
         self.waiting = {}             # path of a new file not given yet -> why
@@ -93,16 +103,16 @@ class Watch:
         """The Items that have become whole since the last scan, in step order.
         OSError if the directory cannot be listed: that is not "nothing new".
         ``last``: from now on, no files but those that are there now, and those taken back."""
-        now = self.clock()
-        try:
-            return self._scan(now, last)
-        finally:                              # (what a look takes, if the file system hangs, say, is not idle time)
-            if self.found_at is not None:
-                self.found_at += self.clock() - now
+        if not self._failed:
+            self._now += self.clock() - self._looked
+        self._failed = True
+        items = self._scan(last)
+        self._failed, self._looked = False, self.clock()
+        return items
 
-    def _scan(self, now, last):
+    def _scan(self, last):
         listed = there(self.directory, self.pattern)
-        self.listed_at = now
+        self.listed_at = self._now
         if last and self._last is None:
             self._last = {i.path for i in listed} | self.owed
         self.gone = sorted(self.waiting.keys() - {i.path for i in listed})
@@ -114,7 +124,7 @@ class Watch:
                 continue
             if item.path not in self._new:
                 self._new.add(item.path)
-                self.found_at = now
+                self.found_at = self._now
             why = self._not_yet(item.path)
             if why:
                 self.waiting[item.path] = why
@@ -144,7 +154,6 @@ class Watch:
         """Why the file is not whole, as text, or None. Its content is not enough:
         most formats do not tell, and an old file may be written over in place.
         So it also has to stay the same for ``settle`` seconds, between two looks."""
-        looked = self.clock()
         why = lacks(path)
         if why is None:
             try:
@@ -156,10 +165,10 @@ class Watch:
             return why
         before, since = self._seen.get(path, (None, None))
         if now != before or None in now.values():
-            self._seen[path] = now, self.clock()
+            self._seen[path] = now, self._now
         else:
             # (time stamps in whole seconds, as on Lustre, do not show a second write in the same one)
             coarse = all(mtime % 10**9 == 0 for *_, mtime, _ in now.values())
-            if looked - since >= self.settle + coarse:
+            if self._now - since >= self.settle + coarse:
                 return None
         return "it may still be written to"

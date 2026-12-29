@@ -7,6 +7,7 @@ import shlex
 import signal
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -140,6 +141,17 @@ def test_a_link_to_a_file_that_is_gone_is_not_passed_over(tmp_path):
 def test_a_directory_that_cannot_be_listed_is_an_error(tmp_path):
     with pytest.raises(SystemExit, match="cannot list .*typo: No such file"):
         cli.main(["-w", str(tmp_path / "typo"), "--replay", "-s", "s.py"])
+
+
+def test_a_file_that_cannot_be_looked_at_at_the_start_is_named(tmp_path, monkeypatch):
+    from inshimtu2 import watch
+    (tmp_path / "s_1.vti").write_text("")
+
+    def fails(path, **_):
+        raise OSError(5, "Input/output error", path)
+    monkeypatch.setattr(watch, "identity", fails)
+    with pytest.raises(SystemExit, match=r"--watch: cannot look at .*s_1\.vti: Input/output error"):
+        cli.main(["-w", str(tmp_path), "--idle", "1", "-s", "s.py"])
 
 
 def test_nothing_that_matches_is_an_error(tmp_path):
@@ -566,7 +578,7 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     assert "stopping: the done file" in log and "done: processed 4, failed 0" in log
     assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in err
     assert f"there already and not processed, unless written again (--replay is for those): {out / 's_1.vti'}\n" in err
-    assert f"{tmp_path / 'done'} is there already: the run stops when it is touched" in log
+    assert f"{tmp_path / 'done'} is there already: the run stops when it is touched" in err
 
 
 @needs_catalyst
@@ -747,6 +759,21 @@ def test_the_ready_file_and_the_pause(tmp_path, following):
     assert (code, ran) == (1, []) and "not processed after signal SIGTERM: " in err
 
 
+def test_a_done_file_written_while_the_run_starts_is_new(tmp_path, monkeypatch):
+    """Else the run would wait for ever."""
+    done, seen, Watch = tmp_path / "done", [], cli.Watch
+
+    def slow(*a, **k):
+        done.touch()
+        return Watch(*a, **k)
+    monkeypatch.setattr(cli, "Watch", slow)
+    monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+    monkeypatch.setattr(cli, "follow", lambda w, ending, *_, **__: seen.append(ending.reason(w)) or {})
+    (tmp_path / "out").mkdir()
+    cli.main(["-w", str(tmp_path / "out"), "--done", str(done), "-s", "s.py"])
+    assert seen == [f"the done file {done} was written"]
+
+
 @needs_catalyst
 def test_a_ready_file_from_an_earlier_run_is_refused(tmp_path):
     """The simulation would start too early."""
@@ -779,10 +806,11 @@ def test_no_ready_file_if_the_run_does_not_start(tmp_path, monkeypatch):
     assert cli.main(argv) == 1 and not ready.exists()
 
 
-def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeypatch):
-    class Full(io.StringIO):
-        def flush(self):
-            raise OSError(28, "No space left on device")
+@pytest.mark.parametrize("when", ["write", "close"])         # (a network file system may say so at the end only)
+def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeypatch, when):
+    def fails(*_):
+        raise OSError(28, "No space left on device")
+    Full = type("Full", (io.StringIO,), {when: fails})
 
     def full(path, mode):
         open(path, mode).close()
@@ -790,7 +818,7 @@ def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeyp
     monkeypatch.setattr(cli, "open", full, raising=False)
     with pytest.raises(cli.SetupError, match="cannot create .*ready: No space left"):
         cli._announce(str(tmp_path / "ready"))
-    assert not (tmp_path / "ready").exists()
+    assert os.listdir(tmp_path) == []
 
 
 @needs_catalyst

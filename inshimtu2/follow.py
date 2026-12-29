@@ -28,7 +28,8 @@ class Stop:
 
     def __exit__(self, *_):
         for s, handler in self._before.items():       # (None: one that Python does not know)
-            signal.signal(s, self._after or handler or signal.SIG_DFL)
+            after = handler if self._after is None else self._after      # (SIG_DFL is 0)
+            signal.signal(s, signal.SIG_DFL if after is None else after)
 
     def _note(self, number, frame):
         now = time.monotonic()
@@ -48,9 +49,9 @@ class Stop:
             time.sleep(min(left, 0.1))
 
 
-def _written(path):
+def _written(path, **how):
     """As identity(), but without st_ctime: new access rights or a further hard link are no sign to stop."""
-    which = identity(path)
+    which = identity(path, **how)
     return which and which[:3]
 
 
@@ -66,15 +67,22 @@ class Ending:
                 if not stat.S_ISREG(os.stat(done).st_mode):
                     # (a directory changes with every file written into it)
                     raise SetupError(f"--done: {done} is not a regular file")
+                self._done = _written(done, strict=True)
             except OSError as e:              # (or it would be taken for a new one later)
                 if e.errno not in (errno.ENOENT, errno.ENOTDIR):
                     raise SetupError(f"--done: cannot look at {done}: {e.strerror}") from e
-            self._done = _written(done)       # (None: not there yet)
+                self._done = None             # not there yet
             self.done_is_there = self._done is not None
         if pid:
-            # the time it started: a later process may get the same number
-            self._started = _started(pid)
-            if self._started is None:
+            # (kept open: it stays that of this process if another one gets the number, and
+            # can still be read when a script has used up the files that may be open)
+            try:
+                self._stat = os.open(f"/proc/{pid}/stat", os.O_RDONLY)
+            except OSError as e:
+                if e.errno not in (errno.ENOENT, errno.ESRCH):
+                    raise SetupError(f"--pid: cannot look at process {pid}: {e.strerror}") from e
+                self._stat = None
+            if self._stat is None or not _runs(self._stat):
                 raise SetupError(f"--pid: no process {pid} runs on this computer")
 
     def reason(self, watch, listed=True):
@@ -82,7 +90,7 @@ class Ending:
         at the directory worked; if not, it does not count as "no new file"."""
         if self.done and _written(self.done) not in (self._done, None):
             return f"the done file {self.done} was written"
-        if self.pid and _started(self.pid) != self._started:
+        if self.pid and not _runs(self._stat):
             return f"process {self.pid} has ended"
         if listed:
             self._failing = None
@@ -97,16 +105,15 @@ class Ending:
         return None
 
 
-def _started(pid):
-    """When the process started, in the kernel's count; None if it does not run."""
+def _runs(stat):
+    """Whether the process still runs whose /proc/<pid>/stat is open as ``stat``."""
     try:
-        with open(f"/proc/{pid}/stat", "rb") as f:
-            # (after the name, which may hold anything, a ")" too)
-            fields = f.read().rpartition(b")")[2].split()
-    except OSError:
-        return None
+        # (after the name, which may hold anything, a ")" too)
+        fields = os.pread(stat, 4096, 0).rpartition(b")")[2].split()
+    except ProcessLookupError:
+        return False
     # a zombie has ended, unless it is only the first of its threads that has
-    return None if fields[0] in (b"Z", b"X") and int(fields[17]) <= 1 else fields[19]
+    return fields[0] not in (b"Z", b"X") or int(fields[17]) > 1
 
 
 def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotonic):
@@ -149,21 +156,25 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
         if reason is None:
             stop.sleep(POLL)
     say(f"stopping: {reason}")
-    since = clock()
+    since, failed = clock(), False
     while True:
-        start = clock()
+        start, failure = clock(), None
         try:
             items = watch.scan(last=True)
         except OSError as e:
-            left = {**left_over(), watch.directory: f"cannot be listed: {e.strerror}"}
+            failure = e
+        if not (failure and failed):          # (a look that takes long does not count; but if a second one
+            since += clock() - start          # fails, the file system may be gone: that is not waited for)
+        if failure:
+            failed = True
+            left = {**left_over(), watch.directory: f"cannot be listed: {failure.strerror}"}
         else:
-            since += clock() - start          # (a look that takes long, too, does not count)
             looked(items)
             process(items)
             left = left_over()
             # (what the scripts took does not count, unless all files have changed since: it would never end)
             if any(i.path not in left for i in items):
-                since = clock()
+                since, failed = clock(), False
         if left and stop.by and not reason.endswith(stop.by):
             say(f"signal {stop.by}: not waiting any longer")
         if not left or stop.by or clock() - since >= drain:
