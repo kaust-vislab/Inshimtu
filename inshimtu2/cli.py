@@ -89,8 +89,13 @@ def _from_boost(pattern):
         if m[0][0] != "[":
             return words.get(m[0], m[0])
         inside = m[0][1:-1]                   # ([:digit:] alone is these characters, to Boost too)
-        if re.search(r"\[[.:=]", re.sub(r"\\.|\[:\^?\w+:\]", "x", inside)):       # [[.hyphen.]], [[=a=]], [[:digit:]
+        # its form: an escaped character as x, a class as a null character
+        form = re.sub(r"\\.|\[:\^?\w+:\]", lambda c: "x" if c[0][0] == "\\" else "\0",
+                      inside.removeprefix("^"), flags=re.S)
+        if re.search(r"\[[.:=]", form):       # [[.hyphen.]], [[=a=]], [[:digit:]
             raise re.error(f"{m[0]}: what [. [= or [: starts there is not supported, or lacks a bracket")
+        if re.search(".-\0|\0-.", form, re.S):       # [_-[:alpha:]] would be the range _-a
+            raise re.error(f"{m[0]}: a - beside a class has to be the first or the last character there")
         return "[" + re.sub(r"\[:(\^?\w+):\]", named, inside) + "]"
     # a whole [...], or an escaped character
     return re.sub(r"\[\^?\]?(?:\[:\^?\w+:\]|\\.|[^]\\])*\]|\\.", one, pattern, flags=re.S)

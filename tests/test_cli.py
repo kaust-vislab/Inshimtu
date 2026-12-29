@@ -77,6 +77,8 @@ def test_the_whole_name_has_to_match():
     (r"s[[\d.]vti", "s[vti", "s_vti"),
     (r"[\<a]+", "<a", "b"),
     (r"\\<s", "\\<s", "s"),                                 # an escaped backslash, then "<"
+    (r"s[-_[:alpha:]]+\.vti", "s_b-c.vti", "s1.vti"),
+    (r"s[^-[:alpha:]-]+\.vti", "s1.vti", "s-.vti"),
     (r"s_[:digit:]\.vti", "s_d.vti", "s_0.vti"),            # one bracket: these characters, to Boost too
     (r"s_[:step:]\.vti", "s_:.vti", "s_0.vti"),
     (r"s_[\[:digit:]\.vti", "s_[.vti", "s_0.vti"),
@@ -87,9 +89,11 @@ def test_the_cpp_versions_patterns(pattern, name, other):
     assert files.fullmatch(name) and not files.fullmatch(other)
 
 
-@pytest.mark.parametrize("pattern", [r"s_[[:digit:]\.vti", r"s_[^a[:digit:]+\.vti", "[[:step:]]", "[[.a.]]"])
+@pytest.mark.parametrize("pattern", [
+    r"s_[[:digit:]\.vti", r"s_[^a[:digit:]+\.vti",          # no "]": a set of characters to Python
+    r"s[_-[:alpha:]]+\.vti", "[^^-[:alpha:]]", "[[:blank:]-_]",       # these would become the ranges _-a, ^-a, \t-_
+    "[[:step:]]", "[[.a.]]"])
 def test_a_pattern_boost_refuses_or_python_cannot_do_is_an_error(pattern):
-    """The first two lack a "]": Python would take them for a set of characters."""
     with pytest.raises(SystemExit):
         cli.parse_args(["-w", "x", "--replay", "-s", "s.py", "-f", pattern])
 
