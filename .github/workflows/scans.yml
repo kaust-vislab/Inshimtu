@@ -4,15 +4,18 @@ on:
     branches: [master]
   pull_request:
   schedule:
-    - cron: "17 4 * * 1"       # each Monday: new holes become known in old code
+    # Each Monday: new holes become known in old code. (GitHub stops this after 60 days
+    # without a commit, with a message; the Actions page starts it again.)
+    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
 
 jobs:
-  # The whole history of every branch, as all of it is public. If this finds a real
-  # secret, replace the secret first: taking it out of the code does not help.
-  # A false alarm goes into .gitleaksignore, by the fingerprint it prints.
+  # The whole history of every branch and tag, merges and commit messages too, as all of
+  # it is public. (Not the commits that only a closed pull request has: those up to #8 were
+  # scanned by hand.) If this finds a real secret, replace the secret first: taking it out
+  # of the code does not help. A false alarm goes into .gitleaksignore, as file:rule:line.
   secrets:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -30,8 +33,15 @@ jobs:
           curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf gitleaks.tar.gz gitleaks
-      # (--redact: this log is public)
-      - run: '"$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --log-opts="--full-history --all" .'
+      # (--redact: this log is public. -m: what a merge itself changed)
+      - name: Scan
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/gitleaks.log"
+          "$RUNNER_TEMP/gitleaks" git --redact --verbose --no-banner --no-color --log-opts="--full-history --all -m" . 2>&1 | tee "$log"
+          git log --all --format=%B | "$RUNNER_TEMP/gitleaks" stdin --redact --verbose --no-banner --no-color 2>&1 | tee -a "$log"
+          # gitleaks reports success even if git failed or was cut short
+          if grep -E ' ERR | INF 0 commits scanned' "$log"; then exit 1; fi
 
   # Unsafe patterns in the Python code, and known holes in the packages.
   security:
@@ -45,7 +55,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -c .github/constraints.txt bandit pip-audit
-      - run: bandit -q -r inshimtu2 run_inshimtu2.py testing sites
+      - run: bandit -q -r . -x ./tests
       # (the tests assert and start programs, which are its low-level warnings)
       - run: bandit -q -ll -r tests
         if: always()
