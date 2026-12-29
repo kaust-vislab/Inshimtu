@@ -11,8 +11,9 @@ env:
   PV_VERSION: "6.2.1"
   PV_SERIES: "v6.2"
   PV_PYTHON: "3.12"
-  # from https://www.paraview.org/files/v6.2/md5sum.txt (Kitware lists no stronger one)
-  PV_MD5: "1c29f91b560d68ffbac15d40eab3c3b4"
+  # of the file with the MD5 1c29f91b560d68ffbac15d40eab3c3b4, which is all that Kitware
+  # lists (https://www.paraview.org/files/v6.2/md5sum.txt)
+  PV_SHA256: "91eab8deadb0314856c8780fb7ccb272515cfc4bac417766103cb658ec8be7f5"
   CATALYST_VERSION: "v2.1.0"
   CATALYST_COMMIT: "17df721f713bf81eb2ab8e40decee8ebfae3b97e"   # what that tag names
 
@@ -67,15 +68,14 @@ jobs:
           path: |
             ~/paraview
             ~/catalyst
-          key: pv-${{ env.PV_VERSION }}-catalyst-${{ env.CATALYST_VERSION }}-py${{ env.PV_PYTHON }}-2
+          key: pv-${{ env.PV_VERSION }}-catalyst-${{ env.CATALYST_VERSION }}-py${{ env.PV_PYTHON }}-3
 
       - name: Get ParaView
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           name=ParaView-${PV_VERSION}-MPI-Linux-Python${PV_PYTHON}-x86_64
           curl -fsSL -o pv.tar.gz https://www.paraview.org/files/${PV_SERIES}/${name}.tar.gz
-          echo "${PV_MD5}  pv.tar.gz" | md5sum --check --strict
-          sha256sum pv.tar.gz
+          echo "${PV_SHA256}  pv.tar.gz" | sha256sum --check --strict
           mkdir -p ~/paraview
           tar -xzf pv.tar.gz -C ~/paraview --strip-components=1
           rm pv.tar.gz
