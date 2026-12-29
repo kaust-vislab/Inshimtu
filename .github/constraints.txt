@@ -1,0 +1,6 @@
+# The versions the workflows install; scans.yml checks them for known security holes.
+bandit==1.9.4
+numpy==2.2.6
+pip-audit==2.10.1
+pytest==9.2.0
+ruff==0.6.9
