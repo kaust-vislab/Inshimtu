@@ -107,15 +107,25 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
     does not wait. Returns what was not processed: path -> why."""
     failure = None
     reason = None
+    said = {}                                 # why a file is waited for, as last said
+
+    def looked(items):
+        nonlocal said
+        say(f"looked at {watch.directory}: whole now {len(items)}, not whole {len(watch.waiting)}", "trace")
+        for path, why in watch.waiting.items():
+            if said.get(path) != why:
+                say(f"waiting for {path}: {why}", "debug")
+        said = watch.waiting
     while reason is None:
         try:
             items = watch.scan()
         except OSError as e:
             if str(e) != failure:             # (once, not at each look)
-                say(f"cannot list {watch.directory}: {e.strerror} (trying again)")
+                say(f"cannot list {watch.directory}: {e.strerror} (trying again)", "warning")
             failure = str(e)
         else:
             failure = None
+            looked(items)
             process(items)
         reason = f"signal {stop.by}" if stop.by else ending.reason(watch, listed=failure is None)
         if reason is None:
@@ -128,6 +138,7 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
         except OSError as e:
             left = {**watch.waiting, watch.directory: f"cannot be listed: {e.strerror}"}
         else:
+            looked(items)
             process(items)
             left = watch.waiting
             if items:                         # (what the scripts took does not count)

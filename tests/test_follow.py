@@ -175,7 +175,7 @@ class Script:
         return items
 
 
-def go(watch, stop_after, took=0.0, drain=5.0, signal_after=None):
+def go(watch, stop_after, took=0.0, drain=5.0, signal_after=None, level=(None, "warning")):
     """What follow() processed, said, and returned; stopped after so many looks."""
     clock, processed, said = Clock(), [], []
 
@@ -185,7 +185,11 @@ def go(watch, stop_after, took=0.0, drain=5.0, signal_after=None):
             clock.by = "SIGTERM"
         clock.now += took * len(items)
     ending = SimpleNamespace(reason=lambda w, listed: "enough" if len(w.lasts) >= stop_after else None)
-    left = follow(watch, ending, process, said.append, clock, drain=drain, clock=clock)
+
+    def say(message, at=None):
+        if at in level:
+            said.append(message)
+    left = follow(watch, ending, process, say, clock, drain=drain, clock=clock)
     return processed, said, left
 
 
@@ -205,6 +209,15 @@ def test_after_a_signal_there_is_one_last_look_and_no_wait():
     w = Script(*[cut] * 9)                                   # during the wait after another stop: it is over
     said = ["stopping: enough", "signal SIGTERM: not waiting any longer"]
     assert go(w, 1, signal_after=3) == ([], said, {"c": "cut"}) and len(w.lasts) == 3
+
+
+def test_why_a_file_is_waited_for_is_said_once():
+    looks = [([], {"c": "empty"})] * 3 + [([], {"c": "cut"})] * 3
+    for stop_after in (6, 1):                                # (in the wait after the stop, too)
+        said = go(Script(*looks), stop_after, level=["debug"])[1]
+        assert said == ["waiting for c: empty", "waiting for c: cut"]
+    said = go(Script(([Item("a")], {"c": "cut"}), ([], {})), 1, level=["trace"])[1]
+    assert said == ["looked at /out: whole now 1, not whole 1", "looked at /out: whole now 0, not whole 0"]
 
 
 def test_the_wait_ends_and_names_what_is_not_whole():

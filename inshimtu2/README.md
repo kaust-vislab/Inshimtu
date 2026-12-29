@@ -76,6 +76,11 @@ An option on the command line replaces the one in the file, a list as a whole. R
 the directory where the run is started. `pipelines`, `pipeline.commands`, `input.output_ready_signal` and
 `control.delete_processed_input_files` come in later steps: a file that uses them is refused.
 
+`--verbosity LEVEL` says more or less, with the C++ version's levels: `trace`, `debug`, `info`, `warning`
+(the default), `error`, `fatal`. `info` adds what each file holds and how long it took to read it and to
+run the scripts, `debug` why a file is still waited for. The lines on the progress of the run come at
+`warning`, too, unless `--quiet` is given. Warnings and errors go to standard error.
+
 `--pause 30` waits before the first step, for ParaView to connect. Exit status: 0 if every file was
 processed, 1 if not or if the run could not start, 2 for a mistake on the command line
 or in the `--config` file.
@@ -99,6 +104,10 @@ or in the `--config` file.
 - In a `--config` file a value of the wrong kind is an error; the C++ version passed over most of them. So
   is a key that is there twice; it took the first one. A key that is not known has no effect, as before,
   but is named.
+- The lines about each step are always printed, unless `--quiet` is given. VTK's and ParaView's own
+  messages go to standard error; they went only to `everything.log`, which grew with each run, and
+  `latest_readable.log`. A `--verbosity` that does not exist is an error; it meant
+  everything, and so did leaving the option out.
 - A directory that cannot be listed ends the run at the start; later it is tried again.
 - One piece of a larger image is drawn at its own place, not at the origin.
 - A bit array, a string array, an array without a name or a `/` in a name does not cost the

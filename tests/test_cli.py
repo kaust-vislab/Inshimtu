@@ -197,7 +197,7 @@ def run(tmp_path, *argv, extra="", script=SCRIPT, python=("pvpython",), scripts=
     return p, [json.loads(x) for x in out.read_text().splitlines()] if out.exists() else []
 
 
-def image(path, u, time=None):
+def image(path, u, time=None, cells=None):
     import numpy as np
     from test_reader import grid, write
     from vtkmodules.vtkCommonCore import vtkDoubleArray
@@ -207,6 +207,12 @@ def image(path, u, time=None):
         t.SetName("TimeValue")
         t.InsertNextValue(time)
         g.GetFieldData().AddArray(t)
+    if cells:
+        c = vtkDoubleArray()
+        c.SetName(cells)
+        c.SetNumberOfTuples(g.GetNumberOfCells())
+        c.Fill(0)
+        g.GetCellData().AddArray(c)
     return write(g, path)
 
 
@@ -547,10 +553,10 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     assert "script has 0" in (tmp_path / "log").read_text()  # what a script prints, too
     image(out / "s_2.vti", 2)
     os.utime(tmp_path / "done")
-    code, log, _, ran = ended()                              # the last file, too: the C++ version lost it
+    code, log, err, ran = ended()                            # the last file, too: the C++ version lost it
     assert (code, ran) == (0, [(0, 7), (5, 5), (0, 0), (2, 2)])
     assert "stopping: the done file" in log and "done: processed 4, failed 0" in log
-    assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in log
+    assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in err
 
 
 @needs_catalyst
@@ -646,6 +652,21 @@ def test_a_ready_file_that_cannot_be_written_is_not_left_there(tmp_path, monkeyp
     with pytest.raises(cli.SetupError, match="cannot create .*ready: No space left"):
         cli._announce(str(tmp_path / "ready"))
     assert not (tmp_path / "ready").exists()
+
+
+@needs_catalyst
+@pytest.mark.parametrize("argv, out, err", [
+    ([], ["step 1 <-", "done: "], ["failed: "]), (["--quiet"], [], ["failed: "]),
+    (["--verbosity", "info"], ["step 1 <-", "step 1: vtkImageData, 24 points, arrays u, rho; time 1234567.5; read in ",
+                              "done: "], ["failed: "]),
+    (["--verbosity", "error"], [], ["failed: "]), (["--verbosity", "fatal"], [], [])])
+def test_how_much_is_said(tmp_path, argv, out, err):
+    image(tmp_path / "s_1.vti", 1, time=1234567.5, cells="rho")
+    p, _ = run(tmp_path, "-i", "s_1.vti", "gone.vti", "-f", r"s_(\d+)\.vti", "-w", ".", "--replay", *argv)
+    assert p.returncode == 1
+    for text, wanted in ((p.stdout, out), (p.stderr, err)):
+        lines = [x for x in text.splitlines() if x.startswith("inshimtu2: ")]
+        assert len(lines) == len(wanted) and all(w in x for w, x in zip(wanted, lines)), lines
 
 
 LAUNCH = """

@@ -16,12 +16,18 @@ import re
 import signal
 import string
 import sys
+import time as clock
 
 from . import __version__, config
 from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError, SetupError, data_time
 from .follow import Ending, Stop, follow
 from .reader import read
 from .watch import Item, Watch, match, there
+
+
+# (as in the C++ version)
+LEVELS = ("trace", "debug", "info", "warning", "error", "fatal")
+_shown = {"level": "warning", "quiet": False}
 
 
 def parse_args(argv=None):
@@ -73,15 +79,20 @@ def parse_args(argv=None):
     g = p.add_argument_group("run")
     g.add_argument("--ready-file", metavar="FILE",
                    help="create this file once new files in --watch are noticed: start the simulation then")
-    g.add_argument("--quiet", action="store_true", help="no line per processed file")
+    g.add_argument("--quiet", action="store_true", help="no lines about the progress of the run")
+    g.add_argument("--verbosity", metavar="LEVEL", choices=LEVELS, default="warning",
+                   help="trace, debug, info, warning (default), error or fatal: say what is as important as that "
+                        "or more. info adds what each file holds and the time it took, debug why a file is "
+                        "waited for, trace each look at --watch; error leaves out the progress, too")
     a = p.parse_args(argv)
+    _shown.update(level=a.verbosity, quiet=a.quiet)
     if a.config:
         try:
             options, remarks = config.load(a.config)
         except ValueError as e:
             p.error(f"--config: {e}")
         for remark in remarks:                # (now: it may be why something else is missing)
-            _say(remark, sys.stderr)
+            _say(remark, "warning")
         if a.replay:                          # (that one is only for following)
             options.pop("done", None)
         for name, value in options.items():
@@ -208,7 +219,7 @@ class _Log(io.TextIOWrapper):
     def _lose(self, e):
         if not self.lost:
             self.lost = True
-            _say(f"standard output cannot be written, some of it is lost: {e.strerror}", sys.stderr)
+            _say(f"standard output cannot be written, some of it is lost: {e.strerror}", "warning")
 
 
 def launch():
@@ -236,8 +247,11 @@ def launch():
         raise _Failed
 
 
-def _say(msg, file=None):
-    file = file or sys.stdout
+def _say(msg, level=None):
+    """``level``: one of LEVELS, or None for the progress of the run."""
+    if LEVELS.index(level or "warning") < LEVELS.index(_shown["level"]) or level is None and _shown["quiet"]:
+        return
+    file = sys.stderr if level in ("warning", "error", "fatal") else sys.stdout
     # (a file name may hold what the output cannot: escaped)
     enc = getattr(file, "encoding", None) or "utf-8"
     print(f"inshimtu2: {msg}".encode(enc, "backslashreplace").decode(enc), file=file, flush=True)
@@ -270,8 +284,7 @@ def _run(a, stop):
                 ending = Ending(done=a.done, pid=a.pid, idle=a.idle)
                 if a.ready_file and os.path.lexists(a.ready_file):
                     raise SetupError(f"--ready-file: {a.ready_file} is there already (from an earlier run?)")
-                if not a.quiet:
-                    _say(f"following {a.watch}")
+                _say(f"following {a.watch}")
         except OSError as e:
             raise SetupError(f"--watch: cannot list {a.watch}: {e.strerror}") from e
         if a.replay:
@@ -280,7 +293,7 @@ def _run(a, stop):
             items += watched
     driver = Driver(a.scripts, channel=a.channel, variables=a.variables,
                     search_path=a.catalyst_lib, script_args=a.arg)
-    steps = _Steps(driver, a.dt, a.quiet, stop)
+    steps = _Steps(driver, a.dt, stop)
     try:
         if a.ready_file and not stop.by:
             _announce(a.ready_file)
@@ -298,8 +311,7 @@ def _run(a, stop):
         raise SetupError(f"stopped: {e}") from e
     finally:
         driver.finalize()
-    if not a.quiet:
-        _say(f"done: processed {steps.good}, failed {steps.failed}")
+    _say(f"done: processed {steps.good}, failed {steps.failed}")
     return 1 if steps.failed else 0
 
 
@@ -320,8 +332,8 @@ def _announce(path):
 class _Steps:
     """Runs the scripts on files, and counts."""
 
-    def __init__(self, driver, dt, quiet, stop):
-        self.driver, self.dt, self.quiet, self.stop = driver, dt, quiet, stop
+    def __init__(self, driver, dt, stop):
+        self.driver, self.dt, self.stop = driver, dt, stop
         self.good = self.failed = 0
         self.ran = {}                         # step -> its file, and whether that has it in its name
         self.taken = set()                    # the steps in the names seen so far, and those given
@@ -329,7 +341,7 @@ class _Steps:
 
     def fail(self, message, count=1):
         self.failed += count
-        _say(message, sys.stderr)
+        _say(message, "error")
 
     def process(self, items):
         self.taken |= {i.step for i in items}
@@ -350,19 +362,23 @@ class _Steps:
                     raise ExecuteError(f"{before} was step {item.step} already "
                                        "(is it the step that the group in --files finds?)")
                 if before:                    # (that one got the number before this one was there)
-                    _say(f"step {item.step} was {before}, whose name has no step: its output may be replaced")
-                _process(self.driver, item, self.dt)
+                    _say(f"step {item.step} was {before}, whose name has no step: its output may be replaced",
+                         "warning")
+                details = _process(self.driver, item, self.dt)
                 self.ran[item.step] = item.path, named
             except (OSError, ExecuteError) as e:       # one bad file does not stop the run
                 self.fail(f"step {item.step} failed: {item.path}: {e}")
             else:
                 self.good += 1
-                if not self.quiet:
-                    _say(f"step {item.step} <- {item.path}")
+                _say(f"step {item.step} <- {item.path}")
+                _say(f"step {item.step}: {details}", "info")
 
 
 def _process(driver, item, dt):
+    """Runs the scripts on the file. What it holds and the time it took, as text."""
+    start = clock.monotonic()
     data = read(item.path)
+    was_read = clock.monotonic()
     time = item.time
     try:
         if time is None and dt is not None:
@@ -376,3 +392,7 @@ def _process(driver, item, dt):
     if not math.isfinite(time):
         raise ExecuteError(f"its time, {time}, is not a finite number")
     driver.execute(item.step, time, data)
+    names = ", ".join(f"{of.GetArrayName(i)}" for of in (data.GetPointData(), data.GetCellData())
+                      for i in range(of.GetNumberOfArrays()))
+    return (f"{data.GetClassName()}, {data.GetNumberOfPoints()} points, arrays {names or 'none'}; time {time}; "
+            f"read in {was_read - start:.3f} s, scripts {clock.monotonic() - was_read:.3f} s")

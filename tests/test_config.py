@@ -82,6 +82,7 @@ def test_a_key_that_is_not_known_is_named_before_what_is_missing(tmp_path, capsy
     for key in ("pipeline.script", "pipelines_off", r"input\.initial_files"):
         assert f"{key} is not known, so it has no effect" in err
     assert err.index("not known") < err.index("--scripts is required")
+    assert "not known" not in refused(capsys, tmp_path, content, "--verbosity", "error")
 
 
 @pytest.mark.parametrize("content, why", [
