@@ -56,12 +56,13 @@ def there(directory, pattern):
 
 def identity(path):
     """Which file, and which writing of it, is at ``path``; None if that cannot be told.
-    (Not st_dev: a network file system may get another one when it is mounted again.)"""
+    (st_ctime: a writing that keeps the size and sets the old time again changes it, too.
+    Not st_dev: a network file system may get another one when it is mounted again.)"""
     try:
         s = os.stat(path)
     except OSError:
         return None
-    return s.st_ino, s.st_size, s.st_mtime_ns
+    return s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
 class Watch:
@@ -158,7 +159,7 @@ class Watch:
             self._seen[path] = now, self.clock()
         else:
             # (time stamps in whole seconds, as on Lustre, do not show a second write in the same one)
-            coarse = all(mtime % 10**9 == 0 for *_, mtime in now.values())
+            coarse = all(mtime % 10**9 == 0 for *_, mtime, _ in now.values())
             if looked - since >= self.settle + coarse:
                 return None
         return "it may still be written to"

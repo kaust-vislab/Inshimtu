@@ -1,6 +1,7 @@
 """Following a directory: each new file once, and only when it is whole."""
 import os
 import re
+import time
 
 import pytest
 
@@ -182,6 +183,20 @@ def test_a_file_there_at_the_start_is_new_only_once_it_changes(tmp_path, follow)
     text(tmp_path / "s_2.txt", "written again\n")
     os.replace(text(tmp_path / "new"), tmp_path / "s_3.txt")
     assert [look(), look()] == [[], ["s_2.txt", "s_3.txt"]]
+
+
+def test_any_change_makes_a_file_new(tmp_path, follow):
+    """A touch; also a writing that keeps the size and the time, as cp -p does."""
+    for n in (1, 2, 3, 4):
+        os.utime(text(tmp_path / f"s_{n}.txt", "old\n"), (5, 5))
+    _, look = follow()
+    time.sleep(0.05)                                         # (the clock of st_ctime may tick only each 10 ms)
+    (tmp_path / "s_1.txt").touch()
+    with open(tmp_path / "s_2.txt", "r+") as f:
+        f.write("new\n")
+    os.utime(tmp_path / "s_2.txt", (5, 5))
+    os.chmod(tmp_path / "s_3.txt", 0o600)
+    assert sorted(look() + look() + look() + look()) == ["s_1.txt", "s_2.txt", "s_3.txt"]      # (not s_4)
 
 
 def test_a_file_that_does_not_tell_has_to_stay_the_same_for_a_while(tmp_path, follow):

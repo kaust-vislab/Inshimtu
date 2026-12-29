@@ -48,6 +48,12 @@ class Stop:
             time.sleep(min(left, 0.1))
 
 
+def _written(path):
+    """As identity(), but without st_ctime: new access rights or a further hard link are no sign to stop."""
+    which = identity(path)
+    return which and which[:3]
+
+
 class Ending:
     """When to stop: a file appears or is touched (as in the C++ version), a
     process has ended, or no new file has come for a while."""
@@ -63,7 +69,7 @@ class Ending:
             except OSError as e:              # (or it would be taken for a new one later)
                 if e.errno not in (errno.ENOENT, errno.ENOTDIR):
                     raise SetupError(f"--done: cannot look at {done}: {e.strerror}") from e
-            self._done = identity(done)       # (None: not there yet)
+            self._done = _written(done)       # (None: not there yet)
             self.done_is_there = self._done is not None
         if pid:
             # the time it started: a later process may get the same number
@@ -74,7 +80,7 @@ class Ending:
     def reason(self, watch, listed=True):
         """Why to stop now, as text, or None. ``listed``: whether the last look
         at the directory worked; if not, it does not count as "no new file"."""
-        if self.done and identity(self.done) not in (self._done, None):
+        if self.done and _written(self.done) not in (self._done, None):
             return f"the done file {self.done} was written"
         if self.pid and _started(self.pid) != self._started:
             return f"process {self.pid} has ended"

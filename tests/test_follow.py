@@ -39,6 +39,19 @@ def test_the_done_file_appears_or_is_touched(tmp_path):
     assert "done file" in e.reason(NEVER)
 
 
+def test_a_done_file_that_is_neither_written_nor_touched_is_no_stop(tmp_path):
+    """New access rights or a further hard link (a backup makes some) do not say that the simulation is done."""
+    done = tmp_path / "done"
+    done.write_text("")
+    e = Ending(done=str(done))
+    time.sleep(0.05)                                         # (the clock of st_ctime may tick only each 10 ms)
+    done.chmod(0o600)
+    os.link(done, tmp_path / "backup")
+    assert e.reason(NEVER) is None
+    done.touch()
+    assert "done file" in e.reason(NEVER)
+
+
 def test_a_done_file_that_goes_away_is_no_stop_until_it_is_back(tmp_path):
     done = tmp_path / "done"
     done.write_text("")

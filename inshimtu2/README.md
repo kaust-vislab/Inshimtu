@@ -109,7 +109,9 @@ line or in the `--config` file.
 - The done file need not be there at the start; without it the C++ version ended at once. It counts as soon as
   it is written or touched after the start; before the C++ version's first look that was lost.
 - A new file is one that was not there at the start or has changed since, whatever its time stamp says: one
-  that is moved or copied in with an old time counts, too.
+  that is moved or copied in with an old time counts, too. `touch` is enough, and so is any other change that
+  the file system notes, such as new access rights or a hard link more or less: a `chmod -R` of the directory
+  during a run makes all its files new. One that this run has processed is not processed again.
 - In a `--config` file a value of the wrong kind is an error; the C++ version passed over most of them. So
   is a key that is there twice; it took the first one. A key that is not known has no effect, as before,
   but is named.
