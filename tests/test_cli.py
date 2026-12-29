@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 
 import pytest
 
@@ -30,12 +31,25 @@ def test_the_cpp_versions_names_are_taken(tmp_path, monkeypatch):
     b = cli.parse_args(["--w", "out", "--fi", "x", "--s", "a.py", "--sc", "b.py", "--cat", "/l", "--replay"])
     assert (b.scripts, b.files.pattern, b.catalyst_lib) == (["a.py", "b.py"], "x", "/l")       # its short forms too
     assert b.initial == [] and b.variables == []             # nothing kept from the call before
+    c = cli.parse_args(["--i", "x", "--i=y", "-w", "out", "-d", "stop", "-s", "a.py"])
+    assert c.initial == [str(tmp_path / "x"), str(tmp_path / "y")] and c.done == str(tmp_path / "stop")
+    assert cli.parse_args(["--in", "x", "-s", "a.py", "--arg=--i"]).arg == ["--i"]
 
 
 def test_what_does_not_go_together_is_refused(tmp_path, capsys):
     s = ["-s", "s.py"]
     assert "say what to process" in error(capsys, *s)
-    assert "needs --replay" in error(capsys, "-w", tmp_path, *s)
+    assert "say when to stop" in error(capsys, "-w", tmp_path, *s)
+    assert "stops by itself: without --idle" in error(capsys, "-w", tmp_path, "--replay", "--idle", 3, *s)
+    for bad in (["--pid", 0],
+                ["--pid", -1], ["--idle", -1], ["--idle", "nan"], ["--idle", 3, "--drain-timeout", "inf"]):
+        assert "must be" in error(capsys, "-w", tmp_path, *bad, *s)
+    assert "need --watch" in error(capsys, "-i", "x", "--done", "d", *s)
+    assert "must not be in --watch" in error(capsys, "-w", tmp_path, "-d", tmp_path / "done", *s)
+    (tmp_path / "link").symlink_to(tmp_path)
+    assert "must not be in --watch" in error(capsys, "-w", tmp_path, "-d", tmp_path / "link" / "done", *s)
+    assert "needs the name of a file" in error(capsys, "-w", tmp_path, "--done=", *s)
+    cli.parse_args(["-w", str(tmp_path), "-f", "s_.*", "-d", str(tmp_path / "done"), *s])       # (not one to process)
     assert "need --watch" in error(capsys, "-i", "x", "-f", "y", *s)
     assert "need --watch" in error(capsys, "-i", "x", "--replay", *s)
     for bad in ("(", "[[:^digit:]]", "[[:nothing:]]", "s[[.hyphen.]]1", "[[=a=]]"):
@@ -126,7 +140,7 @@ def test_nothing_that_matches_is_an_error(tmp_path):
             cli.main(["-w", str(tmp_path), "-f", "x", "--replay", "-s", str(tmp_path / "s.py"), *more])
 
 
-@pytest.mark.parametrize("file, commands", [("run_inshimtu2.py", 1), ("inshimtu2/README.md", 2)])
+@pytest.mark.parametrize("file, commands", [("run_inshimtu2.py", 1), ("inshimtu2/README.md", 3)])
 def test_the_documented_commands_are_taken(file, commands):
     with open(os.path.join(ROOT, file), encoding="utf-8") as f:
         found = re.findall(r"^ *pvbatch --sym run_inshimtu2\.py((?:\\\n|.)*)", f.read(), re.M)
@@ -467,3 +481,131 @@ def test_the_cpp_versions_sample_command(tmp_path):
                        cwd=tmp_path, capture_output=True, text=True, timeout=120)
     assert p.returncode == 0 and "processed 10, failed 0" in p.stdout, p.stdout + p.stderr
     assert [f for f in tmp_path.rglob("*") if f.suffix in (".vtpd", ".vti", ".pvti")]
+
+
+# -- following a directory ----------------------------------------------------
+@pytest.fixture
+def following(tmp_path):
+    """start(*argv): a run that follows tmp_path/out, once it does so."""
+    (tmp_path / "out").mkdir()
+    (tmp_path / "s.py").write_text(SCRIPT.replace("EXTRA", "''").replace(
+        "def catalyst_execute(info):", "def catalyst_execute(info):\n    print('script has', info.timestep)"))
+    env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
+    log, err, started = tmp_path / "log", tmp_path / "err", []
+
+    def start(*argv):
+        with open(log, "w") as o, open(err, "w") as e:
+            p = subprocess.Popen([pvpython_or_skip("pvpython"), os.path.join(ROOT, "run_inshimtu2.py"), "-s", "s.py",
+                                  "--catalyst_lib", os.environ["INSHIMTU_CATALYST_LIB"], "-w", "out", *map(str, argv)],
+                                 cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=o, stderr=e, env=env)
+        started.append(p)
+
+        def said(text):
+            """Waits until the log has it: while the run goes on."""
+            end = time.monotonic() + 40
+            while text not in log.read_text():
+                assert p.poll() is None and time.monotonic() < end, (text, log.read_text(), err.read_text())
+                time.sleep(0.05)
+
+        def ended():
+            code = p.wait(timeout=40)
+            out = tmp_path / "out.jsonl"
+            lines = map(json.loads, out.read_text().splitlines() if out.exists() else [])
+            return code, log.read_text(), err.read_text(), [(x["step"], x["u"]) for x in lines if "step" in x]
+        said("following ")
+        return said, ended
+    yield start
+    for p in started:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+@needs_catalyst
+def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, following):
+    out = tmp_path / "out"
+    image(out / "s_1.vti", 1)                                # there before: not new
+    image(tmp_path / "first.vti", 7)
+    (tmp_path / "done").write_text("")
+    os.utime(tmp_path / "done", (1, 1))
+    image(out / "s_5.vti", 5)
+    said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done", "-i", "first.vti", "out/s_5.vti")
+    said("step 5 <- ")
+    image(out / "s_5.vti", 6)                                # (each file once, also if it is written again)
+    image(out / "s_0.vti", 0)
+    said(f"step 0 <- {out / 's_0.vti'}")                     # in the log at once, and
+    assert "script has 0" in (tmp_path / "log").read_text()  # what a script prints, too
+    image(out / "s_2.vti", 2)
+    os.utime(tmp_path / "done")
+    code, log, _, ran = ended()                              # the last file, too: the C++ version lost it
+    assert (code, ran) == (0, [(0, 7), (5, 5), (0, 0), (2, 2)])
+    assert "stopping: the done file" in log and "done: processed 4, failed 0" in log
+    assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in log
+
+
+@needs_catalyst
+def test_a_simulation_is_followed_until_its_process_has_ended(tmp_path, following):
+    with subprocess.Popen(["cat"], stdin=subprocess.PIPE) as simulation:
+        said, ended = following("-f", r"s_(\d+)\.vti", "--pid", simulation.pid)
+        image(tmp_path / "out" / "s_3.vti", 3)
+        said("step 3 <- ")
+        image(tmp_path / "out" / "s_4.vti", 4)
+        simulation.stdin.close()
+        code, log, _, ran = ended()
+    assert (code, ran) == (0, [(3, 3), (4, 4)]) and f"stopping: process {simulation.pid} has ended" in log
+
+
+LAUNCH = """
+import sys, time
+sys.path.insert(0, ROOT)
+from inshimtu2 import cli
+def main():
+    print("first \\udcff")                 # (what a script prints)
+    time.sleep(SECONDS)
+    for n in range(3):
+        print(n, "x" * 9000)
+        cli._say("last")
+    return 0
+cli.main = main
+cli.launch()
+"""
+
+
+@pytest.mark.parametrize("python", [("pvpython",), ("pvbatch", "--sym")])
+def test_what_is_printed_is_in_the_log_at_once(tmp_path, python):
+    """ParaView's own sys.stdout kept it to the end."""
+    (tmp_path / "l.py").write_text(LAUNCH.replace("ROOT", repr(ROOT)).replace("SECONDS", "5"))
+    with open(tmp_path / "log", "w") as log:
+        p = subprocess.Popen([pvpython_or_skip(python[0]), *python[1:], str(tmp_path / "l.py")], stdout=log,
+                             stdin=subprocess.DEVNULL)
+    while not (said := (tmp_path / "log").read_text()):
+        assert p.poll() is None
+        time.sleep(0.05)
+    assert said == "first \\udcff\n"                        # (and not what comes 5 s later)
+    assert p.wait(timeout=60) == 0 and (tmp_path / "log").read_text().count("last") == 3
+
+
+@pytest.mark.parametrize("reader", ["full disk", "gone"])
+def test_a_log_that_cannot_be_written_does_not_end_the_run(tmp_path, reader):
+    (tmp_path / "l.py").write_text(LAUNCH.replace("ROOT", repr(ROOT)).replace("SECONDS", "0"))
+    if reader == "gone":
+        r, w = os.pipe()
+        os.close(r)
+    else:
+        w = os.open("/dev/full", os.O_WRONLY)
+    p = subprocess.run([pvpython_or_skip("pvpython"), str(tmp_path / "l.py")], stdout=w, stderr=subprocess.PIPE,
+                       stdin=subprocess.DEVNULL, text=True, timeout=60)
+    os.close(w)
+    assert p.returncode == 0 and p.stderr.count("standard output cannot be written") == 1, p.stderr
+
+
+@needs_catalyst
+def test_a_file_that_is_never_whole_fails(tmp_path, following):
+    _, ended = following("-f", r"s_(\d+)\.vti", "--idle", 1, "--drain-timeout", 2)
+    image(tmp_path / "whole.vti", 2)
+    data = (tmp_path / "whole.vti").read_bytes()
+    (tmp_path / "out" / "s_1.vti").write_bytes(data[:300])
+    os.rename(tmp_path / "whole.vti", tmp_path / "out" / "s_2.vti")
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, [(2, 2)]) and "processed 1, failed 1" in log
+    assert "s_1.vti: it does not end with </VTKFile>" in err

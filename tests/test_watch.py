@@ -53,12 +53,40 @@ def test_new_files_are_given_once_in_step_order(tmp_path, follow):
     assert [look(), look()] == [[], []]
 
 
+def test_after_the_stop_no_files_but_those_there_by_then(tmp_path, follow):
+    """A simulation that goes on writing does not keep the run going for ever."""
+    w, look = follow()
+    text(tmp_path / "s_1.txt")
+    assert w.scan() == [] and w.scan(last=True) == []
+    text(tmp_path / "s_2.txt")
+    assert [look(), look()] == [["s_1.txt"], []] and w.waiting == {}
+
+
+def test_when_the_last_new_file_was_found(tmp_path, follow):
+    """Found, not whole: --idle does not start again with each look at it."""
+    w, look = follow()
+    assert look() == [] and (w.found_at, w.listed_at) == (None, 101)
+    text(tmp_path / "s_1.txt")
+    look()
+    text(tmp_path / "s_1.txt", "more\n")
+    look()
+    assert (w.found_at, w.listed_at) == (102, 103)
+
+
+def test_a_file_that_was_processed_before_is_not_new(tmp_path):
+    w = Watch(str(tmp_path), re.compile(".*"), given=[str(tmp_path / "a")], settle=0)
+    for n in "ab":
+        text(tmp_path / n)
+    w.scan()
+    assert [os.path.basename(i.path) for i in w.scan()] == ["b"]
+
+
 def test_a_file_there_at_the_start_that_cannot_be_looked_at_for_a_moment_is_not_new(tmp_path, follow, monkeypatch):
     from inshimtu2 import watch
     text(tmp_path / "s_1.txt")
     _, look = follow()
     with monkeypatch.context() as m:
-        m.setattr(watch, "_identity", lambda path: None)
+        m.setattr(watch, "identity", lambda path: None)
         assert look() == []
     assert [look(), look()] == [[], []]
 
@@ -142,7 +170,7 @@ def test_a_file_whose_state_cannot_be_told_is_not_given(tmp_path, follow, monkey
     _, look = follow()
     text(tmp_path / "s_1.txt")
     with monkeypatch.context() as m:
-        m.setattr(watch, "_identity", lambda path: None)
+        m.setattr(watch, "identity", lambda path: None)
         assert [look(), look(), look()] == [[], [], []]
     assert [look(), look()] == [[], ["s_1.txt"]]
 

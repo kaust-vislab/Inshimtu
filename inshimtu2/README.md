@@ -18,9 +18,10 @@ version in `source/` stays the one to use; its README is [the one at the top](..
 - `reader.py`: reads `.vti`, `.pvti`, `.vtr` and `.pvtr` files with VTK's own readers.
   It also tells what a file that is still being written lacks: its last tag, or a piece.
 - `watch.py`: finds the new files in a directory, each once it is whole: its content lacks nothing,
-  and it has stayed the same for a second. The command line does not use this yet.
-- `cli.py`: the command line. It processes the files given and those already in a directory;
-  following a directory comes in the next steps.
+  and it has stayed the same for a second.
+- `follow.py`: follows a directory with that until the simulation is done.
+- `cli.py`: the command line. It processes the files given and those already in a directory, or
+  follows the directory.
 
 ## Running it
 
@@ -30,20 +31,42 @@ pvbatch --sym run_inshimtu2.py --initial a.vti b.vti --scripts pipeline.py \
     --variables u,v --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
 pvbatch --sym run_inshimtu2.py --watch out --files 's_(\d+)\.pvti' --replay --scripts pipeline.py \
     --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
+pvbatch --sym run_inshimtu2.py --watch out --files 's_(\d+)\.pvti' --done finished --scripts pipeline.py \
+    --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
 ```
+
+The last one follows a simulation: start it first, and `touch finished` when the simulation has ended.
 
 Options that the C++ version had keep their names; those not in `--help` come in later steps.
 The files of `--initial` come first, in the order given; those in `--watch` follow in step
 order. Each file is processed once. The exit status is 0 only if every file was processed.
 
+With `--replay` the files that are in `--watch` already are processed, and no others. Without it only new
+ones are: those there at the start count once they are written again. The run stops when the `--done`
+file appears or is touched, when the process `--pid` (on the same computer) has ended, or when no new
+file has come for `--idle` seconds, whichever is first. `--idle` counts from the first new file: if the
+simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops.
+Files that are there at the stop are still processed.
+It waits for those that are not whole yet, until none has become whole for `--drain-timeout`
+seconds (60); each one left then is named and the exit status is 1.
+
 - **Step:** the number the group `step` of `--files` (or its first group without a name) finds
   in the file's name. A file without one gets the next number that no file has in its name, so without such
   a group the files are numbered 0, 1, 2 and so on, as in the C++ version.
+  A run that follows a directory cannot know the names to come: if the simulation writes the step
+  that a file of `--initial` without one was given, both run as that step, and the log says so.
 - **Time:** the pattern's group `time`, else step times `--dt`, else the time stored in the
   file (field data `TimeValue`, `TIME` or `time`), else the step.
 
 ## Different from the C++ version on purpose
 
+- A new file is processed as soon as it is whole. The C++ version did not look whether it was: it could
+  read one that was half written, and kept the first one back until there was a second.
+- The files written just before the done file are processed. They could be lost.
+- The done file need not be there at the start; without it the C++ version ended at once.
+- A new file is one that was not there at the start or has changed since, whatever its time stamp says: one
+  that is moved or copied in with an old time counts, too.
+- A directory that cannot be listed ends the run at the start; later it is tried again.
 - One piece of a larger image is drawn at its own place, not at the origin.
 - A bit array, a string array, an array without a name or a `/` in a name does not cost the
   whole mesh.

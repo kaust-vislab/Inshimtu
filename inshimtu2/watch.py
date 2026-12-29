@@ -53,7 +53,7 @@ def there(directory, pattern):
                   key=lambda i: (i.step is None, i.step or 0, _natural(os.path.basename(i.path))))
 
 
-def _identity(path):
+def identity(path):
     """Which file, and which writing of it, is at ``path``; None if that cannot be told."""
     try:
         s = os.stat(path)
@@ -65,26 +65,39 @@ def _identity(path):
 class Watch:
     """The new files in ``directory``, each once, as soon as it is whole. As in the
     C++ version those there at the start are not new, unless they are written again;
-    a file that was given is not given again, whatever is written to it.
+    a file that was given (or is in ``given``) is not given again, whatever is written to it.
     A parallel file whose header is there at the start is not new when only its pieces
     are written after that."""
 
-    def __init__(self, directory, pattern, *, settle=1.0, clock=time.monotonic):
+    def __init__(self, directory, pattern, *, given=(), settle=1.0, clock=time.monotonic):
         self.directory, self.pattern = directory, pattern
         self.settle, self.clock = settle, clock
-        self._old = {i.path: _identity(i.path) for i in there(directory, pattern)}
-        self._given = set()
+        self._old = {i.path: identity(i.path) for i in there(directory, pattern)}
+        self._given = {*given}
+        self._last = None             # after scan(last=True): the only files that count
+        self.listed_at = self.found_at = None     # by the clock: the last look, the last new file
+        self._new = set()             # paths found so far, whole or not
         self._seen = {}               # path -> the identities of its files, and since when
         self.waiting = {}             # path of a new file not given yet -> why
 
-    def scan(self):
+    def scan(self, *, last=False):
         """The Items that have become whole since the last scan, in step order.
-        OSError if the directory cannot be listed: that is not "nothing new"."""
+        OSError if the directory cannot be listed: that is not "nothing new".
+        ``last``: from now on, no files but those that are there now."""
+        now = self.clock()
         listed = there(self.directory, self.pattern)
+        self.listed_at = now
+        if last and self._last is None:
+            self._last = {i.path for i in listed}
         found, self.waiting = [], {}
         for item in listed:
             if item.path in self._given or self._is_old(item.path):
                 continue
+            if self._last is not None and item.path not in self._last:
+                continue
+            if item.path not in self._new:
+                self._new.add(item.path)
+                self.found_at = now
             why = self._not_yet(item.path)
             if why:
                 self.waiting[item.path] = why
@@ -98,7 +111,7 @@ class Watch:
     def _is_old(self, path):
         if path not in self._old:
             return False
-        if _identity(path) in (self._old[path], None):       # (None: not to be told now)
+        if identity(path) in (self._old[path], None):       # (None: not to be told now)
             return True
         del self._old[path]
         return False
@@ -111,7 +124,7 @@ class Watch:
         why = lacks(path)
         if why is None:
             try:
-                now = [_identity(f) for f in (path, *pieces(path))]
+                now = [identity(f) for f in (path, *pieces(path))]
             except OSError as e:
                 why = str(e)
         if why:
