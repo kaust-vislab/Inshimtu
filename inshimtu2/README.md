@@ -66,8 +66,8 @@ order. Each file is processed once. The exit status is 0 only if every file was 
 - `.pvtr` files are read. The C++ version had no reader for them.
 - `--replay` with nothing in `--watch` that matches stops the run, also with `--initial`: it is
   most likely a typing error. A link to a file that is gone fails; it was passed over.
-- A pipe or a device in place of a step's file or a script is refused. The run could wait on it
-  for ever.
+- A pipe or a device given as a file to `--initial` or as a script is refused: the run could wait on
+  it for ever. In `--watch` it is passed over, as before.
 - A file with several time steps in it is refused. Only its first was used, without a word.
 - The last step stays in memory until the scripts have run on the next one: allow for two steps.
   It was freed at once, and a script that used it in `catalyst_finalize` got garbage or crashed.
@@ -91,7 +91,8 @@ order. Each file is processed once. The exit status is 0 only if every file was 
   Its `catalyst_finalize` can still use the last step's data, but not the `time`, `timestep` and
   `cycle` that ParaView adds to it, and only if its `catalyst_execute` updated its filters in
   that step: if not, ParaView can crash as it updates them there. The C++ version had this limit too.
-- Several time steps in one piece of a `.pvti` or `.pvtr` are not noticed: the first is used.
+- Several time steps in one piece of a `.pvti` or `.pvtr` are not noticed: the first is used. Nor
+  is a piece that is a pipe: VTK's reader waits on it.
 - A damaged file ends the whole run, not only its step, if it asks for more memory than there is
   or if VTK's reader crashes on it (as on an empty `.vtr` without coordinates).
 - Patterns are Python's. Boost's `[[:digit:]]`, `\<` and the like are translated or refused, and
