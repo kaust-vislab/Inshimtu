@@ -55,16 +55,15 @@ jobs:
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      matrix:
-        python: ["3.10", "3.12"]   # as in tests.yml: pytest needs more packages on 3.10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0   # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: |   # (the last one is "python")
+            3.10
+            3.12
       - run: pip install -c .github/constraints.txt bandit pip-audit
       # bandit reports success even if it could not read a file: then the last line fails
       - name: bandit
@@ -82,3 +81,10 @@ jobs:
       # One without a fixed release is accepted here: --ignore-vuln <id>, with the reason.
       - run: pip-audit -r .github/constraints.txt
         if: always()
+      # What tests.yml installs on Python 3.10, where pytest needs more packages. (Installed with
+      # 3.10 but looked at from 3.12: pip-audit on 3.10 needs an old filelock with known holes.)
+      - name: pip-audit, Python 3.10
+        if: always()
+        run: |
+          python3.10 -m pip install -c .github/constraints.txt --target "$RUNNER_TEMP/py310" numpy pytest
+          pip-audit --path "$RUNNER_TEMP/py310"
