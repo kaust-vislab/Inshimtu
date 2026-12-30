@@ -22,8 +22,9 @@ import time as clock
 from . import __version__, config
 from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError, SetupError, data_time
 from .follow import Ending, Stop, follow
+from .marker import Signals, Template
 from .reader import read
-from .watch import Item, Watch, identity, match, there
+from .watch import Item, Watch, identity, marked, match, there
 
 
 # (as in the C++ version)
@@ -59,10 +60,15 @@ def parse_args(argv=None):
     g.add_argument("--dt", type=float,
                    help="time = step * dt, when the name has no time (default: the time stored in "
                         "the file, else the step)")
+    g.add_argument("--marker", metavar="PATTERN",
+                   help="a file in --watch is whole once this file is there: {path}.done, say, or {dir}/{stem}.ok "
+                        "({stem}: the name without its suffix) or {dir}/done.{step}. For one that is written again it "
+                        "has to be written again, too, after it")
     g = p.add_argument_group("how to follow --watch")
     g.add_argument("--settle", type=float, metavar="SECONDS",
                    help="a file has to stay the same for so long before it is processed (default 1): longer than the "
                         "simulation may pause while it writes one")
+    p.set_defaults(signal_regex=None, signal_form=None)       # (only in a --config file)
     g.add_argument("--poll", type=float, metavar="SECONDS",
                    help="time between two looks at --watch (default 1, at least 0.01)")
     g = p.add_argument_group("when to stop following --watch (the first that happens)")
@@ -132,6 +138,12 @@ def parse_args(argv=None):
         p.error(f"--replay stops by itself: without --{stops[0]}")
     if a.pid is not None and a.pid < 1:
         p.error("--pid must be the number of a process")
+    if a.marker is not None and not a.watch:
+        p.error("--marker needs --watch")
+    if a.marker is None and bool(a.signal_regex) != bool(a.signal_form):
+        p.error("--config: input.output_ready_signal must have both match_regex and replace_formatstr")
+    if a.settle is not None and (a.marker is not None or a.signal_regex):
+        p.error("--settle has no effect if there are markers: a file is taken once its marker is there")
     a.settle = 1.0 if a.settle is None else a.settle
     a.poll = 1.0 if a.poll is None else a.poll
     a.drain_timeout = 60 + a.settle if a.drain_timeout is None else a.drain_timeout
@@ -140,14 +152,30 @@ def parse_args(argv=None):
             p.error(f"--{n.replace('_', '-')} must be a number of seconds")
     if a.poll < 0.01:                         # (it would keep a processor and the file system busy)
         p.error("--poll must be at least 0.01 seconds")
+    every_file = not a.files
     try:
         a.files = re.compile(_from_boost(a.files or ".*"))
     except re.error as e:
         p.error(f"--files: {e}")
+    try:
+        a.markers = None
+        if a.marker is not None:
+            a.markers = Template(a.marker, lambda message: _say(message, "warning"))
+            if every_file and a.markers.bare(os.path.abspath(a.watch)):
+                p.error(f"--marker {a.marker!r} needs --files, with a pattern that matches only the files: "
+                        "s_1.vti would be the marker of s_1.vti.tmp")
+            if a.markers.needs_step and not ("step" in a.files.groupindex or a.files.groups > len(a.files.groupindex)):
+                p.error("--marker has {step}, but no group of --files finds one")
+        elif a.signal_regex:
+            a.markers = Signals(re.compile(_from_boost(a.signal_regex)), a.signal_form)
+    except (ValueError, re.error) as e:
+        p.error(f"{'--config: input.output_ready_signal' if a.marker is None else '--marker'}: {e}")
     if a.dt is not None and not math.isfinite(a.dt):
         p.error("--dt must be a finite number")
     # a script that changes directory must not move them
     a.initial = [os.path.abspath(f) for f in a.initial]
+    if isinstance(a.markers, Signals):        # (one that is given stands for its file)
+        a.initial = [a.markers.file(f) or f for f in a.initial]
     a.watch = os.path.abspath(a.watch) if a.watch else None
     for n in ("done", "ready_file"):
         f, option = getattr(a, n), f"--{n.replace('_', '-')}"
@@ -311,22 +339,25 @@ def _run(a, stop):
     items = [match(f, a.files) or Item(f) for f in a.initial]
     if _ranks() > 1:                          # each would hand over the whole of every file
         raise SetupError("only one MPI process is supported so far: start it without mpirun")
-    watch, watched = None, []
+    watch, watched, unmarked = None, [], {}
     if a.watch:
         try:
             if a.replay:
-                watched = there(a.watch, a.files)
+                if a.markers:
+                    watched, unmarked = marked(a.watch, a.files, a.markers)
+                else:
+                    watched = there(a.watch, a.files)
             else:                             # (what comes while --initial is processed is new)
                 # (the done file first: one that is written while the directory is listed is new)
                 ending = Ending(done=a.done, pid=a.pid, idle=a.idle)
-                watch = Watch(a.watch, a.files, given=a.initial, settle=a.settle)
+                watch = Watch(a.watch, a.files, given=a.initial, settle=a.settle, markers=a.markers)
                 if a.ready_file and os.path.lexists(a.ready_file):
                     raise SetupError(f"--ready-file: {a.ready_file} is there already (from an earlier run?)")
         except OSError as e:
             what = f"list {a.watch}" if e.filename in (None, a.watch) else f"look at {e.filename}"
             raise SetupError(f"--watch: cannot {what}: {e.strerror}") from e
         if a.replay:
-            if not watched:
+            if not watched and not unmarked:
                 raise SetupError(f"no file in {a.watch} matches {a.files.pattern!r}: nothing to process")
         else:
             _say(f"following {a.watch}")
@@ -351,6 +382,10 @@ def _run(a, stop):
         steps.names |= {i.step for i in watched if i.named}
         steps.process([i for i in items if id(i) in once], ALL)
         steps.process([i for i in watched if id(i) in once])
+        given = {_place(i.path) for i in items}
+        for path, why in unmarked.items():
+            if _place(path) not in given:
+                steps.fail(f"not processed: {path}: {why}")
         if watch:
             steps.watch, before = watch, steps.good + steps.failed
             for path, why in follow(watch, ending, steps.process, _say, stop, poll=a.poll,

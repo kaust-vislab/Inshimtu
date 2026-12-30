@@ -41,7 +41,7 @@ def test_the_cpp_versions_names_are_taken(tmp_path, monkeypatch):
     assert cli.parse_args(["--in", "x", "-s", "a.py", "--arg=--i"]).arg == ["--i"]
 
 
-def test_what_does_not_go_together_is_refused(tmp_path, capsys):
+def test_what_does_not_go_together_is_refused(tmp_path, capsys, monkeypatch):
     s = ["-s", "s.py"]
     assert "say what to process" in error(capsys, *s)
     assert "say when to stop" in error(capsys, "-w", tmp_path, *s)
@@ -71,6 +71,20 @@ def test_what_does_not_go_together_is_refused(tmp_path, capsys):
     for n in ("--settle", "--poll"):
         assert f"{n} is for following" in error(capsys, "-w", tmp_path, "--replay", n, 2, *s)
         assert "must be a number of seconds" in error(capsys, "-w", tmp_path, "--idle", 3, n, "nan", *s)
+    for bad in ("done", "{path}", "{nothing}", ""):
+        assert "--marker: " in error(capsys, "-w", tmp_path, "--replay", "--marker", bad, *s)
+    assert "--marker needs --watch" in error(capsys, "-i", "x", "--marker", "{path}.ok", *s)
+    assert "no group of --files" in error(capsys, "-w", tmp_path, "--replay", "--marker", "{step}", "-f", "s", *s)
+    cli.parse_args(["-w", str(tmp_path), "--replay", "--marker", "{step}", "-f", r"s(\d+)", *s])
+    # (s_1.vti would be the marker of s_1.vti.tmp)
+    assert "needs --files" in error(capsys, "-w", tmp_path, "--replay", "--marker", "{dir}/{stem}", *s)
+    monkeypatch.chdir(tmp_path)
+    assert "needs --files" in error(capsys, "-w", ".", "--replay", "--marker", "{stem}", *s)
+    cli.parse_args(["-w", "elsewhere", "--replay", "--marker", "{stem}", *s])
+    cli.parse_args(["-w", str(tmp_path), "--replay", "--marker", "{dir}/{stem}", "-f", ".*[.]vti", *s])
+    cli.parse_args(["-w", str(tmp_path), "--replay", "--marker", "{dir}/{stem}.ok", *s])
+    assert "--settle has no effect" in error(capsys, "-w", tmp_path, "--idle", 3, "--marker", "{path}.ok",
+                                             "--settle", 3, *s)
     for bad in (0, 1e-300):
         assert "--poll must be at least 0.01" in error(capsys, "-w", tmp_path, "--idle", 3, "--poll", bad, *s)
     assert "required" in error(capsys, "-i", "x")
@@ -729,6 +743,56 @@ def test_a_file_that_is_written_again_is_processed_again(tmp_path, following):
     code, log, err, ran = ended()
     assert (code, ran) == (1, [(1, 2), (1, 4), (1, 4)]) and "processed 3, failed 1" in log
     assert re.search(r"step 1 failed: .*s_01\.vti: .*s_1\.vti was step 1 already", err)
+
+
+@needs_catalyst
+@pytest.mark.parametrize("how", ["option", "config"])
+def test_a_file_is_processed_once_its_marker_is_there(tmp_path, following, how):
+    """And again for each new marker."""
+    out, args = tmp_path / "out", ["--marker", "{path}.ok"]
+    if how == "config":                                      # (the C++ version's: --files has to match the signals)
+        (tmp_path / "c.json").write_text(json.dumps({"input": {"output_ready_signal": {
+            "match_regex": r"(.*)\.ok", "replace_formatstr": "$1"}}}))
+        args = ["-c", "c.json"]
+    said, ended = following("--done", "done", "--verbosity", "debug", "--drain-timeout", 2,
+                            "-f", r"s_(\d+)\.vti(?:\.ok)?", *args)
+    image(out / "s_1.vti", 1)
+    said("waiting for ")
+    (out / "s_1.vti.ok").touch()
+    said("step 1 <- ")
+    image(out / "s_1.vti", 2)
+    said("is that of the writing before")
+    (out / "s_1.vti.ok").touch()
+    said("(written again)")
+    image(out / "s_2.vti", 3)
+    (tmp_path / "done").write_text("")
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, [(1, 1), (1, 2)]) and "processed 2, failed 1" in log
+    assert re.search(r"not processed: .*s_2\.vti: it", err)
+
+
+def test_a_signal_that_is_given_stands_for_its_file(tmp_path, monkeypatch):
+    """As in the C++ version's input.initial_files."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "c.json").write_text(json.dumps({"input": {
+        "initial_files": ["a.ok", "b"],
+        "output_ready_signal": {"match_regex": r"(.*/)(.*)\.ok", "replace_formatstr": "$1data/$2"}}}))
+    assert cli.parse_args(["-c", "c.json", "-s", "s.py"]).initial == [str(tmp_path / "data" / "a"), str(tmp_path / "b")]
+
+
+def test_replay_needs_the_markers_too(tmp_path, monkeypatch, capsys):
+    """A file of --initial does not."""
+    seen = []
+    for name in ("a", "a.ok", "b", "c", "d", "d.ok"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+    monkeypatch.setattr(cli, "_process", lambda driver, item, dt: seen.append(os.path.basename(item.path)))
+    monkeypatch.setattr("inshimtu2.watch.pieces", lambda path: [])
+    assert cli.main(["-w", str(tmp_path), "--replay", "--marker", "{path}.ok", "-s", "s.py",
+                     "-i", str(tmp_path / "c")]) == 1
+    out, err = capsys.readouterr()
+    assert seen == ["c", "a", "d"] and "processed 3, failed 1" in out
+    assert f"not processed: {tmp_path / 'b'}: its marker {tmp_path / 'b.ok'} is not there" in err
 
 
 @needs_catalyst
