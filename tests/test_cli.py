@@ -771,6 +771,24 @@ def test_a_file_is_processed_once_its_marker_is_there(tmp_path, following, how):
     assert re.search(r"not processed: .*s_2\.vti: it", err)
 
 
+@pytest.fixture
+def processed(tmp_path, monkeypatch):
+    """processed(*argv): the exit status, and the (step, time, path in tmp_path) of each file; none is read.
+    ``during``: called with each path, while it is processed."""
+    def go(*argv, during=lambda path: None):
+        seen = []
+
+        def process(driver, item, dt):
+            seen.append((item.step, item.time, os.path.relpath(item.path, tmp_path)))
+            during(item.path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+        monkeypatch.setattr(cli, "_process", process)
+        monkeypatch.setattr("inshimtu2.watch.pieces", lambda path: [])
+        return cli.main([*argv, "-s", "s.py"]), seen
+    return go
+
+
 def test_a_signal_that_is_given_stands_for_its_file(tmp_path, monkeypatch):
     """As in the C++ version's input.initial_files."""
     monkeypatch.chdir(tmp_path)
@@ -778,6 +796,36 @@ def test_a_signal_that_is_given_stands_for_its_file(tmp_path, monkeypatch):
         "initial_files": ["a.ok", "b"],
         "output_ready_signal": {"match_regex": r"(.*/)(.*)\.ok", "replace_formatstr": "$1data/$2"}}}))
     assert cli.parse_args(["-c", "c.json", "-s", "s.py"]).initial == [str(tmp_path / "data" / "a"), str(tmp_path / "b")]
+
+
+def test_a_file_at_the_new_place_of_a_link_is_another_one(tmp_path, processed):
+    """While --initial is processed, a link to its directory is moved."""
+    for d in "AB":
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "s_1").touch()
+    link = tmp_path / "link"
+
+    def move(path):
+        link.unlink()
+        link.symlink_to("B")
+    for args, code in ((["-w", "B", "--replay"], 1), (["-w", "B", "--replay", "--marker", "{path}.ok"], 1)):
+        link.unlink(missing_ok=True)
+        link.symlink_to("A")
+        assert processed("-i", "link/s_1", "-f", r"s_(\d+)", *args, during=move) == (code, [(1, None, "link/s_1")])
+
+
+@pytest.mark.parametrize("then, good", [("B/s_1", 1), ("A/s_1", 2), ("link/s_1", 2)])
+def test_a_step_is_written_again_only_by_the_same_file(steps, tmp_path, then, good):
+    """The one in the directory to which a link led, or the one at the same path, but not that at its new place."""
+    s, _ = steps("all")
+    for d in "AB":
+        (tmp_path / d).mkdir()
+    link = tmp_path / "link"
+    for name, to in (("link/s_1", "A"), (then, "B")):
+        link.unlink(missing_ok=True)
+        link.symlink_to(to)
+        s.process([cli.match(str(tmp_path / name), re.compile(r"s_(\d+)"))])
+    assert (s.good, s.failed) == (good, 2 - good)
 
 
 def test_replay_needs_the_markers_too(tmp_path, monkeypatch, capsys):

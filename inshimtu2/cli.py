@@ -375,17 +375,17 @@ def _run(a, stop):
         if a.pause and not stop.by:
             _say(f"connect ParaView now: the first step comes in {a.pause:g} s")
             stop.sleep(a.pause)
-        once = {}                             # each file once, also if a link leads to its directory
+        # each file once, also if a link leads to its directory (as it leads now: a script may move it)
+        once, given = {}, {_place(i.path) for i in items}
+        unmarked = {path: why for path, why in unmarked.items() if _place(path) not in given}
         for i in items + watched:
             once.setdefault(_place(i.path), i)
         once = {id(i) for i in once.values()}
         steps.names |= {i.step for i in watched if i.named}
         steps.process([i for i in items if id(i) in once], ALL)
         steps.process([i for i in watched if id(i) in once])
-        given = {_place(i.path) for i in items}
         for path, why in unmarked.items():
-            if _place(path) not in given:
-                steps.fail(f"not processed: {path}: {why}")
+            steps.fail(f"not processed: {path}: {why}")
         if watch:
             steps.watch, before = watch, steps.good + steps.failed
             for path, why in follow(watch, ending, steps.process, _say, stop, poll=a.poll,
@@ -445,7 +445,7 @@ class _Steps:
     def __init__(self, driver, dt, stop, policy=(1, False)):
         self.driver, self.dt, self.stop, self.policy = driver, dt, stop, policy
         self.good = self.failed = self.skipped = 0
-        self.ran = {}                         # step -> its file, and whether that has it in its name
+        self.ran = {}                         # step -> its file, whether that has it in its name, and its _place() then
         self.names, self.given = set(), set()         # the steps in the names seen so far, and those given
         self.last = -1
         self.watch = None                     # what the items come from, if it can give one again
@@ -499,8 +499,9 @@ class _Steps:
 
     def _run(self, item):
         """Whether it was processed."""
-        before, before_named = self.ran.get(item.step, (None, False))
-        again = before and item.named and _place(before) == _place(item.path)     # (it was written again)
+        before, before_named, where = self.ran.get(item.step, (None, False, None))
+        place = _place(item.path)             # (now: a link to its directory may be moved later)
+        again = before and item.named and (item.path == before or place == where)       # (it was written again)
         try:
             if before and before_named and not again:       # its output would replace the other's
                 raise ExecuteError(f"{before} was step {item.step} already "
@@ -517,7 +518,7 @@ class _Steps:
         except (OSError, ExecuteError) as e:  # one bad file does not stop the run
             self.fail(f"step {item.step} failed: {item.path}: {e}")
             return False
-        self.ran[item.step] = item.path, item.named
+        self.ran[item.step] = item.path, item.named, place
         self.good += 1
         _say(f"step {item.step} <- {item.path}" + (" (written again)" if again else ""))
         _say(f"step {item.step}: {details}", "info")
