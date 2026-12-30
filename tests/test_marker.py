@@ -320,6 +320,28 @@ def test_the_first_marker_of_a_file_that_was_given_says_nothing_new(tmp_path, fo
 
 
 @needs_vtk
+@pytest.mark.parametrize("old", [False, True])
+def test_the_first_marker_of_one_of_very_many_files_given_says_nothing_new(tmp_path, monkeypatch, old):
+    """Only the header of the first of them is known later, but its marker may be older than a piece.
+    (``old``: or not; then the next one is for a piece that was written again.)"""
+    monkeypatch.setattr(Watch, "PIECES_OF", 1)
+    monkeypatch.setattr(watch, "pieces", lambda path: [f"{path}.piece"] if path.endswith("s_1.pvti") else [])
+    monkeypatch.setattr(watch, "lacks", lambda path: None)
+    a, piece, *signals = (tmp_path / f"s_1.pvti{end}" for end in ("", ".piece", ".ok1", ".ok2"))
+    write(a, at=100)
+    write(signals[0], at=100)
+    write(piece, at=100 if old else 200)
+    write(tmp_path / "s_2.txt")
+    w = Watch(str(tmp_path), re.compile(r"s_(\d+)\.(?!.*piece).*"), given=[str(a), str(tmp_path / "s_2.txt")],
+              markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    write(piece, at=200)
+    write(signals[1], at=200)
+    assert [len(w.scan()), len(w.scan())] == [old, 0]
+    write(signals[1], at=300)
+    assert [len(w.scan()), len(w.scan())] == [1, 0]
+
+
+@needs_vtk
 def test_two_files_that_were_given_with_one_marker(tmp_path):
     a, b, ok = (tmp_path / n for n in ("s_1.a", "s_1.b", "1.ok"))
     write(a, at=100)
@@ -386,6 +408,52 @@ def test_a_file_there_at_the_start_whose_signals_are_all_old(tmp_path, first):
     for s in signals:
         write(s, at=200)
         assert w.scan() == []
+
+
+@needs_vtk
+@pytest.mark.parametrize("newer", ["s_1.pvti", "piece"])
+@pytest.mark.parametrize("gap", [0.3, 1, 1.1])
+def test_a_file_there_at_the_start_that_was_written_right_after_its_signal(tmp_path, monkeypatch, newer, gap):
+    """One that is a little older is no proof that this writing was whole: the next one counts."""
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(tmp_path / "piece")])
+    monkeypatch.setattr(watch, "lacks", lambda path: None)
+    for name in ("s_1.pvti", "piece", "s_1.pvti.ok1"):
+        write(tmp_path / name, at=100 + gap * (name == newer))
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    assert w.scan() == []
+    write(tmp_path / "s_1.pvti.ok2", at=100 + gap)
+    assert [len(w.scan()), len(w.scan())] == [1, 0]
+
+
+@needs_vtk
+def test_a_signal_that_is_a_little_older_than_the_file_processed_is_its_own(tmp_path):
+    """The clocks may differ: a further one says nothing new."""
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    write(tmp_path / "s_1.txt", at=100.5)
+    write(tmp_path / "s_1.txt.ok1", at=100)
+    assert len(w.scan()) == 1
+    write(tmp_path / "s_1.txt.ok2", at=101)
+    assert w.scan() == []
+
+
+@needs_vtk
+def test_a_new_signal_has_the_pieces_looked_at_anew(tmp_path, monkeypatch):
+    """Of a file there at the start only the header is known; NFS may show the old state of a piece."""
+    a, piece = tmp_path / "s_1.pvti", tmp_path / "piece"
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(piece)])
+    monkeypatch.setattr(watch, "lacks", lambda path: None)
+    for part in (a, piece, tmp_path / "s_1.pvti.ok1"):
+        write(part, at=100)
+    identity, old, opened = watch.identity, watch.identity(str(piece)), []
+    write(piece, "new", at=200)
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    write(tmp_path / "s_1.pvti.ok2", at=200)
+
+    def shown(path, *, strict=False, fresh=False):
+        opened.extend([path] * fresh)
+        return identity(path) if path != str(piece) or path in opened else old
+    monkeypatch.setattr(watch, "identity", shown)
+    assert [len(w.scan()), len(w.scan())] == [1, 0]
 
 
 @needs_vtk

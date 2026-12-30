@@ -362,7 +362,8 @@ def _run(a, stop):
         else:
             _say(f"following {a.watch}")
             if old := watch.skipped:
-                _say(f"there already and not processed, unless written again (--replay is for those): {old[0]}"
+                _say(f"there already and not processed, unless written again{' or marked' if a.markers else ''} "
+                     f"(--replay is for those): {old[0]}"
                      + (f" to {old[-1]}, {len(old)} files" if len(old) > 1 else ""), "warning")
             if a.done and ending.done_is_there:
                 _say(f"{a.done} is there already: the run stops when it is touched again", "warning")

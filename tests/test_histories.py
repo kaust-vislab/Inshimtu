@@ -240,28 +240,38 @@ A, B = f"{D}/step_1.ok", f"{D}/step_2.ok"
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["found", "given"])
-@pytest.mark.parametrize("looks", ["often", "at the stop", "taken back"])
+@pytest.mark.parametrize("looks", ["often", "at the stop", "taken back", "one fails"])
 def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks):
     """One file with two signals; "-" deletes its header. All that is done to it in up to four goes, before and after
     the start: what has got its first signal after the start is processed, and nothing else."""
-    files, orders = {}, 0                     # path -> the time of its writing
+    files, orders, fails = {}, 0, [0]         # path -> the time of its writing; which look at a file fails
+
+    def identity(path, *, strict=False, **_):
+        fails[0] -= 1
+        if fails[0] == 0 and strict:
+            raise OSError(errno.EIO, "Input/output error", path)
+        return (1, 1, *[files[path]] * 2) if path in files and fails[0] else None
     monkeypatch.setattr(watch, "there", lambda d, pattern: watch.in_order(
         i for i in (watch.match(p, pattern) for p in files) if i))
-    monkeypatch.setattr(watch, "identity", lambda path, **_: (1, 1, *[files[path]] * 2) if path in files else None)
+    monkeypatch.setattr(watch, "identity", identity)
     monkeypatch.setattr(watch, "lacks", lambda path: next((f"{p}: not there" for p in (H, P) if p not in files), None))
     monkeypatch.setattr(watch, "pieces", lambda path: [P])
     monkeypatch.setattr(os.path, "lexists", lambda path: path in files)
     for n in range(1, 5):
-        for order, start in itertools.product(itertools.product((H, P, A, B, "-"), repeat=n), range(n + 1)):
+        todo = [(order, start, 1) for order in itertools.product((H, P, A, B, "-"), repeat=n) for start in range(n + 1)
+                if looks != "one fails" or "-" not in order and order[-1] in (A, B)]
+        for order, start, failing in todo:    # (more are added: each look at a file fails in one of them)
             files.clear()
+            fails[0] = 0
             # (signals: those since it was written; dealt: what is not new at the start)
             w, ran, content, signals, dealt = None, [], (None, None), [], None
-            case = [os.path.basename(p) for p in order], start
+            case = [os.path.basename(p) for p in order], start, failing
             for i, what in enumerate((*order, None)):
                 if i == start:
                     w = watch.Watch(D, re.compile(r"latest\..*|step_(?P<step>\d+)\.ok"), given=[H] if given else [],
                                     markers=Signals(re.compile(r"(.*)/step_\d\.ok"), "$1/latest.pvti"), clock=lambda: 0)
                     dealt = content if given or signals else None
+                    fails[0] = failing * (looks == "one fails")
                 if what == "-":
                     files.pop(H, None)
                 elif what:
@@ -272,7 +282,7 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                     content, signals = (files.get(H), files.get(P)), []
                 if i < start or what and looks == "at the stop":
                     continue
-                for last in (False,) if what else (False, True):
+                for last in (False,) if what else (False, True, True):
                     found = w.scan(last=last)
                     if found and looks == "taken back":
                         w.again(H)
@@ -283,12 +293,14 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                         # (once, unless one of its signals is written again)
                         assert content not in (dealt, *ran) or len(set(signals)) < len(signals), case
                         ran.append(content)
-            orders += 1
+            if looks == "one fails" and fails[0] <= 0:
+                todo.append((order, start, failing + 1))
+            orders += failing == 1
             if signals and None not in content and content != dealt:
                 assert ran[-1:] == [content], case
             elif H in order[start:] and H in files and content not in ran and content != dealt:
                 assert H in w.waiting, case
-    assert orders == 3710
+    assert orders == (796 if looks == "one fails" else 3710)
 
 
 def promises(sim, seed):

@@ -754,6 +754,7 @@ def test_a_file_is_processed_once_its_marker_is_there(tmp_path, following, how):
         (tmp_path / "c.json").write_text(json.dumps({"input": {"output_ready_signal": {
             "match_regex": r"(.*)\.ok", "replace_formatstr": "$1"}}}))
         args = ["-c", "c.json"]
+    image(out / "s_0.vti", 0)                                # (there at the start)
     said, ended = following("--done", "done", "--verbosity", "debug", "--drain-timeout", 2,
                             "-f", r"s_(\d+)\.vti(?:\.ok)?", *args)
     image(out / "s_1.vti", 1)
@@ -769,6 +770,7 @@ def test_a_file_is_processed_once_its_marker_is_there(tmp_path, following, how):
     code, log, err, ran = ended()
     assert (code, ran) == (1, [(1, 1), (1, 2)]) and "processed 2, failed 1" in log
     assert re.search(r"not processed: .*s_2\.vti: it", err)
+    assert f"unless written again or marked (--replay is for those): {out / 's_0.vti'}\n" in err
 
 
 @pytest.fixture
