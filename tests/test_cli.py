@@ -567,7 +567,6 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     image(out / "s_5.vti", 5)
     said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done", "-i", "first.vti", "out/s_5.vti")
     said("step 5 <- ")
-    image(out / "s_5.vti", 6)                                # (each file once, also if it is written again)
     image(out / "s_0.vti", 0)
     said(f"step 0 <- {out / 's_0.vti'}")                     # in the log at once, and
     assert "script has 0" in (tmp_path / "log").read_text()  # what a script prints, too
@@ -579,6 +578,41 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in err
     assert f"there already and not processed, unless written again (--replay is for those): {out / 's_1.vti'}\n" in err
     assert f"{tmp_path / 'done'} is there already: the run stops when it is touched" in err
+
+
+@needs_catalyst
+def test_a_file_that_is_written_again_is_processed_again(tmp_path, following):
+    """As the same step and time: the scripts' filters, too, have to see the new data."""
+    script = (tmp_path / "s.py").read_text()
+    script = script.replace('registrationName="mainGrid")', 'registrationName="mainGrid")\n'
+                            'c = Calculator(Input=p, Function="u*2", ResultArrayName="r")')
+    (tmp_path / "s.py").write_text(script.replace("p.UpdatePipeline()", "c.UpdatePipeline()").replace(
+        'u=p.PointData["u"]', 'u=c.PointData["r"]'))
+    out = tmp_path / "out"
+    (tmp_path / "link").symlink_to("out")
+    image(out / "s_1.vti", 1)
+    said, ended = following("-f", r"s_0*(\d+)\.vti", "--done", "done", "-i", "link/s_1.vti")
+    said("step 1 <- ")
+    image(out / "s_1.vti", 2)
+    said(f"step 1 <- {out / 's_1.vti'} (written again)")
+    image(out / "s_01.vti", 3)                               # (another file with that step is still refused)
+    wait_for_err(tmp_path, "s_01.vti: ")
+    os.utime(out / "s_1.vti")
+    (tmp_path / "done").write_text("")
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, [(1, 2), (1, 4), (1, 4)]) and "processed 3, failed 1" in log
+    assert re.search(r"step 1 failed: .*s_01\.vti: .*s_1\.vti was step 1 already", err)
+
+
+@needs_catalyst
+def test_one_file_written_again_for_each_step_is_numbered(tmp_path, following):
+    said, ended = following("-f", r"latest\.vti", "--done", "done")
+    for n in (5, 6):
+        os.replace(image(tmp_path / "new.vti", n), tmp_path / "out" / "latest.vti")
+        said(f"step {n - 5} <- ")
+    (tmp_path / "done").write_text("")
+    code, _, err, ran = ended()
+    assert (code, ran, err.count("inshimtu2: ")) == (0, [(0, 5), (1, 6)], 0)
 
 
 @needs_catalyst

@@ -228,10 +228,11 @@ class Script:
 
     def __init__(self, *looks):
         self.looks, self.waiting, self.gone, self.lasts = list(looks), {}, [], []
-        self.owed = set()
+        self.owed, self.fresh = set(), []
 
-    def scan(self, *, last=False):
+    def scan(self, *, last=False, fresh=True):
         self.lasts.append(last)
+        self.fresh.append(fresh)
         look = self.looks.pop(0) if len(self.looks) > 1 else self.looks[0]
         if isinstance(look, Exception):
             raise look
@@ -263,6 +264,17 @@ def test_what_is_there_at_the_stop_is_still_processed():
                ([Item("d")], {}))
     assert go(w, 1) == (["a", "b", "c", "d"], ["stopping: enough"], {})
     assert w.lasts == [False, True, True, True]
+
+
+def test_after_a_signal_the_files_are_not_opened():
+    """There may be very many, and little time: the job ends."""
+    looks = [([Item("a")], {}), ([], {"c": "cut"}), ([], {})]
+    w = Script(*looks)
+    go(w, 9, signal_after=1)
+    assert (w.lasts, w.fresh) == ([False, True], [True, False])
+    w = Script(*looks)
+    go(w, 1)
+    assert (w.lasts, w.fresh) == ([False, True, True], [True, True, True])
 
 
 def test_after_a_signal_there_is_one_last_look_and_no_wait():

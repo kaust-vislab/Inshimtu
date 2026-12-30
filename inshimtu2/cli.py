@@ -61,8 +61,9 @@ def parse_args(argv=None):
                         "must not match --files)")
     g.add_argument("--pid", type=int, help="this process, on this computer, has ended")
     g.add_argument("--idle", type=float, metavar="SECONDS",
-                   help="no new file for so long (counted from the first one, without the time that the "
-                        "looks at --watch take), or --watch cannot be listed for so long")
+                   help="no new file, nor a change of one that is not whole yet, for so long (counted from the first "
+                        "one, without the time that the looks at --watch take), or --watch cannot be listed for "
+                        "so long")
     g.add_argument("--drain-timeout", type=float, default=60.0, metavar="SECONDS",
                    help="then wait for the files found but not whole yet, or deleted when their turn came, until "
                         "none of them has become whole for so long (default 60; less than 3 may lose the last file)")
@@ -401,11 +402,12 @@ class _Steps:
             if item.step <= TIMESTEP_MAX:     # (a larger one is refused: no number follows it)
                 self.last = item.step
             before, before_named = self.ran.get(item.step, (None, False))
+            again = before and named and _place(before) == _place(item.path)     # (it was written again)
             try:
-                if before and before_named:   # its output would replace the other's
+                if before and before_named and not again:       # its output would replace the other's
                     raise ExecuteError(f"{before} was step {item.step} already "
                                        "(is it the step that the group in --files finds?)")
-                if before:                    # (that one got the number before this one was there)
+                if before and not again:      # (that one got the number before this one was there)
                     _say(f"step {item.step} was {before}, whose name has no step: its output may be replaced",
                          "warning")
                 details = _process(self.driver, item, self.dt)
@@ -421,8 +423,13 @@ class _Steps:
                 self.fail(f"step {item.step} failed: {item.path}: {e}")
             else:
                 self.good += 1
-                _say(f"step {item.step} <- {item.path}")
+                _say(f"step {item.step} <- {item.path}" + (" (written again)" if again else ""))
                 _say(f"step {item.step}: {details}", "info")
+
+
+def _place(path):
+    """The same for each path to a file that differs only in how it leads to the directory."""
+    return os.path.realpath(os.path.dirname(path)), os.path.basename(path)
 
 
 def _process(driver, item, dt):

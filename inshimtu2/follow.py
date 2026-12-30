@@ -163,7 +163,7 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
     while True:
         start, failure = clock(), None
         try:
-            items = watch.scan(last=True)
+            items = watch.scan(last=True, fresh=not stop.by)      # (after a signal there may be little time)
         except OSError as e:
             failure = e
         if not (failure and failed):          # (a look that takes long does not count; but if a second one
