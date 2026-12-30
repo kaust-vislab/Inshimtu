@@ -145,9 +145,10 @@ is the first group). The regex should cover the whole path: what it does not mat
 A file may have more than one signal: the first one for a writing counts, and the others say nothing new. If the
 file is then written again, one of them has to be written again, or a further one (`step_1.ok` after `step_0.ok`,
 say). If the last writing of a file that is there at the start has no signal yet, the first one that comes counts
-(there one that is only a little older than the file is taken for that of the writing before). If the regex of
-`--files` finds the step only in the signals' names, it is that of the signal for this writing (of more than one,
-the highest). A signal given with `--initial` stands for its file, and tells its step, too.
+(for such a file, one that is only a little older is taken for that of the writing before; but one with the same
+time, to the second where the file system keeps whole seconds, for its own). If the regex of `--files` finds the
+step only in the signals' names, it is that of the signal for this writing (of more than one, the highest). A
+signal given with `--initial` stands for its file, and tells its step, too.
 `input.watch.files_regex` has to match the names of the markers: else each file waits for its marker until the end.
 
 `--verbosity LEVEL` says more or less, with the C++ version's levels: `trace`, `debug`, `info`, `warning`

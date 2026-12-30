@@ -426,6 +426,35 @@ def test_a_file_there_at_the_start_that_was_written_right_after_its_signal(tmp_p
 
 
 @needs_vtk
+@pytest.mark.parametrize("older", [0, 1])
+def test_a_file_there_at_the_start_with_a_signal_of_the_same_time_was_dealt_with(tmp_path, older):
+    """What is written within one tick of the clock has the same time, to the nanosecond."""
+    t = 1798640418094695818                                  # (as a float it would be a later time)
+    w = None
+    for name in ("s_1.txt", "s_1.txt.ok1", None, "s_1.txt.ok2"):
+        if name is None:
+            w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+            continue
+        write(tmp_path / name)
+        os.utime(tmp_path / name, ns=(t, t - older * name.endswith("1")))
+    assert [len(w.scan()), len(w.scan())] == [older, 0]
+
+
+@needs_vtk
+def test_only_files_that_were_given_with_a_marker_have_all_their_pieces_looked_at_at_the_start(tmp_path, monkeypatch):
+    """Of the others only the last ones: there may be thousands of files, with thousands of pieces each."""
+    monkeypatch.setattr(Watch, "PIECES_OF", 1)
+    looked, given = [], [str(tmp_path / f"s_{n}.txt") for n in range(4)]
+    for name in ("s_0.txt", "s_1.txt", "s_2.txt", "s_3.txt", "s_1.txt.ok"):
+        write(tmp_path / name)
+    monkeypatch.setattr(watch, "pieces", lambda path: looked.append(path) or [])
+    Watch(str(tmp_path), STEP, given=given, clock=lambda: 0)
+    assert looked == given[3:]
+    Watch(str(tmp_path), STEP, given=given, markers=Template("{path}.ok"), clock=lambda: 0)
+    assert looked[1:] == [given[3], given[1]]
+
+
+@needs_vtk
 def test_a_signal_that_is_a_little_older_than_the_file_processed_is_its_own(tmp_path):
     """The clocks may differ: a further one says nothing new."""
     w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)

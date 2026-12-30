@@ -104,7 +104,7 @@ def unmarked(markers, state=None, used=None, why=None, clocks=CLOCKS):
             why = f"its marker {path} is not there, or cannot be looked at"
         elif used and now == used.get(path):
             why = f"its marker {path} is that of the writing before"
-        elif now[2] < written - clocks * 1e9:
+        elif now[2] < written - round(clocks * 1e9):      # (a float is not exact here)
             why = f"its marker {path} is older than the file"
         else:
             return None
@@ -170,7 +170,9 @@ class Watch:
         self._known.update((f, _state(f)) for f in given[-self.PIECES_OF:])
         # Of a file with more than one marker, those of its last writing. When another one is written for that,
         # too, that says nothing new. (None: that writing still waits for its first one, unless the file was given.)
-        self._own = {f: _own(now, _state(f) if f in among else self._known.get(f)) for f, now in self._used.items()}
+        # (Of a file that was given with markers this looks at all pieces once; it will be read as a whole anyway.)
+        self._own = {f: _own(now, _state(f) if now and f in among else self._known.get(f))
+                     for f, now in self._used.items()}
         self._before = {}             # what giving a file changed in its self._used, as it was before that
         self._last = None             # after scan(last=True): the only files that count
         self._coming = set()          # or those whose marker was there without them, for the first time
