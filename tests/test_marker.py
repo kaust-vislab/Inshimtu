@@ -83,6 +83,24 @@ def test_a_link_that_is_moved_later(tmp_path, of):
             assert markers == {there[0]: (f"{where}/a.ok",)}
 
 
+@needs_vtk
+def test_a_marker_without_an_end_of_its_own_whose_directory_is_a_link_that_is_moved(tmp_path):
+    """To the directory that is followed: then the marker of a temporary file has the name of the file itself."""
+    out, link = tmp_path / "out", tmp_path / "current"
+    for d in ("out", "before"):
+        (tmp_path / d).mkdir()
+    link.symlink_to("before")
+    w = Watch(str(out), re.compile(".*"), markers=Template(f"{link}/{{stem}}"), clock=lambda: 0)
+    link.unlink()
+    link.symlink_to("out")
+    write(out / "s_1.vtk.tmp")
+    write(out / "s_1.vtk")
+    w.scan()
+    os.unlink(out / "s_1.vtk.tmp")
+    write(out / "s_1")
+    assert [os.path.basename(i.path) for i in w.scan()] == ["s_1.vtk"]
+
+
 def test_very_many_files_and_markers():
     """At each look: it was the square of their number."""
     paths = [f"/o/s_{n}.vti{end}" for n in range(20000) for end in ("", ".ok")]

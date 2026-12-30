@@ -166,8 +166,9 @@ def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=tim
                 break
             stop.sleep(poll / parts)
     say(f"stopping: {reason}")
-    since, failed = clock(), False
+    since, failed, looks, listed = clock(), False, 0, 0
     while True:
+        looks += 1
         start, failure = clock(), None
         try:
             items = watch.scan(last=True, fresh=not stop.by)      # (after a signal there may be little time)
@@ -177,8 +178,13 @@ def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=tim
             since += clock() - start          # fails, the file system may be gone: that is not waited for)
         if failure:
             failed = True
-            left = {**left_over(), watch.directory: f"cannot be listed: {failure.strerror}"}
+            left = left_over()
+            if listed and not left:           # (all was done: the directory may have been moved away since)
+                say(f"cannot list {watch.directory} once more: {failure.strerror}", "warning")
+                return {}
+            left[watch.directory] = f"cannot be listed: {failure.strerror}"
         else:
+            listed += 1
             looked(items)
             process(items)
             left = left_over()
@@ -187,9 +193,10 @@ def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=tim
                 since, failed = clock(), False
         if left and stop.by and not reason.endswith(stop.by):
             say(f"signal {stop.by}: not waiting any longer")
-        if not left or stop.by or clock() - since >= drain:
+        # (two listings at least, and one more after a file is gone: it may be missing for a moment)
+        if stop.by or listed > 1 and not left and not watch.gone or looks > 1 and clock() - since >= drain:
             if gone := sorted(watch.unsure & left.keys()):
                 say("deleted since, or written again and not processed (a new signal, but no file, or not all pieces): "
                     + gone[0] + (f" to {gone[-1]}, {len(gone)} files" if len(gone) > 1 else ""), "warning")
-            return {path: why for path, why in left.items() if path not in gone}
+            return {path: why for path, why in left.items() if path not in watch.unsure}
         stop.sleep(min(poll, 1))              # (a wait of ``drain`` seconds needs its looks)

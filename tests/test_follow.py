@@ -283,7 +283,7 @@ def test_the_stop_does_not_wait_for_the_next_look():
                         scan=lambda **k: looks.append(clock.now) or [])
     ending = SimpleNamespace(reason=lambda w, **_: "enough" if clock.now >= 642.5 else None)
     follow(w, ending, lambda _: None, lambda *_: None, clock, poll=500, clock=clock)
-    assert looks == [100, 600, 643]
+    assert looks == [100, 600, 643, 644]
 
 
 @pytest.mark.parametrize("poll", [30, 1])
@@ -303,6 +303,43 @@ def test_one_look_that_fails_does_not_end_the_run(poll):
            clock=clock)
     assert looks[:4] == [100, 100 + poll, 100 + 2 * poll, 100 + 3 * poll]
     assert f"stopping: the directory could not be listed for {poll / 2:g} s" in said
+
+
+def test_there_are_two_looks_after_the_stop():
+    """In one of them a file may be missing for a moment; also one that is waited for."""
+    cut = ([], {"a": "cut"})
+    for looks in ([([], {}), ([], {}), ([Item("a")], {})], [cut, cut, "gone", ([Item("a")], {})]):
+        w = Script(*looks)
+        scan = w.scan
+
+        def look(w=w, scan=scan, **how):
+            gone = w.looks[0] == "gone"
+            if gone:
+                w.looks[0] = ([], {})
+            items = scan(**how)
+            w.gone = ["a"] * gone
+            return items
+        w.scan = look
+        assert go(w, 1)[0] == ["a"] and len(w.lasts) == len(looks)
+
+
+def test_a_listing_that_fails_is_not_one_of_the_two_looks():
+    error = OSError(5, "Input/output error")
+    w = Script(([], {}), error, ([], {}), ([Item("a")], {}))
+    assert go(w, 1)[0] == ["a"]
+    w = Script(([], {}), error)                              # (but it does not go on for ever)
+    assert list(go(w, 1, drain=0)[2]) == ["/out"] and len(w.lasts) == 3
+
+
+@pytest.mark.parametrize("drain", [0, 60])
+def test_a_directory_that_is_gone_after_a_look_that_left_nothing_is_no_failure(drain):
+    """A job script may move the output away as soon as the simulation has ended."""
+    error = OSError(2, "No such file or directory")
+    w = Script(([], {}), ([Item("a")], {}), error)
+    said = ["stopping: enough", "cannot list /out once more: No such file or directory"]
+    assert go(w, 1, drain=drain) == (["a"], said, {}) and len(w.lasts) == 3
+    w = Script(([], {}), ([], {"a": "cut"}), error)
+    assert list(go(w, 1, drain=drain)[2]) == ["a", "/out"]
 
 
 def test_after_a_signal_the_files_are_not_opened():
@@ -332,7 +369,7 @@ def test_why_a_file_is_waited_for_is_said_once():
         said = go(Script(*looks), stop_after, level=["debug"])[1]
         assert said == ["waiting for c: empty", "waiting for c: cut"]
     said = go(Script(([Item("a")], {"c": "cut"}), ([], {})), 1, level=["trace"])[1]
-    assert said == ["looked at /out: whole now 1, not whole 1", "looked at /out: whole now 0, not whole 0"]
+    assert said == ["looked at /out: whole now 1, not whole 1"] + ["looked at /out: whole now 0, not whole 0"] * 2
 
 
 def test_the_wait_ends_and_names_what_is_not_whole():
@@ -349,6 +386,15 @@ def test_a_processed_file_that_may_only_have_been_deleted_is_no_failure():
         assert left == {"c": "it is cut"} and said[-1].startswith("deleted since, or written again")
         assert said[-1].endswith(": a to b, 2 files") and len(said) == 2
         assert len(w.lasts) == looks
+
+
+def test_very_many_processed_files_that_may_only_have_been_deleted():
+    """The time was the square of their number."""
+    paths = [f"s_{n}" for n in range(40000)]
+    w = Script(([], dict.fromkeys(paths, "it is not there")))
+    w.unsure = set(paths)
+    start = time.process_time()
+    assert go(w, 1)[2] == {} and time.process_time() - start < 5
 
 
 def test_a_file_that_was_whole_and_is_gone_is_waited_for_too():
@@ -397,7 +443,7 @@ def test_a_file_that_changes_each_time_does_not_keep_the_wait_going():
 @pytest.mark.parametrize("second", [([], {"c": "cut"}), OSError(5, "Input/output error")])
 def test_a_look_that_takes_long_does_not_use_up_the_wait(second):
     """On a file system that hangs, say; whether the look then works or not."""
-    w, clock = Script(([], {"c": "cut"}), second, ([Item("c")], {})), Clock()
+    w, clock = Script(([], {"c": "cut"}), second, ([Item("c")], {}), ([], {})), Clock()
     scan, processed = w.scan, []
 
     def slow(**k):

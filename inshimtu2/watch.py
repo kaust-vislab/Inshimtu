@@ -155,8 +155,7 @@ class Watch:
         among = set(given)            # (there may be very many)
         if markers:
             markers.given = among
-        self._bare = bool(markers) and markers.bare(directory)
-        listed, _ = self._listed()
+        listed, self._there = self._listed()  # (and the paths of all that the last listing gave)
         # What is known of a file is its state when it was given, or at the start. First that of its markers (none:
         # not here, unless it was given: then the first one says nothing new): if the file is written after this
         # look, its marker is a new one. Then path -> the identities of the file and its pieces; the file that was
@@ -177,6 +176,8 @@ class Watch:
         self._last = None             # after scan(last=True): the only files that count
         self._coming = set()          # or those whose marker was there without them, for the first time
         self._final = set()           # and those of which no later writing counts
+        self._missed = set()          # what the last _written_again() did not find
+        self._open = {}               # path -> what the first look after the stop did not find of a known file
         # The time that counts, for --idle and for a file that stays the same, is that between the looks. What
         # holds up a look, or the listing for longer (a file system that hangs), holds up the writers, too.
         self._now = self._looked = clock()        # (_looked: the end of the last look, by the clock)
@@ -194,8 +195,9 @@ class Watch:
         them those that were taken back, the one that waits longest first: else others that
         are written again and again would always be before it.
         OSError if the directory cannot be listed: that is not "nothing new".
-        ``last``: from the first such scan that can list the directory on, no files but
-        those that are there then, and those taken back; what is written again later does not count.
+        ``last``: from the first such scan that can list the directory on, no files but those
+        that are there then, and those taken back; what is written again later does not count.
+        A known file of which the first did not find all is looked at in the second, too.
         ``fresh``: that scan opens the known files, so that NFS gives their state of now."""
         if not self._failed:
             self._now += self.clock() - self._looked
@@ -210,10 +212,11 @@ class Watch:
         paths, self._marker = {i.path for i in items}, {}    # (path of a file -> those of its markers)
         if self.markers:
             items, self._marker = self.markers.split(items, self.pattern)
+            bare = self.markers.bare(self.directory)         # (now: a link in the marker's path may be moved)
             self._were |= paths & {m for its in self._marker.values() for m in its}
             # (if a marker may have the name of a file, one that has a marker is a file: it was beside a temporary one)
             items = [i for i in items if i.path not in self._were
-                     or self._bare and not paths.isdisjoint(self._marker[i.path])]
+                     or bare and not paths.isdisjoint(self._marker[i.path])]
         return in_order(items), paths | {i.path for i in items}
 
     def _marks(self, path, **how):
@@ -221,11 +224,12 @@ class Watch:
         return {m: now for m in self._marker.get(path, ()) if (now := identity(m, **how))}
 
     def _scan(self, last, fresh):
-        listed, paths = self._listed()
-        self.listed_at = self._now
+        (listed, paths), before = self._listed(), self._there
+        self.listed_at, self._there = self._now, paths
         last = last or self._last is not None
         if first := last and self._last is None:
-            self._last = paths | self.owed.keys()
+            # (a listing may leave one out, such as a file that is being replaced)
+            self._last = paths | self.owed.keys() | {path for path in before - paths if os.path.lexists(path)}
         self.gone = sorted(self.waiting.keys() - self.unsure - paths)
         found, self.waiting, self.unsure = [], {}, set()
         for item in listed:
@@ -235,7 +239,9 @@ class Watch:
                 except OSError as e:
                     self.waiting[item.path] = f"it cannot be looked at: {e.strerror or e}"
                     continue
-                if last:
+                if first and self._missed:    # (what is there may not be found for a moment)
+                    self._open[item.path] = self._missed
+                elif last:
                     self._final.add(item.path)
                 if again:
                     del self._known[item.path]
@@ -295,20 +301,26 @@ class Watch:
         may be for a new one: then OSError at the ``last`` look, too (see ``unsure``)."""
         newest = path == next(reversed(self._known))
         fresh = fresh and last
-        errors = []
+        errors, self._missed = [], set()
 
         def look(file, fresh):
+            state = None
             try:
-                return identity(file, strict=last, fresh=fresh)
+                state = identity(file, strict=last, fresh=fresh)
             except OSError as e:
                 errors.append(e)
+            if state is None:
+                self._missed.add(file)
+            return state
         now, used = {m: s for m in self._marker.get(path, ()) if (s := look(m, fresh))}, self._used.get(path)
         # (or NFS does not show the new writing yet)
         further = {m: s for m, s in now.items() if s != (used or {}).get(m)}
         states = [(look(file, bool(further) or fresh and (newest or file == path)), then)
                   for file, then in self._known[path].items()]
-        if any(state not in (then, None) for state, then in states):
-            return True
+        if changed := {file for file, (state, then) in zip(self._known[path], states) if state not in (then, None)}:
+            # (not if one of them was still the same at the first look after the stop: that writing is a later one)
+            return changed <= self._open.get(path, changed)
+        whole = all(state for state, _ in states)
         processed = further and (path in self._before or path in self.markers.given)
         if further and (own := self._own.get(path)) and states[0][0]:
             # (what is known may be the header only: a marker that is older than a piece is not for this writing.
@@ -317,6 +329,7 @@ class Watch:
             self._own[path] = _own({m: used.get(m) for m in own}, state, clocks=CLOCKS if processed else 0)
             if not self._own[path]:
                 return True
+            whole = whole and None not in state.values()
         if further and not processed and not self._own.get(path):
             return True
         # (one that was touched, but is older than the file, could not be looked at when that was given)
@@ -325,7 +338,7 @@ class Watch:
             return True
         if errors:
             raise errors[0]
-        if further and all(state for state, _ in states):    # (else they may be for a new writing)
+        if further and whole:                 # (else they may be for a new writing)
             used.update(further)
             self._own[path] |= own
         elif last and further:

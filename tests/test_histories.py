@@ -240,7 +240,8 @@ A, B = f"{D}/step_1.ok", f"{D}/step_2.ok"
 
 
 @pytest.mark.parametrize("given", [False, True], ids=["found", "given"])
-@pytest.mark.parametrize("looks", ["often", "at the stop", "taken back", "one fails"])
+@pytest.mark.parametrize("looks", ["often", "at the stop", "taken back", "one fails", "one is missing",
+                                   "one is missing at the stop"])
 def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks):
     """One file with two signals; "-" deletes its header. All that is done to it in up to four goes, before and after
     the start: what has got its first signal after the start is processed, and nothing else."""
@@ -248,7 +249,7 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
 
     def identity(path, *, strict=False, **_):
         fails[0] -= 1
-        if fails[0] == 0 and strict:
+        if fails[0] == 0 and strict and looks == "one fails":
             raise OSError(errno.EIO, "Input/output error", path)
         return (1, 1, *[files[path]] * 2) if path in files and fails[0] else None
     monkeypatch.setattr(watch, "there", lambda d, pattern: watch.in_order(
@@ -259,7 +260,7 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
     monkeypatch.setattr(os.path, "lexists", lambda path: path in files)
     for n in range(1, 5):
         todo = [(order, start, 1) for order in itertools.product((H, P, A, B, "-"), repeat=n) for start in range(n + 1)
-                if looks != "one fails" or "-" not in order and order[-1] in (A, B)]
+                if "one" not in looks or "-" not in order and order[-1] in (A, B)]
         for order, start, failing in todo:    # (more are added: each look at a file fails in one of them)
             files.clear()
             fails[0] = 0
@@ -271,7 +272,7 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                     w = watch.Watch(D, re.compile(r"latest\..*|step_(?P<step>\d+)\.ok"), given=[H] if given else [],
                                     markers=Signals(re.compile(r"(.*)/step_\d\.ok"), "$1/latest.pvti"), clock=lambda: 0)
                     dealt = content if given or signals else None
-                    fails[0] = failing * (looks == "one fails")
+                    fails[0] = failing * ("one" in looks)
                 if what == "-":
                     files.pop(H, None)
                 elif what:
@@ -280,9 +281,9 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                     signals.append(what)
                 elif what:
                     content, signals = (files.get(H), files.get(P)), []
-                if i < start or what and looks == "at the stop":
+                if i < start or what and "at the stop" in looks:
                     continue
-                for last in (False,) if what else (False, True, True):
+                for last in (False,) if what else ("one" in looks and "stop" in looks, True, True):
                     found = w.scan(last=last)
                     if found and looks == "taken back":
                         w.again(H)
@@ -293,14 +294,14 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                         # (once, unless one of its signals is written again)
                         assert content not in (dealt, *ran) or len(set(signals)) < len(signals), case
                         ran.append(content)
-            if looks == "one fails" and fails[0] <= 0:
+            if "one" in looks and fails[0] <= 0:
                 todo.append((order, start, failing + 1))
             orders += failing == 1
             if signals and None not in content and content != dealt:
                 assert ran[-1:] == [content], case
             elif H in order[start:] and H in files and content not in ran and content != dealt:
                 assert H in w.waiting, case
-    assert orders == (796 if looks == "one fails" else 3710)
+    assert orders == (796 if "one" in looks else 3710)
 
 
 def promises(sim, seed):

@@ -7,6 +7,7 @@ import time
 import pytest
 
 from conftest import needs_vtk
+from inshimtu2.marker import Signals, Template
 from inshimtu2.watch import Watch, identity, match
 
 pytestmark = needs_vtk
@@ -127,6 +128,61 @@ def test_a_file_that_was_taken_back_comes_first(tmp_path, follow):
     assert order == [f"s_{n}.txt" for n in (0, 1, 2, 3)] * 2
 
 
+@pytest.mark.parametrize("missing", ["the look", "the listing"])
+def test_what_is_missing_for_a_moment_at_the_stop_is_looked_at_again(tmp_path, monkeypatch, missing):
+    """One look does not settle it; but what was deleted is not waited for."""
+    a, b = tmp_path / "s_1.txt", tmp_path / "s_2.txt"
+    for f in (a, b):
+        text(f, "# old\n")
+    w = Watch(str(tmp_path), re.compile(r"s_(\d+)\..*"), settle=0, clock=lambda: 0)
+    assert w.scan() == []
+    text(a, "# new and longer\n")
+    with monkeypatch.context() as m:
+        if missing == "the look":
+            m.setattr("inshimtu2.watch.identity", lambda path, **how: None)
+        else:
+            m.setattr("inshimtu2.watch.there", lambda *_: [])
+        assert w.scan(last=True) == [] and w.waiting == {}
+    b.unlink()
+    assert [i.path for i in w.scan() + w.scan()] == [str(a)] and w.waiting == {} and w.gone == []
+
+
+@pytest.mark.parametrize("looks", [1, 3])
+@pytest.mark.parametrize("marker", ["", ".ok"])
+def test_processed_files_that_are_deleted_during_the_look_at_the_stop(tmp_path, monkeypatch, looks, marker):
+    """Between the listing and the look at each: no failure (after a signal there is one look), and no warning."""
+    names = [f"s_{n}.txt" for n in range(1, 5)]
+    markers = Signals(re.compile(r"(.*)\.ok"), "$1") if marker else None
+    w = Watch(str(tmp_path), re.compile(r"s_(\d+)\..*"), settle=0, markers=markers, clock=lambda: 0)
+    for n in names:
+        text(tmp_path / n)
+        if marker:
+            text(tmp_path / (n + marker))
+    assert [os.path.basename(i.path) for i in w.scan() + w.scan()] == names
+    listing = w._listed
+
+    def listed():
+        found = listing()
+        for n in names[1:3]:
+            if os.path.exists(tmp_path / n):
+                os.unlink(tmp_path / n)
+        return found
+    monkeypatch.setattr(w, "_listed", listed)
+    for _ in range(looks):
+        assert w.scan(last=True) == [] and (w.waiting, w.gone, w.unsure) == ({}, [], set())
+
+
+@pytest.mark.parametrize("markers", [None, Signals(re.compile(r"(.*)\.ok"), "$1")])
+def test_a_link_to_nothing_is_not_waited_for_at_the_stop(tmp_path, markers):
+    """It is listed, but never there: at the start, or since its file, elsewhere, was deleted."""
+    target = text(tmp_path / "target")
+    for name in ("s_1.txt", "s_1.txt.ok", "s_2.txt"):
+        (tmp_path / name).symlink_to(tmp_path / "nothing" if name == "s_1.txt" else target)
+    w = Watch(str(tmp_path), re.compile(r"s_(\d+)\..*"), settle=0, markers=markers, clock=lambda: 0)
+    target.unlink()
+    assert w.scan(last=True) == [] and w.waiting == {}
+
+
 def test_a_known_file_that_cannot_be_looked_at_at_the_stop_is_waited_for(tmp_path, follow, monkeypatch):
     """There is no later look that would find that it was written again."""
     w, look = follow()
@@ -232,6 +288,19 @@ def test_what_is_written_again_right_after_the_look_at_the_stop_does_not_count(t
     text(tmp_path / "s_1.txt", "written again\n")
     text(tmp_path / "s_2.txt", "written again\n")
     assert [look(last=True), look(last=True)] == [[], []] and w.waiting == {}
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_what_is_written_again_after_the_look_at_the_stop_does_not_count_if_that_missed_something(tmp_path, marked):
+    """An old file that never had a marker, or whose marker was removed: the run would wait, and fail."""
+    text(tmp_path / "s_1.txt")
+    w = Watch(str(tmp_path), re.compile(r"s_(\d+)\.txt"), settle=0, markers=Template("{path}.ok"), clock=lambda: 0)
+    assert w.scan() == w.scan(last=True) == [] and w.waiting == {}
+    text(tmp_path / "s_1.txt", "written again\n")
+    if marked:
+        text(tmp_path / "s_1.txt.ok")
+    for _ in range(2):
+        assert w.scan(last=True) == [] and w.waiting == {}
 
 
 def test_what_is_written_again_before_the_stop_counts(tmp_path, follow):
