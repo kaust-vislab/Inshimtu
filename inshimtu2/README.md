@@ -239,6 +239,11 @@ line or in the `--config` file.
 - A file that is deleted before it is whole, or before its turn comes, and does not come back, is not processed.
   In the first case a warning names it, in the second the run ends with status 1. A file that comes and goes
   between two looks, or while a script runs, is not noticed.
+- A file that was processed, or was there at the start, and is not found at the first look after the stop, but is
+  written again at a later one, is not processed, and nothing says so: it may have been deleted before the stop and
+  written after it.
+- With `input.output_ready_signal`, two signals that lead to the same file outside `--watch` by two paths, one of
+  them through a link, stand for two files: it is processed twice.
 - A simulation that writes a `.pvti` file and its pieces over those of the step before should take less than
   `--settle` seconds from one of them to the next. Else a step is also processed with some of the pieces still
   old, and again when they are new; if the name has no step, each of these gets a number.

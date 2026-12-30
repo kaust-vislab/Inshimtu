@@ -1,4 +1,5 @@
 """When following a directory stops, and what is still processed then."""
+import errno
 import os
 import signal
 import subprocess
@@ -337,9 +338,19 @@ def test_a_directory_that_is_gone_after_a_look_that_left_nothing_is_no_failure(d
     error = OSError(2, "No such file or directory")
     w = Script(([], {}), ([Item("a")], {}), error)
     said = ["stopping: enough", "cannot list /out once more: No such file or directory"]
-    assert go(w, 1, drain=drain) == (["a"], said, {}) and len(w.lasts) == 3
+    assert go(w, 1, drain=drain) == (["a"], said, {}) and len(w.lasts) == (3 if drain == 0 else 62)
     w = Script(([], {}), ([], {"a": "cut"}), error)
     assert list(go(w, 1, drain=drain)[2]) == ["a", "/out"]
+    assert list(go(Script(([], {}), error), 1, drain=drain)[2]) == ["/out"]           # (no look since the stop)
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR, errno.EIO, errno.ESTALE, errno.ETIMEDOUT])
+def test_a_directory_that_cannot_be_listed_once_more_is_tried_again(code):
+    """The first look may have missed a file."""
+    error = OSError(code, "no answer")
+    assert go(Script(([], {}), ([], {}), error, error, ([Item("a")], {}), ([], {})), 1)[::2] == (["a"], {})
+    left = {} if code in (errno.ENOENT, errno.ENOTDIR) else {"/out": "cannot be listed: no answer"}
+    assert go(Script(([], {}), ([], {}), error), 1)[2] == left
 
 
 def test_after_a_signal_the_files_are_not_opened():
