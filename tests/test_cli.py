@@ -789,13 +789,30 @@ def processed(tmp_path, monkeypatch):
     return go
 
 
-def test_a_signal_that_is_given_stands_for_its_file(tmp_path, monkeypatch):
-    """As in the C++ version's input.initial_files."""
-    monkeypatch.chdir(tmp_path)
+def signals(tmp_path, regex, form, **more):
     (tmp_path / "c.json").write_text(json.dumps({"input": {
-        "initial_files": ["a.ok", "b"],
-        "output_ready_signal": {"match_regex": r"(.*/)(.*)\.ok", "replace_formatstr": "$1data/$2"}}}))
-    assert cli.parse_args(["-c", "c.json", "-s", "s.py"]).initial == [str(tmp_path / "data" / "a"), str(tmp_path / "b")]
+        "output_ready_signal": {"match_regex": regex, "replace_formatstr": form}, **more}}))
+    return "-c", "c.json"
+
+
+def test_a_signal_that_is_given_stands_for_its_file(tmp_path, processed):
+    """As in the C++ version's input.initial_files."""
+    c = signals(tmp_path, r"(.*/)(.*)\.ok", "$1data/$2", initial_files=["a.ok", "b"])
+    assert processed(*c) == (0, [(0, None, "data/a"), (1, None, "b")])
+
+
+def test_a_signal_that_is_given_tells_the_step_as_a_watched_one_does(tmp_path, processed):
+    """It ran as step 0, with --dt at another time."""
+    c = signals(tmp_path, r"(.*/)step_.*\.ok", "$1latest.vti")
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / "step_20.ok").touch()
+    (tmp_path / "latest.vti").touch()
+    files = "-w", "w", "--replay", "-f", r"step_(\d+)(?:_t(?P<time>\d+))?\.ok"
+    assert processed(*c, *files, "-i", "step_10.ok", "x")[1] == [
+        (10, None, "latest.vti"), (11, None, "x"), (20, None, "w/latest.vti")]
+    # (more than one for a file: once, with the last)
+    assert processed(*c, *files, "-i", "step_9_t3.ok", "step_10_t5.ok")[1] == [
+        (10, 5, "latest.vti"), (20, None, "w/latest.vti")]
 
 
 def test_a_file_at_the_new_place_of_a_link_is_another_one(tmp_path, processed):

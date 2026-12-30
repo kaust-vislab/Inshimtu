@@ -103,7 +103,10 @@ Files that are there at the stop are still processed (if the directory cannot be
 there once it can); what is written again after that does not count. The run waits for those that are not whole
 yet, and for those that were deleted when their turn came, until none has become whole for `--drain-timeout`
 seconds (60 more than `--settle`, without the time that a look at a slow file system takes); each one left then
-is named and the exit status is 1. A new file is run as soon as it is whole, so a step may come before an
+is named and the exit status is 1. It also waits for a processed file that is not there any more but has a further
+signal (see `input.output_ready_signal` below): that may be a late one, and the file was deleted, or the file was
+written again and NFS does not show it yet. If it does not come back, that is only a warning: the exit status
+stays 0. A new file is run as soon as it is whole, so a step may come before an
 earlier one that took longer to write; only files found whole at the same time are in step order, after those
 that had changed when their turn came.
 
@@ -140,8 +143,8 @@ file in the directory, and if it matches, `replace_formatstr` makes of it the pa
 is the first group). The regex should cover the whole path: what it does not match is left out of the result.
 A file may have more than one signal: the first one for a writing counts, and the others say nothing new. If the
 file is then written again, one of them has to be written again, or a further one (`step_1.ok` after `step_0.ok`,
-say). If the regex of `--files` finds the step only in the signals' names, it is the highest one there: delete those
-of an earlier run before the simulation starts again.
+say). If the regex of `--files` finds the step only in the signals' names, it is that of the signal for this writing
+(of more than one, the highest). A signal given with `--initial` stands for its file, and tells its step, too.
 `input.watch.files_regex` has to match the names of the markers: else each file waits for its marker until the end.
 
 `--verbosity LEVEL` says more or less, with the C++ version's levels: `trace`, `debug`, `info`, `warning`
@@ -244,7 +247,8 @@ line or in the `--config` file.
   On NFS (version 3, between two nodes) only the look for new files was tested: it saw what was written
   before. That is not so if it is mounted with `nocto` or a long `actimeo`. Of the pieces of a `.pvti` file,
   NFS may show a writing up to a minute late: one just before the stop may be missed, unless the file is the
-  last one processed.
+  last one processed. With `--marker`, so may a file that is deleted and written anew just before the stop, if NFS
+  shows its marker first.
 - One process only: a run with several MPI ranks stops at the start. They come in a later step.
 - A script cannot have the name of a Python module that is loaded, such as `json.py`,
   `signal.py` or `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which

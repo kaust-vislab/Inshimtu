@@ -307,6 +307,31 @@ def test_a_file_that_was_given_does_not_need_its_first_marker(tmp_path, follow):
 
 
 @needs_vtk
+def test_the_first_marker_of_a_file_that_was_given_says_nothing_new(tmp_path, follow):
+    """Also if there is an older one, of the writing before."""
+    a, ok = tmp_path / "s_1.txt", tmp_path / "s_1.txt.ok"
+    write(ok, at=100)
+    write(a, at=200)
+    _, look = follow(given=[str(a)])
+    write(ok, at=200)
+    assert look() == []
+    write(ok, at=300)
+    assert [look(), look()] == [["s_1.txt"], []]
+
+
+@needs_vtk
+def test_two_files_that_were_given_with_one_marker(tmp_path):
+    a, b, ok = (tmp_path / n for n in ("s_1.a", "s_1.b", "1.ok"))
+    write(a, at=100)
+    write(b, at=100)
+    w = Watch(str(tmp_path), STEP, given=[str(a), str(b)], markers=Template("{dir}/{step}.ok"), clock=lambda: 0)
+    write(ok, at=100)
+    assert w.scan() == []
+    write(ok, at=200)
+    assert [i.path for i in w.scan()] == [str(a), str(b)] and w.scan() == []
+
+
+@needs_vtk
 def test_one_file_written_over_with_another_signal_for_each_step(tmp_path):
     m = Signals(re.compile(r"(.*)/step_\d+\.ok"), "$1/latest.txt")
     w = Watch(str(tmp_path), re.compile(".*"), markers=m, clock=lambda: 0)
@@ -425,8 +450,60 @@ def test_the_step_is_that_of_the_last_signal():
         for there in (["/o/latest.txt", *signals], [*signals, "/o/latest.txt"]):      # (that matches --files, too)
             assert split(m, *there, pattern=re.compile(r"step_(\d+)\.ok|latest\.txt"))[0] == [("/o/latest.txt", n - 1)]
     m = Signals(re.compile(r"(.*)/.*\.ok"), "$1/t0.5.txt")    # (a time of its own stays)
-    files, _ = m.split([match("/o/7.ok", re.compile(r"(\d+)\.ok"))], re.compile(r"t(?P<time>.*)\.txt"))
+    pattern = re.compile(r"(\d+)\.ok|t(?P<time>.*)\.txt")
+    files, _ = m.split([match("/o/7.ok", pattern)], pattern)
     assert [(i.step, i.time) for i in files] == [(7, 0.5)]
+
+
+@needs_vtk
+def test_the_step_is_that_of_the_new_signal(tmp_path):
+    """Not that of a higher one which an earlier run left: each writing ran as that step, and replaced its output."""
+    step = re.compile(r"step_(\d+)(?:_t(?P<time>\d+))?\.ok")
+    m = Signals(re.compile(r"(.*)/step_.*\.ok"), "$1/latest.txt")
+    write(tmp_path / "latest.txt", at=100)
+    for n in (6, 10):
+        write(tmp_path / f"step_{n}_t{n}.ok", at=100)
+    w = Watch(str(tmp_path), step, markers=m, clock=lambda: 0)
+    for t, new, given in ((200, [5], 5), (300, [6], 6), (400, [7, 8], 8)):
+        write(tmp_path / "latest.txt", f"{t}\n", at=t)
+        for n in new:
+            write(tmp_path / f"step_{n}_t{n}.ok", at=t)
+        assert [(i.step, i.time) for i in w.scan()] == [(given, given)]
+        assert w.scan() == []
+        assert [(i.step, i.time) for i in marked(str(tmp_path), step, m)[0]] == [(given, given)]
+
+
+@needs_vtk
+def test_files_are_in_the_order_of_their_new_signals(tmp_path):
+    step = re.compile(r"[ab]_(\d+)\.ok")
+    write(tmp_path / "a_9.ok", at=100)
+    w = Watch(str(tmp_path), step, markers=Signals(re.compile(r"(.*/[ab])_.*\.ok"), "$1.txt"), clock=lambda: 0)
+    for name in ("a.txt", "a_2.ok", "b.txt", "b_5.ok"):
+        write(tmp_path / name, at=200)
+    assert [(os.path.basename(i.path), i.step) for i in w.scan()] == [("a.txt", 2), ("b.txt", 5)]
+
+
+@needs_vtk
+def test_the_work_for_a_writing_does_not_grow_with_the_signals_before_it(tmp_path, monkeypatch):
+    """One file and a signal for each step, of which the simulation keeps the last two: each writing went
+    through all the signals there had been."""
+    looks, unmarked = [], watch.unmarked
+    monkeypatch.setattr(watch, "unmarked", lambda markers, *a, **k: looks.append(len(markers)) or unmarked(
+        markers, *a, **k))
+    w = Watch(str(tmp_path), re.compile(".*"), markers=Signals(re.compile(r"(.*)/step_\d+\.ok"), "$1/latest.txt"),
+              clock=lambda: 0)
+    work = []
+    for n in range(1, 41):
+        write(tmp_path / "latest.txt", f"{n}\n", at=100 * n)
+        write(tmp_path / f"step_{n}.ok", at=100 * n)
+        (tmp_path / f"step_{n - 2}.ok").unlink(missing_ok=True)
+        del looks[:]
+        assert [len(w.scan()), len(w.scan())] == [1, 0]
+        work.append(sum(looks))
+    assert max(work) == max(work[:5])
+    write(tmp_path / "step_1.ok", at=100)                    # (one that comes back as it was is still an old one)
+    os.utime(tmp_path / "latest.txt", (4000.5, 4000.5))
+    assert w.scan() == []
 
 
 @needs_vtk
@@ -669,6 +746,114 @@ def test_a_file_that_comes_after_the_stop_does_not_count_for_an_old_marker(tmp_p
     write(tmp_path / "a")
     write(tmp_path / "b")
     assert w.scan(last=True) == [] and list(w.waiting) == [str(tmp_path / "c")]
+
+
+@pytest.fixture
+def hidden(monkeypatch):
+    """The paths of files that NFS does not show yet."""
+    paths, there, identity = set(), watch.there, watch.identity
+    monkeypatch.setattr(watch, "there", lambda *how: [i for i in there(*how) if i.path not in paths])
+    monkeypatch.setattr(watch, "identity", lambda path, **how: None if path in paths else identity(path, **how))
+    return paths
+
+
+@needs_vtk
+@pytest.mark.parametrize("other", [False, True])
+def test_a_known_file_that_is_not_there_at_the_stop_but_its_new_signal_is(tmp_path, hidden, other):
+    """NFS may show the one before the other: the last writing was lost without a word."""
+    a, first, new = tmp_path / "s_1.txt", tmp_path / "s_1.txt.ok1", tmp_path / f"s_1.txt.ok{1 + other}"
+    for back in ("written again\n", "as it was", "not"):
+        write(a, at=100)
+        new.unlink(missing_ok=True)
+        write(first, at=100)
+        w = Watch(str(tmp_path), STEP, given=[str(a)], markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"),
+                  clock=lambda: 0)
+        assert w.scan() == []
+        hidden.add(str(a))
+        write(new, at=200)
+        for _ in range(2):
+            assert w.scan(last=True) == [] and list(w.waiting) == [str(a)] and w.gone == []
+        assert w.unsure == ({str(a)} if other else set())    # (it may be a late one, of the first writing)
+        if back == "not":
+            break
+        hidden.clear()
+        if back != "as it was":
+            write(a, back, at=200)
+        # (another signal for the same writing says nothing new)
+        assert len(w.scan(last=True)) == (back != "as it was" or not other) and w.waiting == {}
+        write(a, "later\n", at=300)
+        write(new, at=300)
+        assert w.scan(last=True) == [] and w.waiting == {}    # (that one does not count)
+    hidden.clear()
+    write(a, "half", at=300)
+    assert w.scan(last=True) == [] and list(w.waiting) == [str(a)] and not w.unsure       # (now it is clear)
+
+
+@needs_vtk
+def test_a_known_file_that_was_deleted_is_not_waited_for_at_the_stop(tmp_path, follow):
+    """Its marker is that of the writing that was processed."""
+    w, look = follow()
+    for n in ("s_1.txt", "s_1.txt.ok"):
+        write(tmp_path / n, at=100)
+    assert look() == ["s_1.txt"]
+    os.unlink(tmp_path / "s_1.txt")
+    assert look(last=True) == [] and w.waiting == {}
+
+
+@needs_vtk
+@pytest.mark.parametrize("marker", ["{dir}/{stem}.ok", "{dir}/{stem}"])
+def test_a_file_that_was_renamed_is_not_waited_for_at_the_stop(tmp_path, marker):
+    """The marker of its last name may be that of its first one, too."""
+    w = Watch(str(tmp_path), re.compile(".*"), markers=Template(marker), clock=lambda: 0)
+    for look in ({}, {"last": True}):
+        write(tmp_path / "s_1.txt.tmp", at=100)
+        w = Watch(str(tmp_path), re.compile(".*"), markers=Template(marker), clock=lambda: 0)
+        os.rename(tmp_path / "s_1.txt.tmp", tmp_path / "s_1.txt")
+        write(tmp_path / marker.format(dir=".", stem="s_1"))
+        assert [os.path.basename(i.path) for i in w.scan(**look)] == ["s_1.txt"]
+        assert w.scan(last=True) == [] and w.waiting == {}
+        for n in os.listdir(tmp_path):
+            (tmp_path / n).unlink()
+
+
+@needs_vtk
+def test_a_parallel_file_that_is_written_anew_at_the_stop_is_waited_for(tmp_path, monkeypatch):
+    """Its header is gone, its pieces are there, and its signal is still to come."""
+    a, piece, ok = (tmp_path / n for n in ("s_1.txt", "piece", "s_1.txt.ok"))
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(piece)])
+    for f in (a, piece, ok):
+        write(f, at=100)
+    w = Watch(str(tmp_path), STEP, given=[str(a)], markers=Signals(re.compile(r"(.*)\.ok"), "$1"), clock=lambda: 0)
+    a.unlink()
+    write(piece, "more\n", at=200)
+    assert w.scan(last=True) == [] and list(w.waiting) == [str(a)] and not w.unsure
+    write(a, "more\n", at=200)
+    write(ok, at=200)
+    assert len(w.scan(last=True)) == 1 and w.waiting == {}
+
+
+@needs_vtk
+@pytest.mark.parametrize("m", [Template("{path}.ok"), Signals(re.compile(r"(.*)\.ok"), "$1")])
+def test_a_parallel_file_that_has_other_pieces_at_the_stop_is_processed(tmp_path, monkeypatch, m):
+    """The simulation has deleted the old ones."""
+    a, old, new, ok = (tmp_path / n for n in ("s_1.txt", "old", "new", "s_1.txt.ok"))
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(p) for p in (old, new) if p.exists()])
+    for f in (a, old, ok):
+        write(f, at=100)
+    w = Watch(str(tmp_path), STEP, given=[str(a)], markers=m, clock=lambda: 0)
+    old.unlink()
+    for f in (new, a, ok):
+        write(f, "more\n", at=200)
+    assert len(w.scan(last=True)) == 1 and w.waiting == {}
+
+
+@needs_vtk
+def test_a_file_that_was_never_there_is_not_taken_for_a_deleted_one(tmp_path):
+    """It has a signal of an earlier run; the simulation writes another one, but not the file: that is a failure."""
+    write(tmp_path / "s_1.txt.ok1", at=100)
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    write(tmp_path / "s_1.txt.ok2", at=200)
+    assert w.scan(last=True) == [] and list(w.waiting) == [str(tmp_path / "s_1.txt")] and not w.unsure
 
 
 @needs_vtk

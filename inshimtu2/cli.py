@@ -174,8 +174,6 @@ def parse_args(argv=None):
         p.error("--dt must be a finite number")
     # a script that changes directory must not move them
     a.initial = [os.path.abspath(f) for f in a.initial]
-    if isinstance(a.markers, Signals):        # (one that is given stands for its file)
-        a.initial = [a.markers.file(f) or f for f in a.initial]
     a.watch = os.path.abspath(a.watch) if a.watch else None
     for n in ("done", "ready_file"):
         f, option = getattr(a, n), f"--{n.replace('_', '-')}"
@@ -337,6 +335,8 @@ def _ranks():
 def _run(a, stop):
     """Process every file; the exit status: 1 if one failed."""
     items = [match(f, a.files) or Item(f) for f in a.initial]
+    if isinstance(a.markers, Signals):        # (one that is given stands for its file, and tells its step)
+        items, _ = a.markers.split(items, a.files)
     if _ranks() > 1:                          # each would hand over the whole of every file
         raise SetupError("only one MPI process is supported so far: start it without mpirun")
     watch, watched, unmarked = None, [], {}
@@ -350,7 +350,7 @@ def _run(a, stop):
             else:                             # (what comes while --initial is processed is new)
                 # (the done file first: one that is written while the directory is listed is new)
                 ending = Ending(done=a.done, pid=a.pid, idle=a.idle)
-                watch = Watch(a.watch, a.files, given=a.initial, settle=a.settle, markers=a.markers)
+                watch = Watch(a.watch, a.files, given=[i.path for i in items], settle=a.settle, markers=a.markers)
                 if a.ready_file and os.path.lexists(a.ready_file):
                     raise SetupError(f"--ready-file: {a.ready_file} is there already (from an earlier run?)")
         except OSError as e:

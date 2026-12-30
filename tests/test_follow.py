@@ -228,7 +228,7 @@ class Script:
 
     def __init__(self, *looks):
         self.looks, self.waiting, self.gone, self.lasts = list(looks), {}, [], []
-        self.owed, self.fresh = set(), []
+        self.owed, self.unsure, self.fresh = set(), set(), []
 
     def scan(self, *, last=False, fresh=True):
         self.lasts.append(last)
@@ -279,7 +279,8 @@ def test_the_time_between_two_looks():
 
 def test_the_stop_does_not_wait_for_the_next_look():
     clock, looks = Clock(), []
-    w = SimpleNamespace(directory="", waiting={}, gone=[], owed={}, scan=lambda **k: looks.append(clock.now) or [])
+    w = SimpleNamespace(directory="", waiting={}, unsure=set(), gone=[], owed={},
+                        scan=lambda **k: looks.append(clock.now) or [])
     ending = SimpleNamespace(reason=lambda w, **_: "enough" if clock.now >= 642.5 else None)
     follow(w, ending, lambda _: None, lambda *_: None, clock, poll=500, clock=clock)
     assert looks == [100, 600, 643]
@@ -296,7 +297,8 @@ def test_one_look_that_fails_does_not_end_the_run(poll):
             raise OSError(5, "Input/output error")
         return []
     said = []
-    w = SimpleNamespace(directory="/out", waiting={}, gone=[], owed={}, scan=scan, found_at=None, listed_at=None)
+    w = SimpleNamespace(directory="/out", waiting={}, unsure=set(), gone=[], owed={}, scan=scan,
+                        found_at=None, listed_at=None)
     follow(w, Ending(idle=poll / 2, clock=clock), lambda _: None, lambda m, *_: said.append(m), clock, poll=poll,
            clock=clock)
     assert looks[:4] == [100, 100 + poll, 100 + 2 * poll, 100 + 3 * poll]
@@ -336,6 +338,17 @@ def test_why_a_file_is_waited_for_is_said_once():
 def test_the_wait_ends_and_names_what_is_not_whole():
     processed, _, left = go(Script(([], {"c": "it is cut"})), 1)
     assert processed == [] and left == {"c": "it is cut"}
+
+
+def test_a_processed_file_that_may_only_have_been_deleted_is_no_failure():
+    """A script deletes what was processed, then a second signal for it comes: waited for, and named."""
+    for signal_after, looks in ((None, 7), (1, 2)):
+        w = Script(([], {"a": "it is not there", "b": "it is not there", "c": "it is cut"}))
+        w.unsure = {"a", "b", "d"}
+        _, said, left = go(w, 1 if signal_after is None else 9, signal_after=signal_after)
+        assert left == {"c": "it is cut"} and said[-1].startswith("deleted since, or written again")
+        assert said[-1].endswith(": a to b, 2 files") and len(said) == 2
+        assert len(w.lasts) == looks
 
 
 def test_a_file_that_was_whole_and_is_gone_is_waited_for_too():

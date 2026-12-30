@@ -127,7 +127,7 @@ def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=tim
     then, for which it waits until ``drain`` seconds pass without one that has become
     whole. After a signal (``stop``) it does not wait. Returns what was not processed:
     path -> why. (A file that went away before it was whole is only said; one that was
-    found whole counts.)"""
+    found whole counts; one that may only have been deleted since it was processed is said, too.)"""
     failure = None
     reason = None
     said = {}                                 # why a file is waited for, as last said
@@ -188,5 +188,8 @@ def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=tim
         if left and stop.by and not reason.endswith(stop.by):
             say(f"signal {stop.by}: not waiting any longer")
         if not left or stop.by or clock() - since >= drain:
-            return left
+            if gone := sorted(watch.unsure & left.keys()):
+                say("deleted since, or written again and that not processed (there is a new signal, but not the file): "
+                    + gone[0] + (f" to {gone[-1]}, {len(gone)} files" if len(gone) > 1 else ""), "warning")
+            return {path: why for path, why in left.items() if path not in gone}
         stop.sleep(min(poll, 1))              # (a wait of ``drain`` seconds needs its looks)

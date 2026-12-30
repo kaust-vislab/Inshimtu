@@ -4,7 +4,7 @@ import os
 import re
 import string
 
-from .watch import Item, identity, match
+from .watch import Item, identity, in_order, match
 
 
 @functools.lru_cache(maxsize=1000)
@@ -68,6 +68,9 @@ class Template:
         markers = {m for its in of.values() for m in its}
         return [i for i in items if i.path not in markers], of
 
+    def item(self, path, markers, pattern):
+        return match(path, pattern)
+
 
 class Signals:
     """The C++ version's input.output_ready_signal: a file in the directory whose path matches ``regex``
@@ -105,19 +108,22 @@ class Signals:
 
     def split(self, items, pattern):
         _real.cache_clear()                   # (a link may have been moved since the last look)
-        files, signals = {}, {}
+        of = {}
         for i in items:
             path = self.file(i.path)
-            if path:
-                signals.setdefault(path, []).append(i.path)
-                item = match(path, pattern) or Item(path)
-                if not item.named:            # (then the signal tells the step)
-                    item = Item(path, i.step, i.time if item.time is None else item.time)
-                if item.named or path not in files:          # (of more than one signal the last step)
-                    files[path] = item
-            elif path is None:
-                files.setdefault(i.path, i)
-        return list(files.values()), {path: tuple(sorted(signals.get(path, ()))) for path in files}
+            if path != "":
+                of.setdefault(path or i.path, []).extend([i.path] if path else [])
+        return [self.item(path, its, pattern) for path, its in of.items()], {
+            path: tuple(sorted(its)) for path, its in of.items()}
+
+    def item(self, path, signals, pattern):
+        """The file's Item. If its name has no step, that of the last of these signals counts."""
+        item = match(path, pattern) or Item(path)
+        its = in_order(filter(None, (match(s, pattern) for s in signals)))
+        if its and not item.named:
+            by = ([i for i in its if i.named] or its[:1])[-1]
+            item = Item(path, by.step, by.time if item.time is None else item.time)
+        return item
 
 
 def _form(text, groups):

@@ -114,9 +114,19 @@ def unmarked(markers, state=None, used=None, why=None):
 def marked(directory, pattern, markers):
     """As there(), without the files that have no marker; and those: path -> why."""
     files, of = markers.split(there(directory, pattern), pattern)
-    why = {i.path: unmarked({m: identity(m) for m in of[i.path]}, _state(i.path), why=markers.none)
-           for i in files}
-    return in_order(i for i in files if not why[i.path]), {path: w for path, w in why.items() if w}
+    whole, not_whole = [], {}
+    for path in (i.path for i in files):
+        marks, state = {m: identity(m) for m in of[path]}, _state(path)
+        if why := unmarked(marks, state, why=markers.none):
+            not_whole[path] = why
+        else:
+            whole.append(markers.item(path, _own(marks, state), pattern))
+    return in_order(whole), not_whole
+
+
+def _own(marks, state, used=None):
+    """The markers that are for the file as it is."""
+    return {m for m, s in marks.items() if not unmarked({m: s}, state, used)}
 
 
 class Watch:
@@ -151,18 +161,18 @@ class Watch:
         # not here, unless it was given: then the first one says nothing new): if the file is written after this
         # look, its marker is a new one. Then path -> the identities of the file and its pieces; the file that was
         # given last is the last one here.
-        self._used = dict.fromkeys(given, {})
+        self._used = {f: {} for f in given}
         self._used.update((f, now) for f in self._marker if (now := self._marks(f, strict=True)))
         self._known = {i.path: {i.path: identity(i.path, strict=True)} for i in listed if i.path not in among}
         # there already, in step order (a signal may name a file that is not)
         self.skipped = [f for f, state in self._known.items() if state[f] or not self._marker.get(f)]
         self._known.update((f, {f: identity(f)}) for f in given[:-self.PIECES_OF])
         self._known.update((f, _state(f)) for f in given[-self.PIECES_OF:])
-        # Of a file with more than one marker, those that are not of its last writing. When they are written for that,
+        # Of a file with more than one marker, those of its last writing. When another one is written for that,
         # too, that says nothing new. (If all are older than a file there at the start, the first new one counts.)
-        self._behind = {f: old for f, now in self._used.items() if now
-                        and (old := self._old(now, self._known.get(f))) and (f in among or len(old) < len(now))}
-        self._before = {}             # the self._used of the files given, as they were before that
+        self._own = {f: _own(now, self._known.get(f)) or (set() if f in among else set(now))
+                     for f, now in self._used.items()}
+        self._before = {}             # what giving a file changed in its self._used, as it was before that
         self._last = None             # after scan(last=True): the only files that count
         self._coming = set()          # or those whose marker was there without them, for the first time
         self._final = set()           # and those of which no later writing counts
@@ -174,6 +184,7 @@ class Watch:
         self._new = {}                # path of those found to be new, since they were last given -> identity
         self._seen = {}               # path -> the identities of its files, and since when
         self.waiting = {}             # path of a new file not given yet -> why
+        self.unsure = set()           # those of them, after scan(last=True), that may only have been deleted since
         self.gone = []                # those that waited at the look before and are no longer there
         self.owed = {}                # paths taken back (again) and not given since, in this order
 
@@ -208,11 +219,6 @@ class Watch:
         """The markers of a file that are there: path -> identity."""
         return {m: now for m in self._marker.get(path, ()) if (now := identity(m, **how))}
 
-    @staticmethod
-    def _old(marks, state, used=None):
-        """Those that are not for the file as it is."""
-        return {m for m, s in marks.items() if unmarked({m: s}, state, used)}
-
     def _scan(self, last, fresh):
         listed, paths = self._listed()
         self.listed_at = self._now
@@ -220,7 +226,7 @@ class Watch:
         if first := last and self._last is None:
             self._last = paths | self.owed.keys()
         self.gone = sorted(self.waiting.keys() - paths)
-        found, self.waiting = [], {}
+        found, self.waiting, self.unsure = [], {}, set()
         for item in listed:
             if item.path in self._known and item.path not in self._final:
                 try:
@@ -244,11 +250,15 @@ class Watch:
             if why:
                 self.waiting[item.path] = why
             else:
+                if self.markers:
+                    state, marks = self._seen[item.path]
+                    self._own[item.path] = own = _own(marks, state, self._used.get(item.path))
+                    item = self.markers.item(item.path, own, self.pattern)
                 found.append(item)
         if first:
             self._coming = set(self.waiting)
         turn = {path: n for n, path in enumerate(self.owed)}
-        found.sort(key=lambda i: turn.get(i.path, len(turn)))
+        found = sorted(in_order(found), key=lambda i: turn.get(i.path, len(turn)))
         for item in found:                    # (here: an error above loses none of them)
             if last:
                 self._final.add(item.path)
@@ -257,9 +267,9 @@ class Watch:
             item.found, markers = self._seen.pop(item.path)
             self._known[item.path] = item.found
             if self.markers:
-                self._before[item.path] = used = self._used.get(item.path)
-                self._used[item.path] = {**(used or {}), **markers}
-                self._behind[item.path] = self._old(self._used[item.path], item.found, used)
+                used = self._used.setdefault(item.path, {})          # (changed in place: it may be long)
+                self._before[item.path] = {m: used.get(m) for m in markers}
+                used.update(markers)
                 self._were.update(markers)    # (one may have come after the listing)
             for path in itertools.islice(reversed(self._known), self.PIECES_OF, self.PIECES_OF + 1):
                 self._known[path] = {path: self._known[path][path]}
@@ -268,11 +278,8 @@ class Watch:
     def again(self, path):
         """Take back a file that was given and has changed, or gone, before it was read: wait for it anew."""
         self._known.pop(path, None)
-        used = self._before.pop(path, None)   # (its marker counts once more, unless it is older than the file)
-        if used is None:
-            self._used.pop(path, None)
-        else:
-            self._used[path] = used
+        if path in self._before:              # (its marker counts once more, unless it is older than the file)
+            self._used[path].update(self._before.pop(path))
         self.owed[path] = None
         self.waiting[path] = "it has changed" if os.path.lexists(path) else "it went away"
 
@@ -281,27 +288,30 @@ class Watch:
         One that is gone, or cannot be looked at now, says nothing; but at the ``last``
         look, after which there is no other, OSError if it cannot. (With ``fresh`` that opens the
         files, but of the pieces only those of the file given last: there may be very many.)
-        A further marker is for the writing that was processed already."""
+        A further marker is for the writing that was processed already; but if the file is not
+        there, it may be for a new one: then OSError at the ``last`` look, too (see ``unsure``)."""
         newest = path == next(reversed(self._known))
         fresh = fresh and last
         now, used = self._marks(path, strict=last, fresh=fresh), self._used.get(path)
-        behind = self._behind.get(path, set())
         # (or NFS does not show the new writing yet)
-        further = used is not None and any(s != used.get(m) for m, s in now.items())
-        states = [(identity(file, strict=last, fresh=further or fresh and (newest or file == path)), then)
+        further = {m: s for m, s in now.items() if s != (used or {}).get(m)}
+        states = [(identity(file, strict=last, fresh=bool(further) or fresh and (newest or file == path)), then)
                   for file, then in self._known[path].items()]
         if any(state not in (then, None) for state, then in states):
             return True
         if used is None:
             return bool(now)
         # (one that was touched, but is older than the file, could not be looked at when that was given)
-        if not unmarked({m: s for m, s in now.items() if m in used and m not in behind}, self._known[path], used):
+        own = _own(further, self._known[path])
+        if own & self._own[path]:
             return True
         if all(state for state, _ in states):                # (else they may be for a new writing)
-            self._used[path] = {**used, **now}
-            self._behind[path] = {m for m in behind if self._used[path][m] == used[m]} | self._old(
-                {m: s for m, s in now.items() if s != used.get(m) and (m in behind or m not in used)},
-                self._known[path])
+            used.update(further)
+            self._own[path] |= own
+        elif last and further:
+            if self._known[path][path]:       # (else it was not there before either)
+                self.unsure.add(path)
+            raise FileNotFoundError(errno.ENOENT, "it has a new signal, but it is not there, or a piece of it")
         return False
 
     def _not_yet(self, path):
