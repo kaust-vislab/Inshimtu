@@ -266,6 +266,43 @@ def test_what_is_there_at_the_stop_is_still_processed():
     assert w.lasts == [False, True, True, True]
 
 
+def test_the_time_between_two_looks():
+    """After the stop at most a second: else there may be too few of them in the wait."""
+    for poll, times in ((0.25, [100, 100.25, 100.5, 100.5, 100.75]), (30, [100, 130, 160, 160, 161])):
+        w, clock, looks = Script(*[([], {"c": "cut"})] * 4, ([], {})), Clock(), []
+        scan = w.scan
+        w.scan = lambda looks=looks, scan=scan, clock=clock, **k: looks.append(clock.now) or scan(**k)
+        ending = SimpleNamespace(reason=lambda w, **_: "enough" if len(w.lasts) == 3 else None)
+        follow(w, ending, lambda _: None, lambda *_: None, clock, poll=poll, drain=5.0, clock=clock)
+        assert looks == times
+
+
+def test_the_stop_does_not_wait_for_the_next_look():
+    clock, looks = Clock(), []
+    w = SimpleNamespace(directory="", waiting={}, gone=[], owed={}, scan=lambda **k: looks.append(clock.now) or [])
+    ending = SimpleNamespace(reason=lambda w, **_: "enough" if clock.now >= 642.5 else None)
+    follow(w, ending, lambda _: None, lambda *_: None, clock, poll=500, clock=clock)
+    assert looks == [100, 600, 643]
+
+
+@pytest.mark.parametrize("poll", [30, 1])
+def test_one_look_that_fails_does_not_end_the_run(poll):
+    """However long it is to the next one: --idle needs two."""
+    clock, looks = Clock(), []
+
+    def scan(**_):
+        looks.append(clock.now)
+        if len(looks) in (1, 3, 4):
+            raise OSError(5, "Input/output error")
+        return []
+    said = []
+    w = SimpleNamespace(directory="/out", waiting={}, gone=[], owed={}, scan=scan, found_at=None, listed_at=None)
+    follow(w, Ending(idle=poll / 2, clock=clock), lambda _: None, lambda m, *_: said.append(m), clock, poll=poll,
+           clock=clock)
+    assert looks[:4] == [100, 100 + poll, 100 + 2 * poll, 100 + 3 * poll]
+    assert f"stopping: the directory could not be listed for {poll / 2:g} s" in said
+
+
 def test_after_a_signal_the_files_are_not_opened():
     """There may be very many, and little time: the job ends."""
     looks = [([Item("a")], {}), ([], {"c": "cut"}), ([], {})]

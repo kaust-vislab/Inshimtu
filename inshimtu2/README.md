@@ -18,7 +18,7 @@ version in `source/` stays the one to use; its README is [the one at the top](..
 - `reader.py`: reads `.vti`, `.pvti`, `.vtr` and `.pvtr` files with VTK's own readers.
   It also tells what a file that is still being written lacks: its last tag, or a piece.
 - `watch.py`: finds the new files in a directory, and those written again, each once it is whole: its
-  content lacks nothing, and it has stayed the same for a second.
+  content lacks nothing, and it has stayed the same for a while.
 - `follow.py`: follows a directory with that until the simulation is done.
 - `config.py`: reads the C++ version's JSON configuration files.
 - `cli.py`: the command line. It processes the files given and those already in a directory, or
@@ -50,10 +50,25 @@ A file in `--watch` that is written again after it was processed is processed ag
 the same step if its name has one, else as the next one: so a simulation may write each step over the one
 before. Written again means that it was written, touched, replaced or changed in any other way that the file
 system notes, such as new access rights or a hard link added or removed: a `chmod -R` of the directory during a
-run has all of it processed again. For a
-`.pvti` or `.pvtr` file that holds for its pieces, too, in the last 100 files processed; for older ones only
-the header is looked at. Writings that follow each other faster than a file is found whole (it has to stay the
-same for a second) or processed count as one: the last of them is seen, if only at the end of the run.
+run has all of it processed again. For a `.pvti` or `.pvtr` file that holds for its pieces, too, in the last
+100 files processed; for older ones only the header is looked at. Writings that follow each other faster than
+a file is found whole or processed count as one: the last of them is seen, if only at the end of the run.
+
+A file is whole once it lacks nothing that its content tells (a VTK file its last tag, a parallel one a piece)
+and has stayed the same for `--settle` seconds (default 1; one more where the file system keeps times in whole
+seconds, as Lustre does). Most other formats do not show whether they are complete, nor does a file that is
+written in place over an older one without emptying it first. So if the simulation may pause for longer while it
+writes a file, on a busy file system say, give more. `--poll` is the time between two looks at `--watch`
+(default 1 second; the C++ version's was 2). A file has to be the same at two looks at least, so with a long
+`--poll` it is processed later. `--done` and `--pid` are still looked at each second, `--idle` only after a look.
+
+`--policy` says which files in `--watch` to process, if the scripts cannot keep up with the simulation or need
+not see all: `all`; `latest`, of those that are whole at the same look only the last one in step order (if that
+one cannot be processed, the one before it); or `every:N`, the first file and then each Nth (of the files as
+they become whole, not of the step numbers; if one of these fails, no other takes its place). A file that is
+skipped is no failure. Files without a step in the name are numbered before any are skipped, so there are gaps
+in the numbers; one that changed when its turn came keeps its number, unless a file with that step in its name
+has come since. The files of `--initial` are all processed.
 
 The run stops when the `--done`
 file appears or is touched, when the process `--pid` (on the same computer) has ended, or when no new
@@ -65,10 +80,10 @@ also stops if the directory cannot be listed for `--idle` seconds.
 Files that are there at the stop are still processed (if the directory cannot be listed then, those that are
 there once it can); what is written again after that does not count. The run waits for those that are not
 whole yet, and for those that were deleted when their turn came, until none has become whole for
-`--drain-timeout` seconds (60, without the time that a look at a slow file system takes); each one left then
-is named and the exit status is 1. A new file is run as soon as it is whole, so a step may come before an
-earlier one that took longer to write; only files found whole at the same time are in step order, after those
-that had changed when their turn came.
+`--drain-timeout` seconds (60 more than `--settle`, without the time that a look at a slow file system takes);
+each one left then is named and the exit status is 1. A new file is run as soon as it is whole, so a step may
+come before an earlier one that took longer to write; only files found whole at the same time are in step order,
+after those that had changed when their turn came.
 
 SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is being processed, with
 Catalyst closed as usual: a script can still write its last output. The first file that was not processed
@@ -181,15 +196,15 @@ line or in the `--config` file.
 - A file that is deleted before it is whole, or before its turn comes, and does not come back, is not processed.
   In the first case a warning names it, in the second the run ends with status 1. A file that comes and goes
   between two looks, or while a script runs, is not noticed.
-- A simulation that writes a `.pvti` file and its pieces over those of the step before should take less than a
-  second from one of them to the next. Else a step is also processed with some of the pieces still old, and
-  again when they are new; if the name has no step, each of these gets a number.
+- A simulation that writes a `.pvti` file and its pieces over those of the step before should take less than
+  `--settle` seconds from one of them to the next. Else a step is also processed with some of the pieces still
+  old, and again when they are new; if the name has no step, each of these gets a number.
 - The scripts must not write files that match `--files` into `--watch`: they would be processed, too, and the
   run might never end. (Without `--files` every file matches.)
 - Give each run of a simulation an empty directory. If it writes over the files of an earlier run, and a `.pvti`
-  file more than a second before one of its pieces, the step is processed with the old piece, which is whole and
-  does not change, and once more when the new one is there. Of a `.pvti` file that was there at the start, and is
-  not written again itself, new pieces are not noticed.
+  file more than `--settle` seconds before one of its pieces, the step is processed with the old piece, which is
+  whole and does not change, and once more when the new one is there. Of a `.pvti` file that was there at the
+  start, and is not written again itself, new pieces are not noticed.
 - The simulation may run on another node if the directory is on Lustre or NFS. On Lustre, a run on one compute
   node followed a writer on another: each file was processed once, whole, 2 to 5 seconds after it was closed.
   On NFS (version 3, between two nodes) only the look for new files was tested: it saw what was written

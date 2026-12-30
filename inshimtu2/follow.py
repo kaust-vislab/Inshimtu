@@ -1,6 +1,7 @@
 """Follow a directory until the simulation that writes into it is done."""
 import contextlib
 import errno
+import math
 import os
 import signal
 import stat
@@ -8,8 +9,6 @@ import time
 
 from .catalyst_driver import SetupError
 from .watch import identity
-
-POLL = 1.0                                    # seconds between two looks
 
 
 class Stop:
@@ -90,11 +89,14 @@ class Ending:
 
     def reason(self, watch, listed=True):
         """Why to stop now, as text, or None. ``listed``: whether the last look
-        at the directory worked; if not, it does not count as "no new file"."""
+        at the directory worked; if not, it does not count as "no new file".
+        None: there was no look since it was asked last."""
         if self.done and _written(self.done) not in (self._done, None):
             return f"the done file {self.done} was written"
         if self.pid and not _runs(self._stat):
             return f"process {self.pid} has ended"
+        if listed is None:
+            return None
         if listed:
             self._failing = None
         elif self._failing is None:
@@ -119,12 +121,13 @@ def _runs(stat):
     return fields[0] not in (b"Z", b"X") or int(fields[17]) > 1
 
 
-def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotonic):
-    """Give ``process`` the new files, as lists of Items, until ``ending`` says
-    stop; then those that are there by then, for which it waits until ``drain``
-    seconds pass without one that has become whole. After a signal (``stop``) it
-    does not wait. Returns what was not processed: path -> why. (A file that went away
-    before it was whole is only said; one that was found whole counts.)"""
+def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=time.monotonic):
+    """Look every ``poll`` seconds, and give ``process`` the new files, as lists of Items,
+    until ``ending`` says stop (it is asked each second, too); then those that are there by
+    then, for which it waits until ``drain`` seconds pass without one that has become
+    whole. After a signal (``stop``) it does not wait. Returns what was not processed:
+    path -> why. (A file that went away before it was whole is only said; one that was
+    found whole counts.)"""
     failure = None
     reason = None
     said = {}                                 # why a file is waited for, as last said
@@ -155,9 +158,13 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
             failure = None
             looked(items)
             process(items)
-        reason = f"signal {stop.by}" if stop.by else ending.reason(watch, listed=failure is None)
-        if reason is None:
-            stop.sleep(POLL)
+        parts = max(1, math.ceil(poll))       # (a long ``poll`` does not hold up the stop)
+        for n in range(parts):
+            listed = None if n else failure is None
+            reason = f"signal {stop.by}" if stop.by else ending.reason(watch, listed=listed)
+            if reason:
+                break
+            stop.sleep(poll / parts)
     say(f"stopping: {reason}")
     since, failed = clock(), False
     while True:
@@ -182,4 +189,4 @@ def follow(watch, ending, process, say, stop, *, drain=60.0, clock=time.monotoni
             say(f"signal {stop.by}: not waiting any longer")
         if not left or stop.by or clock() - since >= drain:
             return left
-        stop.sleep(POLL)
+        stop.sleep(min(poll, 1))              # (a wait of ``drain`` seconds needs its looks)

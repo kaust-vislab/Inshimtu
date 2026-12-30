@@ -17,6 +17,9 @@ class Item:
     time: float | None = None
     found: dict = field(default_factory=dict)       # its files, as they were when found to be whole
 
+    def __post_init__(self):
+        self.named = self.step is not None          # (else it gets a number, later)
+
 
 def match(path, pattern):
     """The Item for a file whose whole name matches, else None."""

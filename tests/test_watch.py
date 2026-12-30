@@ -476,6 +476,18 @@ def test_a_file_that_does_not_tell_has_to_stay_the_same_for_a_while(tmp_path, fo
     assert look(0.2) == ["s_1.txt"]
 
 
+@pytest.mark.parametrize("settle, looks", [(0, 1), (3.5, 4)])
+def test_how_long_a_file_has_to_stay_the_same(tmp_path, settle, looks):
+    """At least from one look to the next."""
+    clock = Clock()
+    w = Watch(str(tmp_path), re.compile(".*"), settle=settle, clock=clock)
+    text(tmp_path / "a")
+    for _ in range(looks):
+        assert w.scan() == []
+        clock.now += 1
+    assert len(w.scan()) == 1
+
+
 def test_a_vtk_file_waits_for_its_last_tag_and_its_pieces(tmp_path, follow):
     from test_reader import halves
     w, look = follow(r"s\.pvti")
