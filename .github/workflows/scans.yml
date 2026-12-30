@@ -36,7 +36,8 @@ jobs:
           curl -fsSL -o gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
           echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf gitleaks.tar.gz gitleaks
-      # (--redact: this log is public. -m: what a merge itself changed. --text: files that git takes for binary, too)
+      # (--redact: this log is public. -m: what a merge itself changed. --text: files that git takes for binary, too.
+      # --no-renames: a renamed file is read again, as gitleaks may have passed over its old name)
       - name: Scan
         shell: bash
         run: |
@@ -47,7 +48,7 @@ jobs:
           printf '#!/bin/sh\n"%s" "$@" || { rc=$?; echo "git failed: $rc" | tee -a "%s" >&2; exit $rc; }\n' \
             "$(command -v git)" "$failed" > "$RUNNER_TEMP/bin/git"
           chmod +x "$RUNNER_TEMP/bin/git"
-          PATH="$RUNNER_TEMP/bin:$PATH" "$RUNNER_TEMP/gitleaks" git --redact --ignore-gitleaks-allow --verbose --no-banner --no-color --log-opts="--full-history --all -m --text" . 2>&1 | tee "$log"
+          PATH="$RUNNER_TEMP/bin:$PATH" "$RUNNER_TEMP/gitleaks" git --redact --ignore-gitleaks-allow --verbose --no-banner --no-color --log-opts="--full-history --all -m --text --no-renames" . 2>&1 | tee "$log"
           git log --all --format=%B | "$RUNNER_TEMP/gitleaks" stdin --redact --ignore-gitleaks-allow --verbose --no-banner --no-color 2>&1 | tee -a "$log"
           if [ -e "$failed" ] || grep -E ' ERR | INF 0 commits scanned' "$log"; then exit 1; fi
 

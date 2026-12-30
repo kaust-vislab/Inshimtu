@@ -16,8 +16,13 @@ version in `source/` stays the one to use; its README is [the one at the top](..
   (`paraview.catalyst.get_args()`). Start Python with `pvbatch --sym`: ParaView then runs as
   it did under the C++ version. With `pvpython` a script's render window opens on the screen.
 - `reader.py`: reads `.vti`, `.pvti`, `.vtr` and `.pvtr` files with VTK's own readers.
-- `cli.py`: the command line. It processes the files given and those already in a directory;
-  following a directory comes in the next steps.
+  It also tells what a file that is still being written lacks: its last tag, or a piece.
+- `watch.py`: finds the new files in a directory, each once it is whole: its content lacks nothing,
+  and it has stayed the same for a second.
+- `follow.py`: follows a directory with that until the simulation is done.
+- `config.py`: reads the C++ version's JSON configuration files.
+- `cli.py`: the command line. It processes the files given and those already in a directory, or
+  follows the directory.
 
 ## Running it
 
@@ -27,20 +32,107 @@ pvbatch --sym run_inshimtu2.py --initial a.vti b.vti --scripts pipeline.py \
     --variables u,v --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
 pvbatch --sym run_inshimtu2.py --watch out --files 's_(\d+)\.pvti' --replay --scripts pipeline.py \
     --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
+pvbatch --sym run_inshimtu2.py --watch out --files 's_(\d+)\.pvti' --done finished --scripts pipeline.py \
+    --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst
 ```
+
+The last one follows a simulation: start it first, and `touch finished` when the simulation has ended.
 
 Options that the C++ version had keep their names; those not in `--help` come in later steps.
 The files of `--initial` come first, in the order given; those in `--watch` follow in step
-order. Each file is processed once. The exit status is 0 only if every file was processed.
+order. Each file is processed once.
+
+With `--replay` the files that are in `--watch` already are processed, and no others. Without it only new
+ones are: those there at the start count once they are written again. A warning names them, so start
+the run before the simulation writes, or give them with `--initial`. The run stops when the `--done`
+file appears or is touched, when the process `--pid` (on the same computer) has ended, or when no new
+file has come for `--idle` seconds, whichever is first. `--idle` counts from the first new file: if the
+simulation may fail before it writes one, give `--pid` or `--done` too, or the run never stops. Time in which
+the file system hangs or the directory cannot be listed does not count as time without a new file, but the run
+also stops if the directory cannot be listed for `--idle` seconds.
+Files that are there at the stop are still processed (if the directory cannot be listed then, those that are
+there once it can). The run waits for those that are not whole yet, and for those that were deleted when
+their turn came, until none has become whole for `--drain-timeout` seconds (60, without the time that a look
+at a slow file system takes); each one left then is named and the exit status is 1. A new file is run as
+soon as it is whole, so a step may come before an earlier one that took longer to write; only files found
+whole at the same time are in step order.
+
+SIGTERM (`kill`, the end of a job) and Ctrl-C end a run after the step that is being processed, with
+Catalyst closed as usual: a script can still write its last output. The first file that was not processed
+is named, with the number of the others, and the exit status is then 1. A second signal, a second or more
+later, ends the run at once; a step that hangs inside VTK or ParaView needs `kill -9`. A script that sets
+its own handler for these signals takes them away. The signal has to reach the process that runs the script.
+In the ParaView that Kitware offers for download, `pvbatch` only starts that one, `pvbatch-real`: a `kill` of
+`pvbatch` does not end the run, and spoils its exit status. Use `kill $(cat ready)` on the same computer, as the
+`--ready-file` holds the right number; without that file, signal `pvbatch-real`. Ctrl-C reaches both: the run
+ends well, but the exit status there is that of the signal (130).
+Open MPI's `mpirun` does not wait for the step: it kills the run about 2 seconds after it gets a signal.
+There, touch the `--done` file to end a run well.
+
+In a job script, start the simulation only when new files are noticed (`--ready-file`), or its first
+files count as old:
+
+```
+mkdir -p out; rm -f ready finished
+pvbatch --sym run_inshimtu2.py --watch out --done finished --ready-file ready \
+    --scripts pipeline.py --catalyst_lib $PARAVIEW_INSTALL/lib/catalyst &
+until [ -e ready ]; do kill -0 $! || exit 1; sleep 1; done    # (it may have stopped with an error)
+./simulation; rc=$?; touch finished
+wait $! && exit $rc
+```
+
+`--config FILE` reads the options from a JSON file of the C++ version (`testing/configs/` has examples).
+An option on the command line replaces the one in the file, a list as a whole. Relative paths count from
+the directory where the run is started. `pipelines`, `pipeline.commands`, `input.output_ready_signal` and
+`control.delete_processed_input_files` come in later steps: a file that uses them is refused.
+
+`--verbosity LEVEL` says more or less, with the C++ version's levels: `trace`, `debug`, `info`, `warning`
+(the default), `error`, `fatal`. `info` adds what each file holds and how long it took to read it and to
+run the scripts, `debug` why a file is still waited for. The lines on the progress of the run come at
+`warning`, too, unless `--quiet` is given. Warnings and errors go to standard error.
+
+`--pause 30` waits before the first step, for ParaView to connect. Exit status: 0 if every file was
+processed that the run was to process, 1 if not, if it followed a directory without a new file (unless a
+signal ended it after files of `--initial`) or if the run could not start, 2 for a mistake on the command
+line or in the `--config` file.
 
 - **Step:** the number the group `step` of `--files` (or its first group without a name) finds
   in the file's name. A file without one gets the next number that no file has in its name, so without such
   a group the files are numbered 0, 1, 2 and so on, as in the C++ version.
+  A run that follows a directory cannot know the names to come: if the simulation writes the step
+  that a file of `--initial` without one was given, both run as that step, and the log says so.
 - **Time:** the pattern's group `time`, else step times `--dt`, else the time stored in the
   file (field data `TimeValue`, `TIME` or `time`), else the step.
 
 ## Different from the C++ version on purpose
 
+- A new file is processed as soon as it is whole. The C++ version did not look whether it was: it could
+  read one that was half written, and kept the first one back until there was a second.
+- The files written just before the done file are processed. They could be lost.
+- The done file need not be there at the start; without it the C++ version ended at once. It counts as soon as
+  it is written or touched after the start; before the C++ version's first look that was lost.
+- A new file is one that was not there at the start or has changed since, whatever its time stamp says: one
+  that is moved or copied in with an old time counts, too. `touch` is enough, and so is any other change that
+  the file system notes, such as new access rights or a hard link more or less: a `chmod -R` of the directory
+  during a run makes all its files new. One that this run has processed is not processed again.
+- In a `--config` file a value of the wrong kind is an error; the C++ version passed over most of them. So
+  is a key that is there twice; it took the first one. A key that is not known has no effect, as before,
+  but is named.
+- The lines about each step are always printed, unless `--quiet` is given. VTK's and ParaView's own
+  messages go to standard error; they went only to `everything.log`, which grew with each run, and
+  `latest_readable.log`. A `--verbosity` that does not exist is an error; it meant
+  everything, and so did leaving the option out.
+- A file that is written again while it waits for its turn, or deleted and written anew, is waited for again,
+  until it is whole.
+- Without `--files` every file in `--watch` counts; the C++ version then followed nothing.
+- Files found at the same time come in the order of their numbers, `s_9` before `s_10`; it was the order of
+  the text.
+- The done file may be in the directory that is followed, if its name does not match `--files`. The C++ version
+  then did not follow that directory.
+- A run that follows a directory and processes no new file ends with status 1: the pattern or the directory
+  is probably wrong, or the simulation failed. It was 0.
+- A directory that cannot be listed ends the run at the start, and so does a file in it that matches but
+  cannot be looked at; later both are tried again.
 - One piece of a larger image is drawn at its own place, not at the origin.
 - A bit array, a string array, an array without a name or a `/` in a name does not cost the
   whole mesh.
@@ -74,10 +166,19 @@ order. Each file is processed once. The exit status is 0 only if every file was 
 
 ## Limits
 
+- A file that is deleted before it is whole, or before its turn comes, and does not come back, is not processed.
+  In the first case a warning names it, in the second the run ends with status 1. A file that comes and goes
+  between two looks, or while a script runs, is not noticed.
+- Give each run of a simulation an empty directory. If it writes over the files of an earlier run, and a `.pvti`
+  file more than a second before one of its pieces, the old piece is taken: it is whole and does not change.
+- The simulation may run on another node if the directory is on Lustre or NFS. On Lustre, a run on one compute
+  node followed a writer on another: each file was processed once, whole, 2 to 5 seconds after it was closed.
+  On NFS (version 3, between two nodes) only the look for new files was tested: it saw what was written
+  before. That is not so if it is mounted with `nocto` or a long `actimeo`.
 - One process only: a run with several MPI ranks stops at the start. They come in a later step.
-- A script cannot have the name of a Python module that is loaded, such as `json.py` or
-  `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which
-  others are loaded (`signal`, say) depends on the Python. The C++ version could run some of
+- A script cannot have the name of a Python module that is loaded, such as `json.py`,
+  `signal.py` or `catalyst.py`: ParaView would run that module in its place. The run stops and says so. Which
+  others are loaded (`queue`, say) depends on the Python. The C++ version could run some of
   these, as it loaded fewer modules.
 - An array whose length does not fit the mesh is refused: ParaView would drop the whole mesh,
   and Catalyst still report success.
