@@ -857,6 +857,27 @@ def test_a_file_that_was_never_there_is_not_taken_for_a_deleted_one(tmp_path):
 
 
 @needs_vtk
+@pytest.mark.parametrize("how", ["given", "processed", "skipped"])
+def test_only_a_file_of_this_run_can_have_been_deleted_since(tmp_path, how):
+    """One that was there at the start was not processed: if it has a new signal and does not come, the run fails."""
+    a, signals = tmp_path / "s_1.txt", [tmp_path / f"s_1.txt.ok{n}" for n in (1, 2)]
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    write(a, at=100)
+    write(signals[0], at=100)
+    if how == "processed":
+        assert len(w.scan()) == 1
+    else:
+        w = Watch(str(tmp_path), STEP, given=[str(a)] if how == "given" else [], markers=w.markers, clock=lambda: 0)
+    a.unlink()
+    write(signals[1], at=200)
+    assert w.scan(last=True) == [] and list(w.waiting) == [str(a)]
+    assert w.unsure == (set() if how == "skipped" else {str(a)})
+    for s in signals:                                        # (deleted, too: it did not go away before it was whole)
+        s.unlink()
+    assert w.scan(last=True) == [] and w.waiting == {} and w.gone == ([str(a)] if how == "skipped" else [])
+
+
+@needs_vtk
 def test_a_marker_whose_file_was_deleted_is_no_file(tmp_path):
     """A script may delete what was processed; without --files the marker would be waited for."""
     w = Watch(str(tmp_path), re.compile(".*"), markers=Template("{path}.ok"), clock=lambda: 0)

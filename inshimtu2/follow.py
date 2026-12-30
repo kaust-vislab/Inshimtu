@@ -189,7 +189,7 @@ def follow(watch, ending, process, say, stop, *, poll=1.0, drain=60.0, clock=tim
             say(f"signal {stop.by}: not waiting any longer")
         if not left or stop.by or clock() - since >= drain:
             if gone := sorted(watch.unsure & left.keys()):
-                say("deleted since, or written again and that not processed (there is a new signal, but not the file): "
+                say("deleted since, or written again and not processed (a new signal, but no file, or not all pieces): "
                     + gone[0] + (f" to {gone[-1]}, {len(gone)} files" if len(gone) > 1 else ""), "warning")
             return {path: why for path, why in left.items() if path not in gone}
         stop.sleep(min(poll, 1))              # (a wait of ``drain`` seconds needs its looks)

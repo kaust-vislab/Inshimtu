@@ -225,7 +225,7 @@ class Watch:
         last = last or self._last is not None
         if first := last and self._last is None:
             self._last = paths | self.owed.keys()
-        self.gone = sorted(self.waiting.keys() - paths)
+        self.gone = sorted(self.waiting.keys() - self.unsure - paths)
         found, self.waiting, self.unsure = [], {}, set()
         for item in listed:
             if item.path in self._known and item.path not in self._final:
@@ -309,7 +309,7 @@ class Watch:
             used.update(further)
             self._own[path] |= own
         elif last and further:
-            if self._known[path][path]:       # (else it was not there before either)
+            if path in self._before or path in self.markers.given:       # (else this run has not processed it)
                 self.unsure.add(path)
             raise FileNotFoundError(errno.ENOENT, "it has a new signal, but it is not there, or a piece of it")
         return False
