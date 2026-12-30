@@ -143,7 +143,7 @@ file in the directory, and if it matches, `replace_formatstr` makes of it the pa
 is the first group). The regex should cover the whole path: what it does not match is left out of the result.
 A file may have more than one signal: the first one for a writing counts, and the others say nothing new. If the
 file is then written again, one of them has to be written again, or a further one (`step_1.ok` after `step_0.ok`,
-say). If the regex of `--files` finds the step only in the signals' names, it is that of the signal for this writing
+say). If the last writing of a file that is there at the start has no signal yet, the first one that comes counts. If the regex of `--files` finds the step only in the signals' names, it is that of the signal for this writing
 (of more than one, the highest). A signal given with `--initial` stands for its file, and tells its step, too.
 `input.watch.files_regex` has to match the names of the markers: else each file waits for its marker until the end.
 

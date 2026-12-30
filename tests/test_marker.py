@@ -372,18 +372,20 @@ def test_more_than_one_signal_for_each_writing(tmp_path, given):
 
 
 @needs_vtk
-def test_a_file_there_at_the_start_whose_signals_are_all_old(tmp_path):
-    """The simulation was about to write them: the first one counts."""
-    a, signals = tmp_path / "a", [tmp_path / f"a.ok{n}" for n in (1, 2)]
-    for s in signals:
+@pytest.mark.parametrize("first", [0, 1, 2])
+def test_a_file_there_at_the_start_whose_signals_are_all_old(tmp_path, first):
+    """The simulation was about to write them: the first one counts, also if it is not one of the old ones."""
+    a, signals = tmp_path / "a", [tmp_path / f"a.ok{n}" for n in (0, 1, 2)]
+    for s in signals[1:]:
         write(s, at=100)
     write(a, at=200)
     w = Watch(str(tmp_path), re.compile(".*"), markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
     assert w.scan() == []
-    write(signals[0], at=200)
+    write(signals.pop(first), at=200)
     assert [os.path.basename(i.path) for i in w.scan()] == ["a"]
-    write(signals[1], at=200)
-    assert w.scan() == []
+    for s in signals:
+        write(s, at=200)
+        assert w.scan() == []
 
 
 @needs_vtk
@@ -906,6 +908,63 @@ def test_a_marker_that_has_a_marker_is_no_file(tmp_path, m):
     assert [os.path.basename(i.path) for i in w.scan()] == ["a"]
     os.unlink(tmp_path / "a")
     assert w.scan() == [] and "a.ok" not in map(os.path.basename, w.waiting)
+
+
+@needs_vtk
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("what", ["its old piece", "its old signal"])
+def test_what_cannot_be_looked_at_does_not_hide_that_the_file_is_new(tmp_path, monkeypatch, what, last):
+    """Such as a piece in the directory of the writing before, which is closed now."""
+    a, old, new = (tmp_path / n for n in ("s_1.pvti", "old", "new"))
+    signals = [tmp_path / f"s_1.pvti.ok{n}" for n in (1, 2)]
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(old if a.read_text() == "1" else new)])
+    monkeypatch.setattr(watch, "lacks", lambda path: None)
+    for part in (a, old, signals[0]):
+        write(part, "1", at=100)
+    assert len(w.scan()) == 1
+    for part in (a, new, signals[1]):
+        write(part, "2", at=200)
+    identity, closed = watch.identity, str(old if what == "its old piece" else signals[0])
+
+    def look(path, *, strict=False, fresh=False):
+        if path == closed and strict:
+            raise PermissionError(13, "Permission denied", path)
+        return None if path == closed else identity(path)
+    monkeypatch.setattr(watch, "identity", look)
+    assert [list(i.found) for i in w.scan(last=last)] == [[str(a), str(new)]] and w.waiting == {}
+
+
+@needs_vtk
+@pytest.mark.parametrize("why", ["Input/output error", "its XML cannot be read"])
+def test_a_further_signal_at_the_stop_for_a_file_whose_pieces_cannot_be_told(tmp_path, monkeypatch, why):
+    """Whether it is for a writing that is not processed yet cannot be told then: waited for, with the reason."""
+    a, piece, signals = tmp_path / "s_1.pvti", tmp_path / "piece", [tmp_path / f"s_1.pvti.ok{n}" for n in (1, 2)]
+    for part in (a, piece, signals[0]):
+        write(part, at=100)
+    w = Watch(str(tmp_path), STEP, markers=Signals(re.compile(r"(.*)\.ok\d"), "$1"), clock=lambda: 0)
+    write(signals[1], at=200)
+    identity = watch.identity
+
+    def fails(*_):
+        raise OSError(5, why) if why.startswith("Input") else OSError(why)
+    monkeypatch.setattr(watch, "lacks", lambda path: None)
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(piece)] if why.startswith("Input") else fails())
+    monkeypatch.setattr(watch, "identity", lambda path, *, strict=False, fresh=False:
+                        fails() if path == str(piece) and strict else identity(path))
+    assert w.scan(last=True) == [] and w.waiting == {str(a): f"it cannot be looked at: {why}"}
+    monkeypatch.setattr(watch, "identity", identity)
+    monkeypatch.setattr(watch, "pieces", lambda path: [str(piece)])
+    assert w.scan(last=True) == [] and w.waiting == {}
+
+
+@needs_vtk
+@pytest.mark.parametrize("m", [Template("{path}.ok"), Signals(re.compile(r"(.*)\.ok"), "$1")])
+def test_a_marker_that_has_a_marker_is_no_file_with_replay(tmp_path, m):
+    for n in ("a", "a.ok", "a.ok.ok"):
+        write(tmp_path / n)
+    files, why = marked(str(tmp_path), re.compile(".*"), m)
+    assert [os.path.basename(i.path) for i in files] == ["a"] and why == {}
 
 
 @needs_vtk

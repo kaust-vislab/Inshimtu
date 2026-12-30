@@ -169,9 +169,8 @@ class Watch:
         self._known.update((f, {f: identity(f)}) for f in given[:-self.PIECES_OF])
         self._known.update((f, _state(f)) for f in given[-self.PIECES_OF:])
         # Of a file with more than one marker, those of its last writing. When another one is written for that,
-        # too, that says nothing new. (If all are older than a file there at the start, the first new one counts.)
-        self._own = {f: _own(now, self._known.get(f)) or (set() if f in among else set(now))
-                     for f, now in self._used.items()}
+        # too, that says nothing new. (None: that writing still waits for its first one, unless the file was given.)
+        self._own = {f: _own(now, self._known.get(f)) for f, now in self._used.items()}
         self._before = {}             # what giving a file changed in its self._used, as it was before that
         self._last = None             # after scan(last=True): the only files that count
         self._coming = set()          # or those whose marker was there without them, for the first time
@@ -232,7 +231,7 @@ class Watch:
                 try:
                     again = self._written_again(item.path, last, fresh)
                 except OSError as e:
-                    self.waiting[item.path] = f"it cannot be looked at: {e.strerror}"
+                    self.waiting[item.path] = f"it cannot be looked at: {e.strerror or e}"
                     continue
                 if last:
                     self._final.add(item.path)
@@ -286,30 +285,47 @@ class Watch:
     def _written_again(self, path, last, fresh=True):
         """Whether a known file, one of its pieces or its marker is another one now or has changed.
         One that is gone, or cannot be looked at now, says nothing; but at the ``last``
-        look, after which there is no other, OSError if it cannot. (With ``fresh`` that opens the
-        files, but of the pieces only those of the file given last: there may be very many.)
-        A further marker is for the writing that was processed already; but if the file is not
-        there, it may be for a new one: then OSError at the ``last`` look, too (see ``unsure``)."""
+        look, after which there is no other, OSError if it cannot and no other one has changed.
+        (With ``fresh`` that opens the files, but of the pieces only those of the file given last:
+        there may be very many.) A further marker is for the writing that was processed already, or was
+        whole at the start, unless there was none for that; but if the file is not there, it
+        may be for a new one: then OSError at the ``last`` look, too (see ``unsure``)."""
         newest = path == next(reversed(self._known))
         fresh = fresh and last
-        now, used = self._marks(path, strict=last, fresh=fresh), self._used.get(path)
+        errors = []
+
+        def look(file, fresh):
+            try:
+                return identity(file, strict=last, fresh=fresh)
+            except OSError as e:
+                errors.append(e)
+        now, used = {m: s for m in self._marker.get(path, ()) if (s := look(m, fresh))}, self._used.get(path)
         # (or NFS does not show the new writing yet)
         further = {m: s for m, s in now.items() if s != (used or {}).get(m)}
-        states = [(identity(file, strict=last, fresh=bool(further) or fresh and (newest or file == path)), then)
+        states = [(look(file, bool(further) or fresh and (newest or file == path)), then)
                   for file, then in self._known[path].items()]
         if any(state not in (then, None) for state, then in states):
             return True
-        if used is None:
-            return bool(now)
+        if further and states[0][0] and self._own.get(path):
+            # (what is known may be the header only: a marker that is older than a piece is not for this writing)
+            self._own[path] = _own({m: used.get(m) for m in self._own[path]},
+                                   {f: identity(f, strict=last) for f in (path, *pieces(path))})
+            if not self._own[path]:
+                return True
+        processed = further and (path in self._before or path in self.markers.given)
+        if further and not processed and not self._own.get(path):
+            return True
         # (one that was touched, but is older than the file, could not be looked at when that was given)
         own = _own(further, self._known[path])
-        if own & self._own[path]:
+        if own and own & self._own[path]:
             return True
-        if all(state for state, _ in states):                # (else they may be for a new writing)
+        if errors:
+            raise errors[0]
+        if further and all(state for state, _ in states):    # (else they may be for a new writing)
             used.update(further)
             self._own[path] |= own
         elif last and further:
-            if path in self._before or path in self.markers.given:       # (else this run has not processed it)
+            if processed:                     # (else it was there at the start only)
                 self.unsure.add(path)
             raise FileNotFoundError(errno.ENOENT, "it has a new signal, but it is not there, or a piece of it")
         return False

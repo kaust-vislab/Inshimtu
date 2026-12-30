@@ -108,12 +108,14 @@ class Signals:
 
     def split(self, items, pattern):
         _real.cache_clear()                   # (a link may have been moved since the last look)
-        of = {}
+        of, signals = {}, set()
         for i in items:
             path = self.file(i.path)
+            if path is not None:              # (it may have a signal, too: it is no file for that)
+                signals.add(i.path)
             if path != "":
                 of.setdefault(path or i.path, []).extend([i.path] if path else [])
-        return [self.item(path, its, pattern) for path, its in of.items()], {
+        return [self.item(path, its, pattern) for path, its in of.items() if path not in signals], {
             path: tuple(sorted(its)) for path, its in of.items()}
 
     def item(self, path, signals, pattern):

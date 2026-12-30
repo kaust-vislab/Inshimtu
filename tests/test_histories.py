@@ -3,6 +3,7 @@
 The file system and the clock are made up: no time passes, and each history can be had again by its number.
 What looks at the files, waits, numbers and processes is the program's own."""
 import errno
+import itertools
 import os
 import random
 import re
@@ -232,6 +233,62 @@ def test_a_simulation_that_goes_on_after_the_stop(run, how):
         sim = Simulation(seed, goes_on=True, **how)
         run(sim, seed)
         promises(sim, seed)
+
+
+H, P = f"{D}/latest.pvti", f"{D}/piece"
+A, B = f"{D}/step_1.ok", f"{D}/step_2.ok"
+
+
+@pytest.mark.parametrize("given", [False, True], ids=["found", "given"])
+@pytest.mark.parametrize("looks", ["often", "at the stop", "taken back"])
+def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks):
+    """One file with two signals; "-" deletes its header. All that is done to it in up to four goes, before and after
+    the start: what has got its first signal after the start is processed, and nothing else."""
+    files, orders = {}, 0                     # path -> the time of its writing
+    monkeypatch.setattr(watch, "there", lambda d, pattern: watch.in_order(
+        i for i in (watch.match(p, pattern) for p in files) if i))
+    monkeypatch.setattr(watch, "identity", lambda path, **_: (1, 1, *[files[path]] * 2) if path in files else None)
+    monkeypatch.setattr(watch, "lacks", lambda path: next((f"{p}: not there" for p in (H, P) if p not in files), None))
+    monkeypatch.setattr(watch, "pieces", lambda path: [P])
+    monkeypatch.setattr(os.path, "lexists", lambda path: path in files)
+    for n in range(1, 5):
+        for order, start in itertools.product(itertools.product((H, P, A, B, "-"), repeat=n), range(n + 1)):
+            files.clear()
+            # (signals: those since it was written; dealt: what is not new at the start)
+            w, ran, content, signals, dealt = None, [], (None, None), [], None
+            case = [os.path.basename(p) for p in order], start
+            for i, what in enumerate((*order, None)):
+                if i == start:
+                    w = watch.Watch(D, re.compile(r"latest\..*|step_(?P<step>\d+)\.ok"), given=[H] if given else [],
+                                    markers=Signals(re.compile(r"(.*)/step_\d\.ok"), "$1/latest.pvti"), clock=lambda: 0)
+                    dealt = content if given or signals else None
+                if what == "-":
+                    files.pop(H, None)
+                elif what:
+                    files[what] = (i + 1) * 10 * SECOND
+                if what in (A, B):
+                    signals.append(what)
+                elif what:
+                    content, signals = (files.get(H), files.get(P)), []
+                if i < start or what and looks == "at the stop":
+                    continue
+                for last in (False,) if what else (False, True):
+                    found = w.scan(last=last)
+                    if found and looks == "taken back":
+                        w.again(H)
+                        found = w.scan(last=last)
+                        assert found, case
+                    for item in found:
+                        assert None not in content and signals and item.step in {int(s[-4]) for s in signals}, case
+                        # (once, unless one of its signals is written again)
+                        assert content not in (dealt, *ran) or len(set(signals)) < len(signals), case
+                        ran.append(content)
+            orders += 1
+            if signals and None not in content and content != dealt:
+                assert ran[-1:] == [content], case
+            elif H in order[start:] and H in files and content not in ran and content != dealt:
+                assert H in w.waiting, case
+    assert orders == 3710
 
 
 def promises(sim, seed):
