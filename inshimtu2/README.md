@@ -106,8 +106,10 @@ second look, at most a second after the files of the first are processed (not af
 of which the first did not find all may still count then. The run waits for those that are not whole yet, and for
 those that were deleted when their turn came, until none has become whole for `--drain-timeout` seconds (60 more
 than `--settle`, without the time that a look at a slow file system takes); each one left then is named and the exit
-status is 1. It also waits for a processed file that is not there any more, or not all of its pieces, but has a
-further signal (see `input.output_ready_signal` below): that may be a late one, and the file was deleted, or the
+status is 1. If the directory itself cannot be listed any more, the run tries again for as long, then names it and
+ends with status 1, or only with a warning if it is gone and nothing else was left. So move or delete it only after
+the run has ended. It also waits for a processed file that is not there any more, or not all of its pieces, but has
+a further signal (see `input.output_ready_signal` below): that may be a late one, and the file was deleted, or the
 file was written again and NFS does not show it yet. If it does not come back, that is only a warning: the exit
 status stays 0. A new file is run as soon as it is whole, so a step may come before an earlier one that took longer
 to write; only files found whole at the same time are in step order, after those that had changed when their turn
