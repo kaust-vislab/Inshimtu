@@ -33,7 +33,7 @@ class Simulation:
         self.markers = markers
         self.ends = [".ok"] if seed % 2 == 0 else [".ok", ".ok1", ".ok2"]      # (Template: one marker for a file)
         self.settle, self.poll = r.choice((1, 1, 3)), r.choice((0.1, 0.4, 1))
-        self.marked = dict.fromkeys(FILES, 0)
+        self.marked, self.looked = [], 0      # (the writing, when) of each first marker; the last look
         self.todo = []
         for path in r.sample(sorted(FILES), r.randint(1, len(FILES))):
             if r.random() < 0.3:              # there at the start
@@ -106,7 +106,8 @@ class Simulation:
 
     def _mark(self, path, end, first):
         if path in self.files:
-            self.marked[path] += first
+            if first and all(p in self.files for p in FILES[path]):
+                self.marked.append((writing(self.state(path)), self.now))
             self._write(path + end, True)
 
     def sleep(self, seconds):
@@ -133,6 +134,7 @@ class Simulation:
 
     def there(self, directory, pattern):
         self.sleep(self.random.choice((0, 0, 0.3, 2)))
+        self.looked = self.now
         self._may_fail(directory)
         return watch.in_order(i for i in (watch.match(p, pattern) for p in self.files) if i)
 
@@ -169,11 +171,16 @@ class Simulation:
                                GetClassName=lambda: "", GetNumberOfPoints=lambda: 0)
 
     def execute(self, step, time, data):
-        self.ran.append((data.path, step, data.state))
+        self.ran.append((data.path, step, data.state, self.looked, self.now))
         self.sleep(self.random.choice((0, 0.1, 3, 8)))
 
     def reason(self, watch, listed=True):
         return "it is done" if self.now >= self.stop_at else None
+
+
+def writing(state):
+    """Which writing of a file and its pieces this is (new rights are none)."""
+    return tuple((p, mtime, number) for p, (_, _, mtime, _, _, number) in sorted(state.items()))
 
 
 def r_after(r):
@@ -218,7 +225,7 @@ def test_the_last_writing_of_each_file_is_processed_whole_and_none_twice(run, ho
         for path in FILES:
             if not sim.whole(path):
                 continue
-            last = [state for p, _, state in sim.ran if p == path][-1:]
+            last = [state for p, _, state, *_ in sim.ran if p == path][-1:]
             # (of one that was there at the start only the header counts, until it is processed)
             parts = (path, *FILES[path]) if path in sim.given else [path]
             if last or any(sim.files[p] != sim.at_start.get(p) for p in parts):
@@ -264,14 +271,15 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
         for order, start, failing in todo:    # (more are added: each look at a file fails in one of them)
             files.clear()
             fails[0] = 0
-            # (signals: those since it was written; dealt: what is not new at the start)
-            w, ran, content, signals, dealt = None, [], (None, None), [], None
+            # (signals: those since it was written; dealt: what is not new at the start; told: how many of the
+            # signals were there when it was given last, or at the start)
+            w, ran, content, signals, dealt, told = None, [], (None, None), [], None, 0
             case = [os.path.basename(p) for p in order], start, failing
             for i, what in enumerate((*order, None)):
                 if i == start:
                     w = watch.Watch(D, re.compile(r"latest\..*|step_(?P<step>\d+)\.ok"), given=[H] if given else [],
                                     markers=Signals(re.compile(r"(.*)/step_\d\.ok"), "$1/latest.pvti"), clock=lambda: 0)
-                    dealt = content if given or signals else None
+                    dealt, told = content if given or signals else None, len(signals)
                     fails[0] = failing * ("one" in looks)
                 if what == "-":
                     files.pop(H, None)
@@ -280,7 +288,7 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                 if what in (A, B):
                     signals.append(what)
                 elif what:
-                    content, signals = (files.get(H), files.get(P)), []
+                    content, signals, told = (files.get(H), files.get(P)), [], 0
                 if i < start or what and "at the stop" in looks:
                     continue
                 for last in (False,) if what else ("one" in looks and "stop" in looks, True, True):
@@ -291,9 +299,11 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
                         assert found, case
                     for item in found:
                         assert None not in content and signals and item.step in {int(s[-4]) for s in signals}, case
-                        # (once, unless one of its signals is written again)
-                        assert content not in (dealt, *ran) or len(set(signals)) < len(signals), case
+                        # (once, and once more if one of its signals was written again since)
+                        assert content not in (dealt, *ran) or any(
+                            s in signals[:n] for n, s in enumerate(signals) if n >= told), case
                         ran.append(content)
+                        told = len(signals)
             if "one" in looks and fails[0] <= 0:
                 todo.append((order, start, failing + 1))
             orders += failing == 1
@@ -305,15 +315,17 @@ def test_every_order_of_header_piece_signals_and_start(monkeypatch, given, looks
 
 
 def promises(sim, seed):
-    seen, steps = set(), {}
-    for path, step, state in sim.ran:
+    seen, steps = {}, {}                  # writing -> the look that gave it last
+    for path, step, state, looked, now in sim.ran:
         assert all(whole for *_, whole, _ in state.values()), (seed, path, "half-written")
         if sim.markers:
-            sim.marked[path] -= 1             # (its marker may have been touched alone)
-            assert sim.marked[path] >= 0, (seed, path, "without a new marker")
+            # (its marker may have been touched alone: then it is new once more, if that was after the look)
+            this = writing(state)
+            assert any(w == this and seen.get(w, 0) < t <= now for w, t in sim.marked), (seed, path, "no new marker")
+            seen[this] = looked
         else:
             assert (path, *sorted(state.items())) not in seen, (seed, path, "twice")
-            seen.add((path, *sorted(state.items())))
+            seen[(path, *sorted(state.items()))] = looked
         name = re.search(r"s_(\d+)", path)
         assert name is None or step == int(name[1]), (seed, path, step)
         assert name or step not in steps, (seed, path, "the number of", steps.get(step))

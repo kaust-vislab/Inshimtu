@@ -290,7 +290,8 @@ line or in the `--config` file.
 ## Tests
 
 They need ParaView's Python and Catalyst 2 built with its Python bindings
-(`CATALYST_WRAP_PYTHON=ON`); without them they skip. Copy `tests/env.sh.example` to
+(`CATALYST_WRAP_PYTHON=ON`); without them they skip. Their temporary directory has to be
+on a file system with file times finer than a second. Copy `tests/env.sh.example` to
 `tests/env.sh`, edit it, then:
 
 ```

@@ -545,15 +545,18 @@ def test_a_file_that_does_not_tell_has_to_stay_the_same_for_a_while(tmp_path, fo
     assert look(0.2) == ["s_1.txt"]
 
 
-@pytest.mark.parametrize("settle, looks", [(0, 1), (3.5, 4)])
-def test_how_long_a_file_has_to_stay_the_same(tmp_path, settle, looks):
-    """At least from one look to the next."""
+@pytest.mark.parametrize("time", [None, (5, 5)], ids=["as it is", "whole seconds"])
+@pytest.mark.parametrize("settle, looks, coarse", [(0, 1, 2), (3.5, 7, 9)])
+def test_how_long_a_file_has_to_stay_the_same(tmp_path, settle, looks, coarse, time):
+    """At least from one look to the next; a second more if its time does not tell more than that."""
     clock = Clock()
     w = Watch(str(tmp_path), re.compile(".*"), settle=settle, clock=clock)
-    text(tmp_path / "a")
+    os.utime(text(tmp_path / "a"), time)
+    if os.stat(tmp_path / "a").st_mtime_ns % 10**9 == 0:
+        looks = coarse
     for _ in range(looks):
         assert w.scan() == []
-        clock.now += 1
+        clock.now += 0.5
     assert len(w.scan()) == 1
 
 
