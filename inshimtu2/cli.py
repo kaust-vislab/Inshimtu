@@ -24,7 +24,7 @@ from .catalyst_driver import TIMESTEP_MAX, CatalystFailed, Driver, ExecuteError,
 from .follow import Ending, Stop, follow
 from .marker import Signals, Template
 from .reader import read
-from .watch import Item, Watch, identity, marked, match, there
+from .watch import Item, Watch, identity, in_order, marked, match, there
 
 
 # (as in the C++ version)
@@ -472,7 +472,7 @@ class _Steps:
         every, latest = policy or self.policy
         chosen = [i for i in items if self._turn(i, every)]
         if latest:                            # (the items may begin with those that were taken back)
-            chosen.sort(key=lambda i: i.step, reverse=True)
+            chosen = in_order(chosen)[::-1]
         for n, item in enumerate(chosen):
             if self.stop.by:
                 rest = 1 if latest else len(chosen) - n

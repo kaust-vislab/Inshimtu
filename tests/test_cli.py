@@ -135,7 +135,7 @@ def steps(monkeypatch):
 
         def give(*names):
             del s.ran_[:]
-            s.process([cli.match(n, re.compile(r"s(\d+)|\w+")) for n in names])
+            s.process([cli.match(n, re.compile(r"s(\d+)[xy]?|\w+")) for n in names])
             return list(s.ran_)
         return s, give
     return go
@@ -155,9 +155,11 @@ def test_policy_latest_is_the_last_one_that_can_be_processed(steps):
     assert give("s6", "s7", "s8", "s9") == [(7, "s7")] and (s.failed, s.skipped) == (1, 3)
     assert give("s8") == [(8, "s8")]
     assert give("s22", "s21", "s20") == [(22, "s22")]        # (those taken back come in the order of that)
+    for names in (("s23x", "s23y"), ("s24y", "s24x")):       # (of one step: the last one by name)
+        assert give(*names) == [(int(names[0][1:3]), max(names))]
     s.stop.by = "SIGTERM"
     assert give("s30", "s31", "s32") == []
-    assert (s.failed, s.skipped) == (2, 7)                   # (one file less, not three)
+    assert (s.failed, s.skipped) == (2, 9)                   # (one file less, not three)
 
 
 def test_policy_every_n_counts_files(steps):
