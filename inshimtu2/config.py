@@ -6,14 +6,16 @@ KEYS = {
     "input.initial_files": ("initial", list),
     "input.watch.directory_path": ("watch", str),
     "input.watch.files_regex": ("files", str),
+    "input.output_ready_signal.match_regex": ("signal_regex", str),
+    "input.output_ready_signal.replace_formatstr": ("signal_form", str),
     "pipeline.scripts": ("scripts", list),
     "pipeline.variables": ("variables", list),
     "control.catalyst_lib": ("catalyst_lib", str),
     "control.done_watchfile": ("done", str),
     "control.initial_connection_wait_secs": ("pause", float),
 }
-SECTIONS = ("input", "input.watch", "pipeline", "control")
-LATER = ("input.output_ready_signal", "pipeline.commands", "pipelines", "control.delete_processed_input_files")
+SECTIONS = ("input", "input.watch", "input.output_ready_signal", "pipeline", "control")
+LATER = ("pipeline.commands", "pipelines", "control.delete_processed_input_files")
 # (there is one process so far: which of them read the files does not matter)
 NO_EFFECT = ("control.catalyst_inporter_nodes",)
 

@@ -104,7 +104,9 @@ def test_a_key_that_is_not_known_is_named_before_what_is_missing(tmp_path, capsy
     ({"control": {"initial_connection_wait_secs": True}}, "wait_secs must be a number"),
     ({"control": {"delete_processed_input_files": True}}, "delete_processed_input_files is not supported yet"),
     ({"pipelines": [{"name": "x"}]}, "pipelines is not supported yet"),
-    ({"input": {"output_ready_signal": {"match_regex": "x"}}}, "output_ready_signal.* is not supported yet"),
+    ({"input": {"output_ready_signal": {"match_regex": "x"}}}, "must have both match_regex and replace_formatstr"),
+    ({"input": {"output_ready_signal": {"match_regex": "(", "replace_formatstr": "$1"}}}, "output_ready_signal: "),
+    ({"input": {"output_ready_signal": {"match_regex": "x", "replace_formatstr": "$x"}}}, "are supported"),
     ({"pipeline": {"commands": [{"cmd": "ls"}]}}, "pipeline.commands is not supported yet")])
 def test_what_is_wrong_is_said(tmp_path, capsys, content, why):
     import re

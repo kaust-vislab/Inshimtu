@@ -1,4 +1,5 @@
 """When following a directory stops, and what is still processed then."""
+import errno
 import os
 import signal
 import subprocess
@@ -228,10 +229,11 @@ class Script:
 
     def __init__(self, *looks):
         self.looks, self.waiting, self.gone, self.lasts = list(looks), {}, [], []
-        self.owed = set()
+        self.owed, self.unsure, self.fresh = set(), set(), []
 
-    def scan(self, *, last=False):
+    def scan(self, *, last=False, fresh=True):
         self.lasts.append(last)
+        self.fresh.append(fresh)
         look = self.looks.pop(0) if len(self.looks) > 1 else self.looks[0]
         if isinstance(look, Exception):
             raise look
@@ -265,6 +267,103 @@ def test_what_is_there_at_the_stop_is_still_processed():
     assert w.lasts == [False, True, True, True]
 
 
+def test_the_time_between_two_looks():
+    """After the stop at most a second: else there may be too few of them in the wait."""
+    for poll, times in ((0.25, [100, 100.25, 100.5, 100.5, 100.75]), (30, [100, 130, 160, 160, 161])):
+        w, clock, looks = Script(*[([], {"c": "cut"})] * 4, ([], {})), Clock(), []
+        scan = w.scan
+        w.scan = lambda looks=looks, scan=scan, clock=clock, **k: looks.append(clock.now) or scan(**k)
+        ending = SimpleNamespace(reason=lambda w, **_: "enough" if len(w.lasts) == 3 else None)
+        follow(w, ending, lambda _: None, lambda *_: None, clock, poll=poll, drain=5.0, clock=clock)
+        assert looks == times
+
+
+def test_the_stop_does_not_wait_for_the_next_look():
+    clock, looks = Clock(), []
+    w = SimpleNamespace(directory="", waiting={}, unsure=set(), gone=[], owed={},
+                        scan=lambda **k: looks.append(clock.now) or [])
+    ending = SimpleNamespace(reason=lambda w, **_: "enough" if clock.now >= 642.5 else None)
+    follow(w, ending, lambda _: None, lambda *_: None, clock, poll=500, clock=clock)
+    assert looks == [100, 600, 643, 644]
+
+
+@pytest.mark.parametrize("poll", [30, 1])
+def test_one_look_that_fails_does_not_end_the_run(poll):
+    """However long it is to the next one: --idle needs two."""
+    clock, looks = Clock(), []
+
+    def scan(**_):
+        looks.append(clock.now)
+        if len(looks) in (1, 3, 4):
+            raise OSError(5, "Input/output error")
+        return []
+    said = []
+    w = SimpleNamespace(directory="/out", waiting={}, unsure=set(), gone=[], owed={}, scan=scan,
+                        found_at=None, listed_at=None)
+    follow(w, Ending(idle=poll / 2, clock=clock), lambda _: None, lambda m, *_: said.append(m), clock, poll=poll,
+           clock=clock)
+    assert looks[:4] == [100, 100 + poll, 100 + 2 * poll, 100 + 3 * poll]
+    assert f"stopping: the directory could not be listed for {poll / 2:g} s" in said
+
+
+def test_there_are_two_looks_after_the_stop():
+    """In one of them a file may be missing for a moment; also one that is waited for."""
+    cut = ([], {"a": "cut"})
+    for looks in ([([], {}), ([], {}), ([Item("a")], {})], [cut, cut, "gone", ([Item("a")], {})]):
+        w = Script(*looks)
+        scan = w.scan
+
+        def look(w=w, scan=scan, **how):
+            gone = w.looks[0] == "gone"
+            if gone:
+                w.looks[0] = ([], {})
+            items = scan(**how)
+            w.gone = ["a"] * gone
+            return items
+        w.scan = look
+        assert go(w, 1)[0] == ["a"] and len(w.lasts) == len(looks)
+
+
+def test_a_listing_that_fails_is_not_one_of_the_two_looks():
+    error = OSError(5, "Input/output error")
+    w = Script(([], {}), error, ([], {}), ([Item("a")], {}))
+    assert go(w, 1)[0] == ["a"]
+    w = Script(([], {}), error)                              # (but it does not go on for ever)
+    assert list(go(w, 1, drain=0)[2]) == ["/out"] and len(w.lasts) == 3
+
+
+@pytest.mark.parametrize("drain", [0, 60])
+def test_a_directory_that_is_gone_after_a_look_that_left_nothing_is_no_failure(drain):
+    """A job script may move the output away as soon as the simulation has ended."""
+    error = OSError(2, "No such file or directory")
+    w = Script(([], {}), ([Item("a")], {}), error)
+    said = ["stopping: enough", "cannot list /out once more: No such file or directory"]
+    assert go(w, 1, drain=drain) == (["a"], said, {}) and len(w.lasts) == (3 if drain == 0 else 62)
+    w = Script(([], {}), ([], {"a": "cut"}), error)
+    assert list(go(w, 1, drain=drain)[2]) == ["a", "/out"]
+    assert list(go(Script(([], {}), error), 1, drain=drain)[2]) == ["/out"]           # (no look since the stop)
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR, errno.EIO, errno.ESTALE, errno.ETIMEDOUT])
+def test_a_directory_that_cannot_be_listed_once_more_is_tried_again(code):
+    """The first look may have missed a file."""
+    error = OSError(code, "no answer")
+    assert go(Script(([], {}), ([], {}), error, error, ([Item("a")], {}), ([], {})), 1)[::2] == (["a"], {})
+    left = {} if code in (errno.ENOENT, errno.ENOTDIR) else {"/out": "cannot be listed: no answer"}
+    assert go(Script(([], {}), ([], {}), error), 1)[2] == left
+
+
+def test_after_a_signal_the_files_are_not_opened():
+    """There may be very many, and little time: the job ends."""
+    looks = [([Item("a")], {}), ([], {"c": "cut"}), ([], {})]
+    w = Script(*looks)
+    go(w, 9, signal_after=1)
+    assert (w.lasts, w.fresh) == ([False, True], [True, False])
+    w = Script(*looks)
+    go(w, 1)
+    assert (w.lasts, w.fresh) == ([False, True, True], [True, True, True])
+
+
 def test_after_a_signal_there_is_one_last_look_and_no_wait():
     """The last look names what is there; ``process`` runs none of it (test_cli.py)."""
     cut = ([], {"c": "cut"})
@@ -281,12 +380,32 @@ def test_why_a_file_is_waited_for_is_said_once():
         said = go(Script(*looks), stop_after, level=["debug"])[1]
         assert said == ["waiting for c: empty", "waiting for c: cut"]
     said = go(Script(([Item("a")], {"c": "cut"}), ([], {})), 1, level=["trace"])[1]
-    assert said == ["looked at /out: whole now 1, not whole 1", "looked at /out: whole now 0, not whole 0"]
+    assert said == ["looked at /out: whole now 1, not whole 1"] + ["looked at /out: whole now 0, not whole 0"] * 2
 
 
 def test_the_wait_ends_and_names_what_is_not_whole():
     processed, _, left = go(Script(([], {"c": "it is cut"})), 1)
     assert processed == [] and left == {"c": "it is cut"}
+
+
+def test_a_processed_file_that_may_only_have_been_deleted_is_no_failure():
+    """A script deletes what was processed, then a second signal for it comes: waited for, and named."""
+    for signal_after, looks in ((None, 7), (1, 2)):
+        w = Script(([], {"a": "it is not there", "b": "it is not there", "c": "it is cut"}))
+        w.unsure = {"a", "b", "d"}
+        _, said, left = go(w, 1 if signal_after is None else 9, signal_after=signal_after)
+        assert left == {"c": "it is cut"} and said[-1].startswith("deleted since, or written again")
+        assert said[-1].endswith(": a to b, 2 files") and len(said) == 2
+        assert len(w.lasts) == looks
+
+
+def test_very_many_processed_files_that_may_only_have_been_deleted():
+    """The time was the square of their number."""
+    paths = [f"s_{n}" for n in range(40000)]
+    w = Script(([], dict.fromkeys(paths, "it is not there")))
+    w.unsure = set(paths)
+    start = time.process_time()
+    assert go(w, 1)[2] == {} and time.process_time() - start < 5
 
 
 def test_a_file_that_was_whole_and_is_gone_is_waited_for_too():
@@ -335,7 +454,7 @@ def test_a_file_that_changes_each_time_does_not_keep_the_wait_going():
 @pytest.mark.parametrize("second", [([], {"c": "cut"}), OSError(5, "Input/output error")])
 def test_a_look_that_takes_long_does_not_use_up_the_wait(second):
     """On a file system that hangs, say; whether the look then works or not."""
-    w, clock = Script(([], {"c": "cut"}), second, ([Item("c")], {})), Clock()
+    w, clock = Script(([], {"c": "cut"}), second, ([Item("c")], {}), ([], {})), Clock()
     scan, processed = w.scan, []
 
     def slow(**k):

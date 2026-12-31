@@ -41,7 +41,7 @@ def test_the_cpp_versions_names_are_taken(tmp_path, monkeypatch):
     assert cli.parse_args(["--in", "x", "-s", "a.py", "--arg=--i"]).arg == ["--i"]
 
 
-def test_what_does_not_go_together_is_refused(tmp_path, capsys):
+def test_what_does_not_go_together_is_refused(tmp_path, capsys, monkeypatch):
     s = ["-s", "s.py"]
     assert "say what to process" in error(capsys, *s)
     assert "say when to stop" in error(capsys, "-w", tmp_path, *s)
@@ -65,6 +65,28 @@ def test_what_does_not_go_together_is_refused(tmp_path, capsys):
     for bad in ("(", "[[:^digit:]]", "[[:nothing:]]", "s[[.hyphen.]]1", "[[=a=]]"):
         assert "--files: " in error(capsys, "-w", tmp_path, "--replay", "-f", bad, *s)
     assert "finite" in error(capsys, "-i", "x", "--dt", "nan", *s)
+    for bad in ("", "every", "every:0", "every:-1", "every:x", "newest", "every:2.5"):
+        assert "is not all, latest or every:N" in error(capsys, "-w", tmp_path, "--replay", "--policy", bad, *s)
+    assert "need --watch" in error(capsys, "-i", "x", "--policy", "latest", *s)
+    for n in ("--settle", "--poll"):
+        assert f"{n} is for following" in error(capsys, "-w", tmp_path, "--replay", n, 2, *s)
+        assert "must be a number of seconds" in error(capsys, "-w", tmp_path, "--idle", 3, n, "nan", *s)
+    for bad in ("done", "{path}", "{nothing}", ""):
+        assert "--marker: " in error(capsys, "-w", tmp_path, "--replay", "--marker", bad, *s)
+    assert "--marker needs --watch" in error(capsys, "-i", "x", "--marker", "{path}.ok", *s)
+    assert "no group of --files" in error(capsys, "-w", tmp_path, "--replay", "--marker", "{step}", "-f", "s", *s)
+    cli.parse_args(["-w", str(tmp_path), "--replay", "--marker", "{step}", "-f", r"s(\d+)", *s])
+    # (s_1.vti would be the marker of s_1.vti.tmp)
+    assert "needs --files" in error(capsys, "-w", tmp_path, "--replay", "--marker", "{dir}/{stem}", *s)
+    monkeypatch.chdir(tmp_path)
+    assert "needs --files" in error(capsys, "-w", ".", "--replay", "--marker", "{stem}", *s)
+    cli.parse_args(["-w", "elsewhere", "--replay", "--marker", "{stem}", *s])
+    cli.parse_args(["-w", str(tmp_path), "--replay", "--marker", "{dir}/{stem}", "-f", ".*[.]vti", *s])
+    cli.parse_args(["-w", str(tmp_path), "--replay", "--marker", "{dir}/{stem}.ok", *s])
+    assert "--settle has no effect" in error(capsys, "-w", tmp_path, "--idle", 3, "--marker", "{path}.ok",
+                                             "--settle", 3, *s)
+    for bad in (0, 1e-300):
+        assert "--poll must be at least 0.01" in error(capsys, "-w", tmp_path, "--idle", 3, "--poll", bad, *s)
     assert "required" in error(capsys, "-i", "x")
 
 
@@ -84,6 +106,127 @@ def test_what_does_not_go_together_is_refused(tmp_path, capsys):
 def test_step_and_time_from_the_name(pattern, name, step, time):
     item = cli.match("/w/" + name, re.compile(pattern))
     assert (item.path, item.step, item.time) == ("/w/" + name, step, time)
+
+
+def test_the_wait_after_the_stop_is_longer_than_a_file_has_to_stay_the_same():
+    """Else each last file would fail."""
+    args = ["-w", "out", "--idle", "3", "-s", "s.py"]
+    a, b = cli.parse_args(args), cli.parse_args([*args, "--settle", "100"])
+    assert (a.settle, a.poll, a.drain_timeout, b.drain_timeout) == (1, 1, 61, 160)
+    assert cli.parse_args([*args, "--settle", "100", "--drain-timeout", "5"]).drain_timeout == 5
+
+
+@pytest.fixture
+def steps(monkeypatch):
+    """steps(policy): a _Steps that processes nothing; ``ran`` has the (step, name) of each file it would have,
+    ``bad`` the names that fail, ``changed`` those that have changed (once)."""
+    def go(policy):
+        s = cli._Steps(None, None, SimpleNamespace(by=None), cli._policy(policy))
+        s.ran_, s.bad, s.changed, s.watch = [], set(), set(), SimpleNamespace(again=lambda path: None)
+
+        def process(driver, item, dt):
+            if item.path in s.bad:
+                raise OSError("bad")
+            if item.path in s.changed:
+                s.changed.remove(item.path)
+                raise cli._Changed
+            s.ran_.append((item.step, item.path))
+        monkeypatch.setattr(cli, "_process", process)
+
+        def give(*names):
+            del s.ran_[:]
+            s.process([cli.match(n, re.compile(r"s(\d+)[xy]?|\w+")) for n in names])
+            return list(s.ran_)
+        return s, give
+    return go
+
+
+def test_policy_all(steps):
+    s, give = steps("all")
+    assert give("s1", "s5") == [(1, "s1"), (5, "s5")] and s.skipped == 0
+
+
+def test_policy_latest_is_the_last_one_that_can_be_processed(steps):
+    s, give = steps("latest")
+    assert [give("s1", "s2", "s3"), give("s4"), give()] == [[(3, "s3")], [(4, "s4")], []]
+    assert (s.good, s.failed, s.skipped) == (2, 0, 2)
+    s.bad = {"s9"}                                           # not none for that
+    s.changed = {"s8"}
+    assert give("s6", "s7", "s8", "s9") == [(7, "s7")] and (s.failed, s.skipped) == (1, 3)
+    assert give("s8") == [(8, "s8")]
+    assert give("s22", "s21", "s20") == [(22, "s22")]        # (those taken back come in the order of that)
+    for names in (("s23x", "s23y"), ("s24y", "s24x")):       # (of one step: the last one by name)
+        assert give(*names) == [(int(names[0][1:3]), max(names))]
+    s.stop.by = "SIGTERM"
+    assert give("s30", "s31", "s32") == []
+    assert (s.failed, s.skipped) == (2, 9)                   # (one file less, not three)
+
+
+def test_policy_every_n_counts_files(steps):
+    """Not steps: a simulation may write only each hundredth."""
+    s, give = steps("every:3")
+    assert give("s100", "s200") + give("s300", "s400", "s500") + give("s600", "s700") == [
+        (100, "s100"), (400, "s400"), (700, "s700")]
+    assert (s.good, s.skipped) == (3, 4)
+    s.changed = {"s1000"}                                    # one that is waited for again is counted once
+    assert give("s800", "s900", "s1000", "s1100") == [] and give("s1000", "s1200") == [(1000, "s1000")]
+    assert give("s1300") == [(1300, "s1300")]
+    assert give("s1300", "s1400", "s1300") == [(1300, "s1300")]    # (written again: a file like any other)
+
+
+def test_files_without_a_step_are_numbered_before_some_are_skipped(steps):
+    """The number says which of the simulation's files it is; one that comes back has its number."""
+    assert [steps("latest")[1]("a", "b", "c"), steps("every:2")[1]("a", "b", "c")] == [
+        [(2, "c")], [(0, "a"), (2, "c")]]
+    s, give = steps("all")
+    s.changed = {"b"}
+    assert [give("a", "b", "c"), give("d"), give("b"), give("b")] == [
+        [(0, "a"), (2, "c")], [(3, "d")], [(1, "b")], [(4, "b")]]
+
+
+@pytest.mark.parametrize("later", [["s1", "b"], ["b", "s1"]])
+def test_a_number_that_a_name_has_by_then_is_not_given_back(steps, later):
+    """Else the file that comes back would fail, and be lost."""
+    s, give = steps("all")
+    s.changed = {"b"}
+    assert give("a", "b") == [(0, "a")]                      # (b was to be 1)
+    assert sorted(give(*later)) == [(1, "s1"), (2, "b")] and s.failed == 0
+
+
+def test_a_file_that_comes_back_does_not_set_the_numbers_back(steps):
+    s, give = steps("all")
+    s.changed = {"b"}
+    assert [give("a", "b", "s20", "c"), give("b", "d")] == [[(0, "a"), (20, "s20"), (21, "c")], [(1, "b"), (22, "d")]]
+
+
+def test_very_many_files_are_numbered(steps):
+    """It took the square of their number."""
+    s, _ = steps("all")
+    start = time.process_time()
+    s.process([cli.Item(f"f{n}") for n in range(120000)])
+    assert s.ran_[-1] == (119999, "f119999") and time.process_time() - start < 12
+
+
+@pytest.mark.parametrize("policy, ran", [("latest", ["s_9", "s_1", "s_8"]), ("every:2", ["s_9", "s_1", "s_2", "s_4"])])
+def test_the_policy_is_for_the_watched_files(tmp_path, monkeypatch, capsys, policy, ran):
+    """Those of --initial are named one by one."""
+    seen = []
+    for n in (1, 2, 3, 4, 8, 9):
+        (tmp_path / f"s_{n}").touch()
+    monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+    monkeypatch.setattr(cli, "_process", lambda driver, item, dt: seen.append(os.path.basename(item.path)))
+    assert cli.main(["-w", str(tmp_path), "-f", r"s_(\d+)", "--replay", "--policy", policy, "-s", "s.py",
+                     "-i", str(tmp_path / "s_9"), str(tmp_path / "s_1")]) == 0
+    assert seen == ran and f"done: processed {len(ran)}, failed 0, skipped {6 - len(ran)}\n" in capsys.readouterr().out
+
+
+def test_the_times_reach_the_look(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+    monkeypatch.setattr(cli, "Watch", lambda *_, settle, **__: seen.append(settle) or SimpleNamespace(skipped=[]))
+    monkeypatch.setattr(cli, "follow", lambda *_, poll, drain, **__: seen.extend([poll, drain]) or {})
+    cli.main(["-w", str(tmp_path), "--idle", "1", "--settle", "7", "--poll", "0.2", "-s", "s.py"])
+    assert seen == [7, 0.2, 67]
 
 
 def test_the_whole_name_has_to_match():
@@ -567,7 +710,6 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     image(out / "s_5.vti", 5)
     said, ended = following("-f", r"s_(\d+)\.vti", "--done", "done", "-i", "first.vti", "out/s_5.vti")
     said("step 5 <- ")
-    image(out / "s_5.vti", 6)                                # (each file once, also if it is written again)
     image(out / "s_0.vti", 0)
     said(f"step 0 <- {out / 's_0.vti'}")                     # in the log at once, and
     assert "script has 0" in (tmp_path / "log").read_text()  # what a script prints, too
@@ -579,6 +721,158 @@ def test_a_simulation_is_followed_until_its_done_file_is_touched(tmp_path, follo
     assert f"step 0 was {tmp_path / 'first.vti'}, whose name has no step" in err
     assert f"there already and not processed, unless written again (--replay is for those): {out / 's_1.vti'}\n" in err
     assert f"{tmp_path / 'done'} is there already: the run stops when it is touched" in err
+
+
+@needs_catalyst
+def test_a_file_that_is_written_again_is_processed_again(tmp_path, following):
+    """As the same step and time: the scripts' filters, too, have to see the new data."""
+    script = (tmp_path / "s.py").read_text()
+    script = script.replace('registrationName="mainGrid")', 'registrationName="mainGrid")\n'
+                            'c = Calculator(Input=p, Function="u*2", ResultArrayName="r")')
+    (tmp_path / "s.py").write_text(script.replace("p.UpdatePipeline()", "c.UpdatePipeline()").replace(
+        'u=p.PointData["u"]', 'u=c.PointData["r"]'))
+    out = tmp_path / "out"
+    (tmp_path / "link").symlink_to("out")
+    image(out / "s_1.vti", 1)
+    said, ended = following("-f", r"s_0*(\d+)\.vti", "--done", "done", "-i", "link/s_1.vti")
+    said("step 1 <- ")
+    image(out / "s_1.vti", 2)
+    said(f"step 1 <- {out / 's_1.vti'} (written again)")
+    image(out / "s_01.vti", 3)                               # (another file with that step is still refused)
+    wait_for_err(tmp_path, "s_01.vti: ")
+    os.utime(out / "s_1.vti")
+    (tmp_path / "done").write_text("")
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, [(1, 2), (1, 4), (1, 4)]) and "processed 3, failed 1" in log
+    assert re.search(r"step 1 failed: .*s_01\.vti: .*s_1\.vti was step 1 already", err)
+
+
+@needs_catalyst
+@pytest.mark.parametrize("how", ["option", "config"])
+def test_a_file_is_processed_once_its_marker_is_there(tmp_path, following, how):
+    """And again for each new marker."""
+    out, args = tmp_path / "out", ["--marker", "{path}.ok"]
+    if how == "config":                                      # (the C++ version's: --files has to match the signals)
+        (tmp_path / "c.json").write_text(json.dumps({"input": {"output_ready_signal": {
+            "match_regex": r"(.*)\.ok", "replace_formatstr": "$1"}}}))
+        args = ["-c", "c.json"]
+    image(out / "s_0.vti", 0)                                # (there at the start)
+    said, ended = following("--done", "done", "--verbosity", "debug", "--drain-timeout", 2,
+                            "-f", r"s_(\d+)\.vti(?:\.ok)?", *args)
+    image(out / "s_1.vti", 1)
+    said("waiting for ")
+    (out / "s_1.vti.ok").touch()
+    said("step 1 <- ")
+    image(out / "s_1.vti", 2)
+    said("is that of the writing before")
+    (out / "s_1.vti.ok").touch()
+    said("(written again)")
+    image(out / "s_2.vti", 3)
+    (tmp_path / "done").write_text("")
+    code, log, err, ran = ended()
+    assert (code, ran) == (1, [(1, 1), (1, 2)]) and "processed 2, failed 1" in log
+    assert re.search(r"not processed: .*s_2\.vti: it", err)
+    assert f"unless written again or marked (--replay is for those): {out / 's_0.vti'}\n" in err
+
+
+@pytest.fixture
+def processed(tmp_path, monkeypatch):
+    """processed(*argv): the exit status, and the (step, time, path in tmp_path) of each file; none is read.
+    ``during``: called with each path, while it is processed."""
+    def go(*argv, during=lambda path: None):
+        seen = []
+
+        def process(driver, item, dt):
+            seen.append((item.step, item.time, os.path.relpath(item.path, tmp_path)))
+            during(item.path)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+        monkeypatch.setattr(cli, "_process", process)
+        monkeypatch.setattr("inshimtu2.watch.pieces", lambda path: [])
+        return cli.main([*argv, "-s", "s.py"]), seen
+    return go
+
+
+def signals(tmp_path, regex, form, **more):
+    (tmp_path / "c.json").write_text(json.dumps({"input": {
+        "output_ready_signal": {"match_regex": regex, "replace_formatstr": form}, **more}}))
+    return "-c", "c.json"
+
+
+def test_a_signal_that_is_given_stands_for_its_file(tmp_path, processed):
+    """As in the C++ version's input.initial_files."""
+    c = signals(tmp_path, r"(.*/)(.*)\.ok", "$1data/$2", initial_files=["a.ok", "b"])
+    assert processed(*c) == (0, [(0, None, "data/a"), (1, None, "b")])
+
+
+def test_a_signal_that_is_given_tells_the_step_as_a_watched_one_does(tmp_path, processed):
+    """It ran as step 0, with --dt at another time."""
+    c = signals(tmp_path, r"(.*/)step_.*\.ok", "$1latest.vti")
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / "step_20.ok").touch()
+    (tmp_path / "latest.vti").touch()
+    files = "-w", "w", "--replay", "-f", r"step_(\d+)(?:_t(?P<time>\d+))?\.ok"
+    assert processed(*c, *files, "-i", "step_10.ok", "x")[1] == [
+        (10, None, "latest.vti"), (11, None, "x"), (20, None, "w/latest.vti")]
+    # (more than one for a file: once, with the last)
+    assert processed(*c, *files, "-i", "step_9_t3.ok", "step_10_t5.ok")[1] == [
+        (10, 5, "latest.vti"), (20, None, "w/latest.vti")]
+
+
+def test_a_file_at_the_new_place_of_a_link_is_another_one(tmp_path, processed):
+    """While --initial is processed, a link to its directory is moved."""
+    for d in "AB":
+        (tmp_path / d).mkdir()
+        (tmp_path / d / "s_1").touch()
+    link = tmp_path / "link"
+
+    def move(path):
+        link.unlink()
+        link.symlink_to("B")
+    for args, code in ((["-w", "B", "--replay"], 1), (["-w", "B", "--replay", "--marker", "{path}.ok"], 1)):
+        link.unlink(missing_ok=True)
+        link.symlink_to("A")
+        assert processed("-i", "link/s_1", "-f", r"s_(\d+)", *args, during=move) == (code, [(1, None, "link/s_1")])
+
+
+@pytest.mark.parametrize("then, good", [("B/s_1", 1), ("A/s_1", 2), ("link/s_1", 2)])
+def test_a_step_is_written_again_only_by_the_same_file(steps, tmp_path, then, good):
+    """The one in the directory to which a link led, or the one at the same path, but not that at its new place."""
+    s, _ = steps("all")
+    for d in "AB":
+        (tmp_path / d).mkdir()
+    link = tmp_path / "link"
+    for name, to in (("link/s_1", "A"), (then, "B")):
+        link.unlink(missing_ok=True)
+        link.symlink_to(to)
+        s.process([cli.match(str(tmp_path / name), re.compile(r"s_(\d+)"))])
+    assert (s.good, s.failed) == (good, 2 - good)
+
+
+def test_replay_needs_the_markers_too(tmp_path, monkeypatch, capsys):
+    """A file of --initial does not."""
+    seen = []
+    for name in ("a", "a.ok", "b", "c", "d", "d.ok"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(cli, "Driver", lambda *_, **__: SimpleNamespace(finalize=lambda: None))
+    monkeypatch.setattr(cli, "_process", lambda driver, item, dt: seen.append(os.path.basename(item.path)))
+    monkeypatch.setattr("inshimtu2.watch.pieces", lambda path: [])
+    assert cli.main(["-w", str(tmp_path), "--replay", "--marker", "{path}.ok", "-s", "s.py",
+                     "-i", str(tmp_path / "c")]) == 1
+    out, err = capsys.readouterr()
+    assert seen == ["c", "a", "d"] and "processed 3, failed 1" in out
+    assert f"not processed: {tmp_path / 'b'}: its marker {tmp_path / 'b.ok'} is not there" in err
+
+
+@needs_catalyst
+def test_one_file_written_again_for_each_step_is_numbered(tmp_path, following):
+    said, ended = following("-f", r"latest\.vti", "--done", "done")
+    for n in (5, 6):
+        os.replace(image(tmp_path / "new.vti", n), tmp_path / "out" / "latest.vti")
+        said(f"step {n - 5} <- ")
+    (tmp_path / "done").write_text("")
+    code, _, err, ran = ended()
+    assert (code, ran, err.count("inshimtu2: ")) == (0, [(0, 5), (1, 6)], 0)
 
 
 @needs_catalyst
@@ -671,10 +965,10 @@ def test_a_file_that_is_cut_when_its_turn_comes_is_waited_for_again(tmp_path, mo
     steps.watch = type("W", (), {"again": again.append})
     os.truncate(f, 300)
     steps.process([item])
-    assert (again, steps.good, steps.failed, steps.last) == ([f], 0, 0, -1)
+    assert (again, steps.good, steps.failed) == ([f], 0, 0)
     os.unlink(f)                                             # (it may be about to be replaced)
     steps.process([item])
-    assert (again, steps.failed, steps.last) == ([f, f], 0, -1)
+    assert (again, steps.failed) == ([f, f], 0)
     image(tmp_path / "s_1.vti", 1)
     os.utime(f, (5, 5))
 
